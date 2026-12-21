@@ -39,6 +39,7 @@ class W4A16ActivationCompileResult:
     swiglu_clamp_after_silu: bool
     swiglu_alpha: float
     swiglu_beta: float
+    relu2_clamp_scale: float | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,7 @@ class W4A16FusedMoeCompileResult:
     barrier_workspace_words: int = 0
     fc1_pipeline_stages: int = -1
     fc2_pipeline_stages: int = -1
+    relu2_clamp_scale: float | None = None
 
 
 @dataclass(frozen=True)

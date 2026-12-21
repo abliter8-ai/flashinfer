@@ -41,7 +41,10 @@ from b12x._lib.intrinsics.memory import ld_global_v4_u32
 from b12x._lib.intrinsics.memory import st_global_cs_v2_u32
 from b12x._lib.intrinsics.memory import st_global_v2_u32
 from b12x._lib.intrinsics.atomics import ld_shared_f32
-from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from functools import partial
 from b12x._lib.intrinsics.atomics import red_add_global_release_i32
@@ -137,6 +140,7 @@ class W4A16FusedMoeKernel:
         split_projections: bool = False,
         split_fused_sum: bool = False,
         use_pdl: bool = False,
+        relu2_clamp_scale: float | None = None,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -145,6 +149,9 @@ class W4A16FusedMoeKernel:
             swiglu_limit,
             swiglu_alpha,
             swiglu_beta,
+        )
+        relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+            activation, relu2_clamp_scale
         )
         if weight_layout not in _WEIGHT_LAYOUTS:
             raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
@@ -285,6 +292,10 @@ class W4A16FusedMoeKernel:
         self.swiglu_limit = 0.0 if swiglu_limit is None else swiglu_limit
         self.swiglu_alpha = float(swiglu_alpha)
         self.swiglu_beta = float(swiglu_beta)
+        self.has_relu2_clamp = relu2_clamp_scale is not None
+        self.relu2_clamp_scale = (
+            0.0 if relu2_clamp_scale is None else float(relu2_clamp_scale)
+        )
         self.weight_layout = weight_layout
         if self.weight_layout == "trellis_t256":
             self.trellis_bits = normalize_trellis_bits(trellis_bits)
@@ -364,15 +375,19 @@ class W4A16FusedMoeKernel:
                 raise ValueError(
                     "intermediate_rotation is only supported for trellis_t256"
                 )
-            if (
-                not is_gated
-                or self.activation_is_swigluoai
-                or self.activation_is_geglu
-                or (self.has_swiglu_limit and self.activation_is_situ)
-            ):
+            if is_gated:
+                if (
+                    self.activation_is_swigluoai
+                    or self.activation_is_geglu
+                    or (self.has_swiglu_limit and self.activation_is_situ)
+                ):
+                    raise ValueError(
+                        "intermediate_rotation requires gated silu (with optional "
+                        "swiglu_limit) or unclamped situ"
+                    )
+            elif activation not in {"relu2", "clamped_relu2"}:
                 raise ValueError(
-                    "intermediate_rotation requires gated silu (with optional "
-                    "swiglu_limit) or unclamped situ"
+                    "ungated intermediate_rotation requires relu2 or clamped_relu2"
                 )
             if int(intermediate_size) % 128 != 0:
                 raise ValueError(
@@ -431,9 +446,13 @@ class W4A16FusedMoeKernel:
                     "intermediate Hadamard requires intermediate_size % 128 == 0"
                 )
         self.dual_a = bool(
-            self.intermediate_rotation
+            is_gated
+            and self.intermediate_rotation
             and weight_layout == "trellis_t256"
             and w13_layout == "trellis_t256_proj"
+        )
+        self.has_separate_activation = bool(
+            is_gated or self.full_rotation or self.has_relu2_clamp
         )
         fc1_source_n_rotation = (
             int(intermediate_size)
@@ -452,7 +471,7 @@ class W4A16FusedMoeKernel:
             moe_block_size=moe_block_size,
             max_m_blocks=max_m_blocks,
             element_dtype=element_dtype,
-            epilogue_activation=None if is_gated else "relu2",
+            epilogue_activation=None if self.has_separate_activation else "relu2",
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=w13_layout,
@@ -676,6 +695,8 @@ class W4A16FusedMoeKernel:
             self.swiglu_clamp_after_silu,
             self.swiglu_alpha,
             self.swiglu_beta,
+            self.has_relu2_clamp,
+            self.relu2_clamp_scale,
             self.weight_layout,
             self.trellis_bits,
             self.trellis_codebook,
@@ -2055,7 +2076,7 @@ class W4A16FusedMoeKernel:
                         fc2_bf16_flat[zidx] = zzero
                         zidx += zstride
 
-        if cutlass.const_expr(self.activation_is_gated):
+        if cutlass.const_expr(self.has_separate_activation):
             self.fc1._run_persistent_gemm(
                 a_bf16_flat,
                 a_alt_bf16_flat,
@@ -2473,24 +2494,24 @@ class W4A16FusedMoeKernel:
 
                 x0, x1, x2, x3 = self._load_rot_input_quad_f32(x_input_flat, x_base)
                 sg0, sg1, sg2, sg3 = self._load_fp16_quad_f32(suh_gate_flat, s_base)
-                su0, su1, su2, su3 = self._load_fp16_quad_f32(suh_up_flat, s_base)
-
                 g0 = cutlass.Float16(x0 * sg0).to(cutlass.Float32)
                 g1 = cutlass.Float16(x1 * sg1).to(cutlass.Float32)
                 g2 = cutlass.Float16(x2 * sg2).to(cutlass.Float32)
                 g3 = cutlass.Float16(x3 * sg3).to(cutlass.Float32)
-                u0 = cutlass.Float16(x0 * su0).to(cutlass.Float32)
-                u1 = cutlass.Float16(x1 * su1).to(cutlass.Float32)
-                u2 = cutlass.Float16(x2 * su2).to(cutlass.Float32)
-                u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
                 gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
-                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
                 self._store_fp16_quad(
                     a_gate_flat, out_base, gh0, gh1, gh2, gh3, stream_out
                 )
-                self._store_fp16_quad(
-                    a_up_flat, out_base, uh0, uh1, uh2, uh3, stream_out
-                )
+                if cutlass.const_expr(self.activation_is_gated):
+                    su0, su1, su2, su3 = self._load_fp16_quad_f32(suh_up_flat, s_base)
+                    u0 = cutlass.Float16(x0 * su0).to(cutlass.Float32)
+                    u1 = cutlass.Float16(x1 * su1).to(cutlass.Float32)
+                    u2 = cutlass.Float16(x2 * su2).to(cutlass.Float32)
+                    u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
+                    uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                    self._store_fp16_quad(
+                        a_up_flat, out_base, uh0, uh1, uh2, uh3, stream_out
+                    )
             unit += gw_stride
 
     @cute.jit
@@ -2866,89 +2887,140 @@ class W4A16FusedMoeKernel:
                 col0 = Int64(blk * Int32(128) + elem)
                 isz64 = Int64(self.intermediate_size)
                 g_base = Int64(row) * Int64(self.fc1_cols) + col0
-                u_base = g_base + isz64
-                s_base = Int64(expert) * Int64(3 * self.intermediate_size) + col0
                 g0, g1, g2, g3 = self._load_elem_quad_f32(fc1_bf16_flat, g_base)
-                u0, u1, u2, u3 = self._load_elem_quad_f32(fc1_bf16_flat, u_base)
-                svg0, svg1, svg2, svg3 = self._load_fp16_quad_f32(
-                    rot_scales_flat, s_base
-                )
-                svu0, svu1, svu2, svu3 = self._load_fp16_quad_f32(
-                    rot_scales_flat, s_base + isz64
-                )
-                sd0, sd1, sd2, sd3 = self._load_fp16_quad_f32(
-                    rot_scales_flat, s_base + isz64 + isz64
-                )
                 gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
-                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
-                ig0 = gh0 * svg0
-                ig1 = gh1 * svg1
-                ig2 = gh2 * svg2
-                ig3 = gh3 * svg3
-                iu0 = uh0 * svu0
-                iu1 = uh1 * svu1
-                iu2 = uh2 * svu2
-                iu3 = uh3 * svu3
-                if cutlass.const_expr(self.activation_is_situ):
-                    beta = cutlass.Float32(SITU_DEFAULT_BETA)
-                    linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
-                    a0 = (
-                        beta
-                        * cute.math.tanh(ig0 / beta, fastmath=self.fast_math)
-                        * self._sigmoid_f32(ig0)
-                        * linear_beta
-                        * cute.math.tanh(iu0 / linear_beta, fastmath=self.fast_math)
-                        * sd0
+                if cutlass.const_expr(self.activation_is_gated):
+                    u_base = g_base + isz64
+                    s_base = Int64(expert) * Int64(3 * self.intermediate_size) + col0
+                    u0, u1, u2, u3 = self._load_elem_quad_f32(fc1_bf16_flat, u_base)
+                    svg0, svg1, svg2, svg3 = self._load_fp16_quad_f32(
+                        rot_scales_flat, s_base
                     )
-                    a1 = (
-                        beta
-                        * cute.math.tanh(ig1 / beta, fastmath=self.fast_math)
-                        * self._sigmoid_f32(ig1)
-                        * linear_beta
-                        * cute.math.tanh(iu1 / linear_beta, fastmath=self.fast_math)
-                        * sd1
+                    svu0, svu1, svu2, svu3 = self._load_fp16_quad_f32(
+                        rot_scales_flat, s_base + isz64
                     )
-                    a2 = (
-                        beta
-                        * cute.math.tanh(ig2 / beta, fastmath=self.fast_math)
-                        * self._sigmoid_f32(ig2)
-                        * linear_beta
-                        * cute.math.tanh(iu2 / linear_beta, fastmath=self.fast_math)
-                        * sd2
+                    sd0, sd1, sd2, sd3 = self._load_fp16_quad_f32(
+                        rot_scales_flat, s_base + isz64 + isz64
                     )
-                    a3 = (
-                        beta
-                        * cute.math.tanh(ig3 / beta, fastmath=self.fast_math)
-                        * self._sigmoid_f32(ig3)
-                        * linear_beta
-                        * cute.math.tanh(iu3 / linear_beta, fastmath=self.fast_math)
-                        * sd3
-                    )
+                    uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                    ig0 = gh0 * svg0
+                    ig1 = gh1 * svg1
+                    ig2 = gh2 * svg2
+                    ig3 = gh3 * svg3
+                    iu0 = uh0 * svu0
+                    iu1 = uh1 * svu1
+                    iu2 = uh2 * svu2
+                    iu3 = uh3 * svu3
+                    if cutlass.const_expr(self.activation_is_situ):
+                        beta = cutlass.Float32(SITU_DEFAULT_BETA)
+                        linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
+                        a0 = (
+                            beta
+                            * cute.math.tanh(ig0 / beta, fastmath=self.fast_math)
+                            * self._sigmoid_f32(ig0)
+                            * linear_beta
+                            * cute.math.tanh(iu0 / linear_beta, fastmath=self.fast_math)
+                            * sd0
+                        )
+                        a1 = (
+                            beta
+                            * cute.math.tanh(ig1 / beta, fastmath=self.fast_math)
+                            * self._sigmoid_f32(ig1)
+                            * linear_beta
+                            * cute.math.tanh(iu1 / linear_beta, fastmath=self.fast_math)
+                            * sd1
+                        )
+                        a2 = (
+                            beta
+                            * cute.math.tanh(ig2 / beta, fastmath=self.fast_math)
+                            * self._sigmoid_f32(ig2)
+                            * linear_beta
+                            * cute.math.tanh(iu2 / linear_beta, fastmath=self.fast_math)
+                            * sd2
+                        )
+                        a3 = (
+                            beta
+                            * cute.math.tanh(ig3 / beta, fastmath=self.fast_math)
+                            * self._sigmoid_f32(ig3)
+                            * linear_beta
+                            * cute.math.tanh(iu3 / linear_beta, fastmath=self.fast_math)
+                            * sd3
+                        )
+                    else:
+                        ig0, iu0 = self._clamp_swiglu_inputs(ig0, iu0)
+                        ig1, iu1 = self._clamp_swiglu_inputs(ig1, iu1)
+                        ig2, iu2 = self._clamp_swiglu_inputs(ig2, iu2)
+                        ig3, iu3 = self._clamp_swiglu_inputs(ig3, iu3)
+                        s0 = self._silu_f32(ig0)
+                        s1 = self._silu_f32(ig1)
+                        s2 = self._silu_f32(ig2)
+                        s3 = self._silu_f32(ig3)
+                        if cutlass.const_expr(
+                            self.has_swiglu_limit and self.swiglu_clamp_after_silu
+                        ):
+                            limit = cutlass.Float32(self.swiglu_limit)
+                            if s0 > limit:
+                                s0 = limit
+                            if s1 > limit:
+                                s1 = limit
+                            if s2 > limit:
+                                s2 = limit
+                            if s3 > limit:
+                                s3 = limit
+                        a0 = s0 * iu0 * sd0
+                        a1 = s1 * iu1 * sd1
+                        a2 = s2 * iu2 * sd2
+                        a3 = s3 * iu3 * sd3
                 else:
-                    ig0, iu0 = self._clamp_swiglu_inputs(ig0, iu0)
-                    ig1, iu1 = self._clamp_swiglu_inputs(ig1, iu1)
-                    ig2, iu2 = self._clamp_swiglu_inputs(ig2, iu2)
-                    ig3, iu3 = self._clamp_swiglu_inputs(ig3, iu3)
-                    s0 = self._silu_f32(ig0)
-                    s1 = self._silu_f32(ig1)
-                    s2 = self._silu_f32(ig2)
-                    s3 = self._silu_f32(ig3)
-                    if cutlass.const_expr(
-                        self.has_swiglu_limit and self.swiglu_clamp_after_silu
-                    ):
-                        limit = cutlass.Float32(self.swiglu_limit)
-                        if s0 > limit:
-                            s0 = limit
-                        if s1 > limit:
-                            s1 = limit
-                        if s2 > limit:
-                            s2 = limit
-                        if s3 > limit:
-                            s3 = limit
-                    a0 = s0 * iu0 * sd0
-                    a1 = s1 * iu1 * sd1
-                    a2 = s2 * iu2 * sd2
-                    a3 = s3 * iu3 * sd3
+                    s_base = Int64(expert) * Int64(2 * self.intermediate_size) + col0
+                    svg0, svg1, svg2, svg3 = self._load_fp16_quad_f32(
+                        rot_scales_flat, s_base
+                    )
+                    sd0, sd1, sd2, sd3 = self._load_fp16_quad_f32(
+                        rot_scales_flat, s_base + isz64
+                    )
+                    ig0 = gh0 * svg0
+                    ig1 = gh1 * svg1
+                    ig2 = gh2 * svg2
+                    ig3 = gh3 * svg3
+                    if cutlass.const_expr(self.has_relu2_clamp):
+                        cscale = cutlass.Float32(self.relu2_clamp_scale)
+                        inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
+                        ig0 = cscale * cute.math.tanh(
+                            ig0 * inv_cscale, fastmath=self.fast_math
+                        )
+                        ig1 = cscale * cute.math.tanh(
+                            ig1 * inv_cscale, fastmath=self.fast_math
+                        )
+                        ig2 = cscale * cute.math.tanh(
+                            ig2 * inv_cscale, fastmath=self.fast_math
+                        )
+                        ig3 = cscale * cute.math.tanh(
+                            ig3 * inv_cscale, fastmath=self.fast_math
+                        )
+                    z = cutlass.Float32(0.0)
+                    if ig0 < z:
+                        ig0 = z
+                    if ig1 < z:
+                        ig1 = z
+                    if ig2 < z:
+                        ig2 = z
+                    if ig3 < z:
+                        ig3 = z
+                    if cutlass.const_expr(not self.rotation_input_is_fp16):
+                        h0 = cutlass.BFloat16(ig0 * ig0).to(cutlass.Float32)
+                        h1 = cutlass.BFloat16(ig1 * ig1).to(cutlass.Float32)
+                        h2 = cutlass.BFloat16(ig2 * ig2).to(cutlass.Float32)
+                        h3 = cutlass.BFloat16(ig3 * ig3).to(cutlass.Float32)
+                    else:
+                        h0 = cutlass.Float16(ig0 * ig0).to(cutlass.Float32)
+                        h1 = cutlass.Float16(ig1 * ig1).to(cutlass.Float32)
+                        h2 = cutlass.Float16(ig2 * ig2).to(cutlass.Float32)
+                        h3 = cutlass.Float16(ig3 * ig3).to(cutlass.Float32)
+                    a0 = cutlass.Float16(h0 * sd0).to(cutlass.Float32)
+                    a1 = cutlass.Float16(h1 * sd1).to(cutlass.Float32)
+                    a2 = cutlass.Float16(h2 * sd2).to(cutlass.Float32)
+                    a3 = cutlass.Float16(h3 * sd3).to(cutlass.Float32)
                 o0, o1, o2, o3 = self._had128_quad(a0, a1, a2, a3, lane)
                 out_base = Int64(row) * isz64 + col0
                 self._store_elem_quad(activated_bf16_flat, out_base, o0, o1, o2, o3)

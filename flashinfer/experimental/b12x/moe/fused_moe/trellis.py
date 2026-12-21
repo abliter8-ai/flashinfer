@@ -40,20 +40,39 @@ _PROJECTIONS = 3
 _TIERS = (3, 4, 5)
 
 
+def resolve_mixed_trellis_tiers(
+    codebook: str,
+    tier_bits: tuple[int | float, ...] | None,
+) -> tuple[int | float, ...]:
+    """Return the concrete 3-tier or 4-tier bitrate tuple for mixed execution."""
+    if tier_bits is None:
+        return _TIERS
+    normalized = tuple(sorted({normalize_trellis_bits(b) for b in tier_bits}))
+    if len(normalized) == 2:
+        candidates: tuple[int | float, ...] = (
+            (3, 4, 5) if codebook == "mcg" else (2, 2.5, 3, 3.5, 4, 5, 6)
+        )
+        for candidate in candidates:
+            if candidate not in normalized:
+                normalized = tuple(sorted((*normalized, candidate)))
+                break
+    if len(normalized) not in (3, 4):
+        raise ValueError(
+            f"mixed Trellis execution requires 3 or 4 resolved tiers, got {normalized!r}"
+        )
+    return normalized
+
+
 @dataclass(frozen=True)
 class PreparedProjectionTrellisWeights:
-    """Prepared MCG K3/K4/K5 tiers and their projection descriptor tables."""
+    """Prepared 3-tier or 4-tier mixed-bitrate Trellis tiers and descriptor tables."""
 
-    tiers: tuple[
-        PreparedW4A16MoeWeights,
-        PreparedW4A16MoeWeights,
-        PreparedW4A16MoeWeights,
-    ]
+    tiers: tuple[PreparedW4A16MoeWeights, ...]
     global_to_combined: torch.Tensor
     descriptor_map: torch.Tensor
     rotations: MixedTrellisRotations
-    gate_counts: tuple[int, int, int]
-    up_counts: tuple[int, int, int]
+    gate_counts: tuple[int, ...]
+    up_counts: tuple[int, ...]
     w13: torch.Tensor
     w2: torch.Tensor
     w13_scale: torch.Tensor
@@ -65,6 +84,7 @@ class PreparedProjectionTrellisWeights:
     intermediate_size: int
     num_experts: int
     params_dtype: torch.dtype
+    tier_bits: tuple[int | float, ...] = _TIERS
     source_format: str = "b12x_trellis"
     w13_layout: str = "trellis_t256_proj"
     weight_layout: str = "trellis_mixed3"
@@ -74,16 +94,29 @@ class PreparedProjectionTrellisWeights:
 
 def _coalesce_payloads(
     tensors: tuple[torch.Tensor, ...],
+    *,
+    allocate=None,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Place differently shaped tier payloads in one canonical allocation."""
 
     if not tensors:
         raise ValueError("at least one tier payload is required")
-    combined = torch.cat(tuple(tensor.reshape(-1) for tensor in tensors)).contiguous()
+    total = sum(int(tensor.numel()) for tensor in tensors)
+    if allocate is None:
+        combined = torch.cat(
+            tuple(tensor.reshape(-1) for tensor in tensors)
+        ).contiguous()
+    else:
+        combined = allocate((total,), dtype=tensors[0].dtype, device=tensors[0].device)
+        cursor = 0
+        for tensor in tensors:
+            count = int(tensor.numel())
+            combined.narrow(0, cursor, count).copy_(tensor.reshape(-1))
+            cursor += count
     views: list[torch.Tensor] = []
     cursor = 0
     for tensor in tensors:
-        count = tensor.numel()
+        count = int(tensor.numel())
         views.append(combined.narrow(0, cursor, count).view_as(tensor))
         cursor += count
     return combined, tuple(views)
@@ -140,24 +173,32 @@ def _effective_input_scales(
     num_experts: int,
     hidden_size: int,
     device: torch.device,
+    is_gated: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_factor_presence(factors, declaration, name="input_scales")
     vectors = _selected_scale_tensor(
         factors.vectors, name="input_scales.vectors", device=device
     )
     if not _expert_axis(declaration.vectors):
-        if tuple(vectors.shape) == (hidden_size,):
+        if tuple(vectors.shape) in ((hidden_size,), (1, hidden_size)):
             vectors = vectors.reshape(1, 1, hidden_size)
-        elif tuple(vectors.shape) == (2, hidden_size):
+        elif is_gated and tuple(vectors.shape) == (2, hidden_size):
             vectors = vectors.reshape(1, 2, hidden_size)
         else:
-            raise ValueError("selected input scale vectors must be fp16 [H] or [2,H]")
-    else:
-        if tuple(vectors.shape) == (num_experts, hidden_size):
-            vectors = vectors.reshape(num_experts, 1, hidden_size)
-        elif tuple(vectors.shape) != (num_experts, 2, hidden_size):
             raise ValueError(
-                "per-expert input scale vectors must be fp16 [E,H] or [E,2,H]"
+                f"selected input scale vectors must be fp16 [H]{' or [2,H]' if is_gated else ''}"
+            )
+    else:
+        if tuple(vectors.shape) in (
+            (num_experts, hidden_size),
+            (num_experts, 1, hidden_size),
+        ):
+            vectors = vectors.reshape(num_experts, 1, hidden_size)
+        elif is_gated and tuple(vectors.shape) == (num_experts, 2, hidden_size):
+            pass
+        else:
+            raise ValueError(
+                f"per-expert input scale vectors must be fp16 [E,H]{' or [E,2,H]' if is_gated else ''}"
             )
 
     gains = factors.gains
@@ -185,7 +226,7 @@ def _effective_input_scales(
         effective = effective.expand(num_experts, -1, -1)
     if int(effective.shape[1]) == 1:
         shared = effective[:, 0].contiguous()
-        return shared, shared
+        return (shared, shared) if is_gated else (shared, None)
     return effective[:, 0].contiguous(), effective[:, 1].contiguous()
 
 
@@ -196,19 +237,20 @@ def _effective_intermediate_scales(
     num_experts: int,
     intermediate_size: int,
     device: torch.device,
+    projections: int = 3,
 ) -> torch.Tensor:
     _validate_factor_presence(factors, declaration, name="intermediate_scales")
     vectors = _selected_scale_tensor(
         factors.vectors, name="intermediate_scales.vectors", device=device
     )
     if _expert_axis(declaration.vectors):
-        expected = (num_experts, 3, intermediate_size)
+        expected = (num_experts, projections, intermediate_size)
         if tuple(vectors.shape) != expected:
             raise ValueError(
                 f"per-expert intermediate scale vectors must be fp16 {expected}"
             )
     else:
-        expected = (3, intermediate_size)
+        expected = (projections, intermediate_size)
         if tuple(vectors.shape) != expected:
             raise ValueError(
                 f"selected intermediate scale vectors must be fp16 {expected}"
@@ -223,17 +265,19 @@ def _effective_intermediate_scales(
         if _expert_axis(declaration.gains):
             if tuple(gains.shape) == (num_experts,):
                 gains = gains.reshape(num_experts, 1)
-            elif tuple(gains.shape) != (num_experts, 3):
+            elif tuple(gains.shape) != (num_experts, projections):
                 raise ValueError(
-                    "per-expert intermediate gains must be fp16 [E] or [E,3]"
+                    f"per-expert intermediate gains must be fp16 [E] or [E,{projections}]"
                 )
         else:
             if gains.ndim == 0 or tuple(gains.shape) == (1,):
                 gains = gains.reshape(1, 1)
-            elif tuple(gains.shape) == (3,):
-                gains = gains.reshape(1, 3)
+            elif tuple(gains.shape) == (projections,):
+                gains = gains.reshape(1, projections)
             else:
-                raise ValueError("selected intermediate gains must be fp16 [1] or [3]")
+                raise ValueError(
+                    f"selected intermediate gains must be fp16 [1] or [{projections}]"
+                )
         vectors = vectors * gains.unsqueeze(-1)
     return vectors.expand(num_experts, -1, -1).contiguous()
 
@@ -281,6 +325,7 @@ def _local_rate_matrix(
     *,
     num_experts: int,
     device: torch.device,
+    projections: int = _PROJECTIONS,
 ) -> torch.Tensor:
     _require_cuda_tensor(rate, name="rate", dtype=torch.uint8, device=device)
     if config.rate.group_size is not None:
@@ -292,12 +337,12 @@ def _local_rate_matrix(
     if granularity in (RateGranularity.UNIFORM, RateGranularity.PER_LAYER):
         if rate.numel() != 1:
             raise ValueError("selected uniform/per-layer rate must contain one byte")
-        return rate.reshape(1, 1).expand(num_experts, _PROJECTIONS)
+        return rate.reshape(1, 1).expand(num_experts, projections)
     if granularity is RateGranularity.PER_EXPERT:
         if tuple(rate.shape) != (num_experts,):
             raise ValueError(f"selected per-expert rate must be uint8[{num_experts}]")
-        return rate.reshape(num_experts, 1).expand(-1, _PROJECTIONS)
-    expected = (num_experts, _PROJECTIONS)
+        return rate.reshape(num_experts, 1).expand(-1, projections)
+    expected = (num_experts, projections)
     if tuple(rate.shape) != expected:
         raise ValueError(f"selected per-expert-projection rate must be uint8{expected}")
     return rate
@@ -308,6 +353,7 @@ def _symmetric_bits(
     rates: torch.Tensor,
     *,
     uniform_bits: int | float | None = None,
+    tier_bits: tuple[int | float, ...] | None = None,
 ) -> torch.Tensor:
     host = rates.detach().cpu().to(torch.int64)
     low = host & 0x0F
@@ -316,6 +362,24 @@ def _symmetric_bits(
         raise ValueError(
             "fused MoE trellis rates must encode symmetric K values (0xKK)"
         )
+    if tier_bits is not None:
+        allowed_tiers = tuple(normalize_trellis_bits(b) for b in tier_bits)
+        decoded: list[float] = []
+        for raw_nibble in low.reshape(-1).tolist():
+            bit = decode_trellis_rate_nibble(int(raw_nibble))
+            if bit not in allowed_tiers:
+                observed = sorted(
+                    {
+                        decode_trellis_rate_nibble(int(v))
+                        for v in low.reshape(-1).tolist()
+                    }
+                )
+                raise ValueError(
+                    f"{config.codebook.value} fused MoE rates must use "
+                    f"K{allowed_tiers}; observed {observed}"
+                )
+            decoded.append(float(bit))
+        return torch.tensor(decoded, dtype=torch.float64).reshape(low.shape)
     if uniform_bits is not None:
         canonical_uniform = normalize_trellis_bits(uniform_bits)
         if is_half_bit_trellis(canonical_uniform):
@@ -364,9 +428,10 @@ def _matrix_section_bytes(hidden_size: int, bits: int | float) -> int:
 def _bundle_offsets(bits: torch.Tensor, hidden_size: int) -> list[list[int]]:
     offsets: list[list[int]] = []
     cursor = 0
+    num_projections = int(bits.shape[1])
     for expert in range(int(bits.shape[0])):
         expert_offsets = []
-        for projection in range(_PROJECTIONS):
+        for projection in range(num_projections):
             expert_offsets.append(cursor)
             cursor += _matrix_section_bytes(
                 hidden_size, normalize_trellis_bits(bits[expert, projection].item())
@@ -380,25 +445,28 @@ def _projection_native(
     *,
     experts: list[int],
     projection: int,
-    bits: int,
+    bits: int | float,
     offsets: list[list[int]],
     hidden_size: int,
     fc1: bool,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
+    target_device = codes.device if device is None else device
     slots = int(codes.shape[0])
     hidden_tiles = hidden_size // 16
+    tile_i16 = trellis_tile_i16(bits)
     section = _matrix_section_bytes(hidden_size, bits)
     if not experts:
         if fc1:
             return torch.zeros(
-                (1, hidden_tiles, 2 * slots, 16 * bits),
+                (1, hidden_tiles, 2 * slots, tile_i16),
                 dtype=torch.int16,
-                device=codes.device,
+                device=target_device,
             )
         return torch.zeros(
-            (1, 2 * slots, hidden_tiles, 16 * bits),
+            (1, 2 * slots, hidden_tiles, tile_i16),
             dtype=torch.int16,
-            device=codes.device,
+            device=target_device,
         )
     sections = torch.stack(
         tuple(
@@ -412,15 +480,17 @@ def _projection_native(
     words = (
         sections.contiguous()
         .view(torch.int16)
-        .reshape(slots, len(experts), 2, hidden_tiles, 16 * bits)
+        .reshape(slots, len(experts), 2, hidden_tiles, tile_i16)
     )
     if fc1:
-        return words.permute(1, 3, 0, 2, 4).reshape(
-            len(experts), hidden_tiles, 2 * slots, 16 * bits
+        permuted = words.permute(1, 3, 0, 2, 4).reshape(
+            len(experts), hidden_tiles, 2 * slots, tile_i16
         )
-    return words.permute(1, 0, 2, 3, 4).reshape(
-        len(experts), 2 * slots, hidden_tiles, 16 * bits
-    )
+    else:
+        permuted = words.permute(1, 0, 2, 3, 4).reshape(
+            len(experts), 2 * slots, hidden_tiles, tile_i16
+        )
+    return permuted.contiguous().to(device=target_device)
 
 
 def _intermediate_hadamard_rows(
@@ -452,7 +522,7 @@ def _uniform_prepared(
     hidden_size: int,
     intermediate_size: int,
     gate_suh: torch.Tensor,
-    up_suh: torch.Tensor,
+    up_suh: torch.Tensor | None,
     intermediate: torch.Tensor,
     down_svh: torch.Tensor,
     extent: TrellisExtent | None = None,
@@ -469,20 +539,24 @@ def _uniform_prepared(
     from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 
     if allocate is not None:
-        shared_suh = up_suh.data_ptr() == gate_suh.data_ptr()
+        shared_suh = up_suh is not None and up_suh.data_ptr() == gate_suh.data_ptr()
         gate_suh = allocate(
             gate_suh.shape, dtype=gate_suh.dtype, device=gate_suh.device
         ).copy_(gate_suh)
-        up_suh = (
-            gate_suh
-            if shared_suh
-            else allocate(up_suh.shape, dtype=up_suh.dtype, device=up_suh.device).copy_(
-                up_suh
+        if up_suh is not None:
+            up_suh = (
+                gate_suh
+                if shared_suh
+                else allocate(
+                    up_suh.shape, dtype=up_suh.dtype, device=up_suh.device
+                ).copy_(up_suh)
             )
-        )
         down_svh = allocate(
             down_svh.shape, dtype=down_svh.dtype, device=down_svh.device
         ).copy_(down_svh)
+    from b12x.moe._shared.kernels.w4a16.host import validate_activation
+
+    is_gated = validate_activation(activation)
     w13, down = assemble_uniform_slots(
         weights.codes,
         num_experts=num_experts,
@@ -491,6 +565,7 @@ def _uniform_prepared(
         device=gate_suh.device,
         staging=staging,
         allocate=allocate,
+        projections=3 if is_gated else 2,
     )
     inter_flat = intermediate.reshape(num_experts, -1)
     if config.transform.expert.kind == "none" and allocate is not None:
@@ -507,7 +582,7 @@ def _uniform_prepared(
         fc1_tile_n=tile_config[1],
         fc2_tile_n=tile_config[3],
         params_dtype=params_dtype,
-        w13_layout="trellis_t256_proj",
+        w13_layout="trellis_t256_proj" if is_gated else "packed",
         trellis_bits=bit,
         codebook=config.codebook.value,
         gate_suh=gate_suh,
@@ -653,15 +728,20 @@ def _projection_prepared(
     weights: TrellisWeights,
     bits: torch.Tensor,
     *,
+    activation: str = "silu",
+    tier_bits: tuple[int | float, ...] | None = None,
     params_dtype: torch.dtype,
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
     gate_suh: torch.Tensor,
-    up_suh: torch.Tensor,
+    up_suh: torch.Tensor | None,
     intermediate: torch.Tensor,
     down_svh: torch.Tensor,
+    device: torch.device | None = None,
+    allocate=None,
 ) -> PreparedProjectionTrellisWeights:
+    from b12x.moe._shared.kernels.w4a16.host import validate_activation
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
         MixedTrellisRotations,
         build_projection_tiered_maps,
@@ -670,12 +750,32 @@ def _projection_prepared(
         _finalize_prepared_trellis_weights,
     )
 
-    if config.codebook is not TrellisCodebook.MCG:
-        raise ValueError("projection-tiered trellis execution requires codebook 'mcg'")
+    if config.codebook not in (TrellisCodebook.MCG, TrellisCodebook.MUL1):
+        raise ValueError(
+            "projection-tiered trellis execution requires codebook 'mcg' or 'mul1'"
+        )
+    if tier_bits is None and config.codebook is not TrellisCodebook.MCG:
+        raise ValueError(
+            "projection-tiered trellis execution without tier_bits requires codebook 'mcg'"
+        )
     if config.transform.expert.kind != "none":
         raise ValueError("projection-tiered trellis execution has no expert transform")
     if weights.expert_sign_patterns is not None:
         raise ValueError("expert_sign_patterns is invalid without an expert transform")
+
+    target_device = gate_suh.device if device is None else device
+    is_gated = validate_activation(activation)
+    projections = 3 if is_gated else 2
+    resolved_tiers = resolve_mixed_trellis_tiers(config.codebook.value, tier_bits)
+    n_tiers = len(resolved_tiers)
+    codebook_name = config.codebook.value
+
+    def persist(tensor: torch.Tensor) -> torch.Tensor:
+        if allocate is None:
+            return tensor.contiguous()
+        out = allocate(tensor.shape, dtype=tensor.dtype, device=target_device)
+        out.copy_(tensor)
+        return out
 
     offsets = _bundle_offsets(bits, hidden_size)
     memberships = tuple(
@@ -683,17 +783,51 @@ def _projection_prepared(
             [
                 expert
                 for expert in range(num_experts)
-                if int(bits[expert, projection]) == bit
+                if normalize_trellis_bits(bits[expert, projection].item()) == bit
             ]
-            for projection in range(_PROJECTIONS)
+            for projection in range(projections)
         )
-        for bit in _TIERS
+        for bit in resolved_tiers
     )
-    dummy_scale = torch.zeros(4, dtype=torch.uint8, device=weights.codes.device)
+    broadcast_input = int(gate_suh.shape[0]) == 1
+    broadcast_output = int(down_svh.shape[0]) == 1
+    rot_inter = persist(
+        torch.cat((intermediate,) * n_tiers, dim=0).reshape(n_tiers * num_experts, -1)
+    )
+    rot_gate_suh = persist(
+        gate_suh if broadcast_input else torch.cat((gate_suh,) * n_tiers, dim=0)
+    )
+    if up_suh is None:
+        rot_up_suh = None
+    elif is_gated and up_suh.data_ptr() == gate_suh.data_ptr():
+        rot_up_suh = rot_gate_suh
+    else:
+        rot_up_suh = persist(
+            up_suh if broadcast_input else torch.cat((up_suh,) * n_tiers, dim=0)
+        )
+    rot_down_svh = persist(
+        down_svh if broadcast_output else torch.cat((down_svh,) * n_tiers, dim=0)
+    )
+    tier_gate_suh = rot_gate_suh if broadcast_input else rot_gate_suh[:num_experts]
+    tier_up_suh = (
+        None
+        if rot_up_suh is None
+        else (rot_up_suh if broadcast_input else rot_up_suh[:num_experts])
+    )
+    tier_inter = rot_inter[:num_experts]
+    tier_down_svh = rot_down_svh if broadcast_output else rot_down_svh[:num_experts]
+
+    alloc = torch.empty if allocate is None else allocate
+    dummy_scale = alloc((4,), dtype=torch.uint8, device=target_device)
+    dummy_scale.zero_()
     shared_workspace: torch.Tensor | None = None
     tiers: list[PreparedW4A16MoeWeights] = []
-    for tier_index, bit in enumerate(_TIERS):
-        gate_ids, up_ids, down_ids = memberships[tier_index]
+    for tier_index, bit in enumerate(resolved_tiers):
+        if is_gated:
+            gate_ids, up_ids, down_ids = memberships[tier_index]
+        else:
+            gate_ids, down_ids = memberships[tier_index]
+            up_ids = []
         gate = _projection_native(
             weights.codes,
             experts=gate_ids,
@@ -702,112 +836,161 @@ def _projection_prepared(
             offsets=offsets,
             hidden_size=hidden_size,
             fc1=True,
+            device=target_device,
         )
-        up = _projection_native(
-            weights.codes,
-            experts=up_ids,
-            projection=1,
-            bits=bit,
-            offsets=offsets,
-            hidden_size=hidden_size,
-            fc1=True,
-        )
-        down = _projection_native(
-            weights.codes,
-            experts=down_ids,
-            projection=2,
-            bits=bit,
-            offsets=offsets,
-            hidden_size=hidden_size,
-            fc1=False,
-        )
-        if gate_ids or up_ids:
-            w13 = torch.cat(
-                tuple(value for value, ids in ((gate, gate_ids), (up, up_ids)) if ids)
-            ).contiguous()
+        if is_gated:
+            up = _projection_native(
+                weights.codes,
+                experts=up_ids,
+                projection=1,
+                bits=bit,
+                offsets=offsets,
+                hidden_size=hidden_size,
+                fc1=True,
+                device=target_device,
+            )
+            down = _projection_native(
+                weights.codes,
+                experts=down_ids,
+                projection=2,
+                bits=bit,
+                offsets=offsets,
+                hidden_size=hidden_size,
+                fc1=False,
+                device=target_device,
+            )
+            if gate_ids or up_ids:
+                w13 = torch.cat(
+                    tuple(
+                        value for value, ids in ((gate, gate_ids), (up, up_ids)) if ids
+                    )
+                ).contiguous()
+            else:
+                w13 = gate
         else:
-            w13 = gate
+            down = _projection_native(
+                weights.codes,
+                experts=down_ids,
+                projection=1,
+                bits=bit,
+                offsets=offsets,
+                hidden_size=hidden_size,
+                fc1=False,
+                device=target_device,
+            )
+            w13 = gate.contiguous()
         prepared = _finalize_prepared_trellis_weights(
-            context=f"MCG K{bit} projection-tier preparation",
-            device=weights.codes.device,
+            context=f"{codebook_name.upper()} K{bit} projection-tier preparation",
+            device=target_device,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             num_experts=num_experts,
             params_dtype=params_dtype,
             w13=w13,
             w2=down,
-            gate_suh=gate_suh,
-            up_suh=up_suh,
-            intermediate_rotations=intermediate.reshape(num_experts, -1),
-            down_svh=down_svh,
-            rotation_columns=3 * intermediate_size,
+            gate_suh=tier_gate_suh,
+            up_suh=tier_up_suh,
+            intermediate_rotations=tier_inter,
+            down_svh=tier_down_svh,
+            rotation_columns=projections * intermediate_size,
             tile_config=(128, 128, 128, 128),
             required_fc1_tile_n=128,
             dummy_scale=dummy_scale,
             workspace=shared_workspace,
-            codebook="mcg",
+            codebook=codebook_name,
             trellis_bits=bit,
             fc1_pair_kind=None,
             fc2_pair_kind=None,
             fc1_pair_modes=None,
             fc2_pair_modes=None,
+            allocate=None,
         )
+        del gate, down, w13
+        if is_gated:
+            del up
         if shared_workspace is None:
             shared_workspace = prepared.workspace
-        prepared = replace(
-            prepared,
-            w2_global_scale=torch.ones(
-                (max(len(down_ids), 1),),
-                dtype=torch.float32,
-                device=weights.codes.device,
-            ),
-        )
         tiers.append(prepared)
 
-    combined_w13, tier_w13 = _coalesce_payloads(tuple(tier.w13 for tier in tiers))
-    combined_w2, tier_w2 = _coalesce_payloads(tuple(tier.w2 for tier in tiers))
+    w2_counts = [
+        max(len(memberships[idx][2] if is_gated else memberships[idx][1]), 1)
+        for idx in range(n_tiers)
+    ]
+    w2_strides = [((count + 3) // 4) * 4 for count in w2_counts]
+    combined_w2_global = alloc(
+        (sum(w2_strides),), dtype=torch.float32, device=target_device
+    )
+    combined_w2_global.fill_(1.0)
+    tier_w2_gs = []
+    w2_offset = 0
+    for count, stride in zip(w2_counts, w2_strides, strict=True):
+        tier_w2_gs.append(combined_w2_global[w2_offset : w2_offset + count])
+        w2_offset += stride
+    shared_w13_global = alloc((num_experts,), dtype=torch.float32, device=target_device)
+    shared_w13_global.fill_(1.0)
+    combined_w13, tier_w13 = _coalesce_payloads(
+        tuple(tier.w13 for tier in tiers), allocate=allocate
+    )
+    tiers = [replace(tier, w13=w13) for tier, w13 in zip(tiers, tier_w13, strict=True)]
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    combined_w2, tier_w2 = _coalesce_payloads(
+        tuple(tier.w2 for tier in tiers), allocate=allocate
+    )
     rebound = [
-        replace(tier, w13=w13, w2=w2)
-        for tier, w13, w2 in zip(tiers, tier_w13, tier_w2, strict=True)
+        replace(
+            tier,
+            w13=w13,
+            w2=w2,
+            w13_global_scale=shared_w13_global,
+            w2_global_scale=gs2,
+        )
+        for tier, w13, w2, gs2 in zip(tiers, tier_w13, tier_w2, tier_w2_gs, strict=True)
     ]
     tier_tuple = tuple(rebound)
-    assert len(tier_tuple) == 3
+    del tiers, rebound, tier_w13, tier_w2
+    assert len(tier_tuple) in (3, 4)
 
-    tier_ids = {bit: index for index, bit in enumerate(_TIERS)}
-    gate_tiers = [tier_ids[int(value)] for value in bits[:, 0]]
-    up_tiers = [tier_ids[int(value)] for value in bits[:, 1]]
-    down_tiers = [tier_ids[int(value)] for value in bits[:, 2]]
+    tier_ids = {bit: index for index, bit in enumerate(resolved_tiers)}
+    gate_tiers = [
+        tier_ids[normalize_trellis_bits(value.item())] for value in bits[:, 0]
+    ]
+    if is_gated:
+        up_tiers: list[int] | None = [
+            tier_ids[normalize_trellis_bits(value.item())] for value in bits[:, 1]
+        ]
+        down_tiers = [
+            tier_ids[normalize_trellis_bits(value.item())] for value in bits[:, 2]
+        ]
+    else:
+        up_tiers = None
+        down_tiers = [
+            tier_ids[normalize_trellis_bits(value.item())] for value in bits[:, 1]
+        ]
     route, descriptor = build_projection_tiered_maps(
         gate_tiers,
         up_tiers,
         down_tiers,
-        tier_slots=(num_experts, num_experts, num_experts),
-        device=weights.codes.device,
+        tier_slots=(num_experts,) * n_tiers,
+        device=target_device,
     )
-    broadcast_input = int(gate_suh.shape[0]) == 1
-    broadcast_output = int(down_svh.shape[0]) == 1
+    mt_counts = descriptor._mt_projection_counts
+    if allocate is not None:
+        route = persist(route)
+        descriptor = persist(descriptor)
+        descriptor._mt_projection_counts = mt_counts
     rotations = MixedTrellisRotations(
-        intermediate=torch.cat((intermediate,) * 3, dim=0)
-        .reshape(3 * num_experts, -1)
-        .contiguous(),
-        gate_suh=(
-            gate_suh
-            if broadcast_input
-            else torch.cat((gate_suh,) * 3, dim=0).contiguous()
-        ),
-        up_suh=(
-            up_suh if broadcast_input else torch.cat((up_suh,) * 3, dim=0).contiguous()
-        ),
-        down_svh=(
-            down_svh
-            if broadcast_output
-            else torch.cat((down_svh,) * 3, dim=0).contiguous()
-        ),
+        intermediate=rot_inter,
+        gate_suh=rot_gate_suh,
+        up_suh=rot_up_suh,
+        down_svh=rot_down_svh,
     )
     gate_counts = tuple(len(tier[0]) for tier in memberships)
-    up_counts = tuple(len(tier[1]) for tier in memberships)
+    up_counts = (
+        tuple(len(tier[1]) for tier in memberships) if is_gated else (0,) * n_tiers
+    )
     return PreparedProjectionTrellisWeights(
-        tiers=tier_tuple,  # type: ignore[arg-type]
+        tiers=tier_tuple,
         global_to_combined=route,
         descriptor_map=descriptor,
         rotations=rotations,
@@ -817,15 +1000,17 @@ def _projection_prepared(
         w2=combined_w2,
         w13_scale=dummy_scale,
         w2_scale=dummy_scale,
-        w13_global_scale=tier_tuple[0].w13_global_scale,
-        w2_global_scale=torch.cat(
-            tuple(tier.w2_global_scale for tier in tier_tuple)
-        ).contiguous(),
+        w13_global_scale=shared_w13_global,
+        w2_global_scale=combined_w2_global,
         workspace=tier_tuple[0].workspace,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         num_experts=num_experts,
         params_dtype=params_dtype,
+        tier_bits=resolved_tiers,
+        w13_layout="trellis_t256_proj" if is_gated else "packed",
+        weight_layout="trellis_mixed4" if n_tiers == 4 else "trellis_mixed3",
+        trellis_codebook=codebook_name,
     )
 
 
@@ -864,13 +1049,19 @@ def prepare_trellis_weights(
         )
     if codes.ndim != 2 or codes.stride(1) != 1:
         raise ValueError("codes must have contiguous uint8 logical rows")
-    uniform = (
+    uniform = source.tier_bits is None and (
         source.uniform_bits is not None or config.codebook is not TrellisCodebook.MCG
     )
-    if not uniform and (codes.device != device or not codes.is_contiguous()):
+    if (
+        not uniform
+        and source.tier_bits is None
+        and (codes.device != device or not codes.is_contiguous())
+    ):
         raise ValueError(
             "projection-tiered MCG preparation requires contiguous CUDA codes"
         )
+    if not uniform and not codes.is_contiguous():
+        raise ValueError("tiered trellis preparation requires contiguous codes")
     if not uniform and staging is not None:
         raise ValueError("bounded host staging is supported only for uniform rates")
     staging = staging or TrellisStaging()
@@ -910,10 +1101,28 @@ def prepare_trellis_weights(
             "fused MoE trellis preparation implements scaled_hadamard(128)"
         )
 
-    rates = _local_rate_matrix(
-        config, weights.rate, num_experts=num_experts, device=weights.rate.device
+    from b12x.moe._shared.kernels.w4a16.host import validate_activation
+
+    is_gated = validate_activation(activation)
+    projections = 3 if is_gated else 2
+    rate_tensor = (
+        weights.rate.contiguous()
+        if weights.rate.device.type == "cuda"
+        else weights.rate.to(device=device).contiguous()
     )
-    bits = _symmetric_bits(config, rates, uniform_bits=source.uniform_bits)
+    rates = _local_rate_matrix(
+        config,
+        rate_tensor,
+        num_experts=num_experts,
+        device=rate_tensor.device,
+        projections=projections,
+    )
+    bits = _symmetric_bits(
+        config,
+        rates,
+        uniform_bits=source.uniform_bits,
+        tier_bits=source.tier_bits,
+    )
     offsets = _bundle_offsets(bits, hidden_size)
     required_row_bytes = max(
         offset
@@ -955,6 +1164,7 @@ def prepare_trellis_weights(
         num_experts=num_experts,
         hidden_size=hidden_size,
         device=device,
+        is_gated=is_gated,
     )
     intermediate = _effective_intermediate_scales(
         weights.intermediate_scales,
@@ -962,6 +1172,7 @@ def prepare_trellis_weights(
         num_experts=num_experts,
         intermediate_size=intermediate_size,
         device=device,
+        projections=projections,
     )
     down_svh = _effective_output_scales(
         weights.output_scales,
@@ -1001,6 +1212,8 @@ def prepare_trellis_weights(
         config,
         weights,
         bits,
+        activation=activation,
+        tier_bits=source.tier_bits,
         params_dtype=params_dtype,
         num_experts=num_experts,
         hidden_size=hidden_size,
@@ -1009,6 +1222,8 @@ def prepare_trellis_weights(
         up_suh=up_suh,
         intermediate=intermediate,
         down_svh=down_svh,
+        device=device,
+        allocate=allocate,
     )
 
 

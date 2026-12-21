@@ -30,7 +30,10 @@ import cutlass
 from b12x._lib.quant.iq2_xs import iq2_xs_execution_lut
 from b12x.moe._shared.kernels.activations import is_gated_moe_activation
 from b12x._lib.utils.pointers import make_ptr
-from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
 from dataclasses import replace
@@ -132,6 +135,7 @@ def compile_w4a16_fused_moe(
     reserve_sms: int = 0,
     split_fused_sum: bool = False,
     use_pdl: bool = False,
+    relu2_clamp_scale: float | None = None,
 ) -> W4A16FusedMoeCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     scale_format = _normalize_scale_format(scale_format)
@@ -168,6 +172,9 @@ def compile_w4a16_fused_moe(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
@@ -559,6 +566,7 @@ def compile_w4a16_fused_moe(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         weight_layout=weight_layout,
         scale_format=scale_format,
         w13_layout=w13_layout,
@@ -848,6 +856,7 @@ def compile_w4a16_fused_moe(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         fc1_tile_n=fc1_tile_n,
         fc1_tile_k=fc1_tile_k,
         fc2_tile_n=fc2_tile_n,
@@ -965,6 +974,7 @@ def _w4a16_fused_moe_launch_flat(
     launcher: W4A16FusedMoeCompileResult | None = None,
     fc1_compact_span: TrellisCompactSpanBinding | None = None,
     fc2_compact_span: TrellisCompactSpanBinding | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     collect_activation_amax = bool(collect_activation_amax)
@@ -1014,7 +1024,11 @@ def _w4a16_fused_moe_launch_flat(
         ):
             raise ValueError("rot_scales must be contiguous fp16 on the input device")
         rot_rows = int(num_experts) if full_rotation else int(m) * int(topk)
-        rot_width = (6 if intermediate_hadamard else 3) * int(intermediate_size)
+        rot_width = (
+            6
+            if intermediate_hadamard
+            else (3 if validate_activation(activation) else 2)
+        ) * int(intermediate_size)
         min_rot_elems = rot_rows * rot_width
         if int(rot_scales.numel()) < min_rot_elems:
             raise ValueError(
@@ -1033,12 +1047,19 @@ def _w4a16_fused_moe_launch_flat(
         raise ValueError(
             "exact projection-major trellis_t256 rotation requires a_input_up"
         )
-    if full_rotation and not external_input_boundary and a_input_up is None:
+    launch_is_gated_early = validate_activation(activation)
+    if (
+        full_rotation
+        and launch_is_gated_early
+        and not external_input_boundary
+        and a_input_up is None
+    ):
         raise ValueError("full_rotation launch requires a distinct up A scratch")
     if a_input_up is None:
         a_input_up = a_input
     if (
         full_rotation
+        and launch_is_gated_early
         and not external_input_boundary
         and not intermediate_hadamard
         and a_input_up.data_ptr() == a_input.data_ptr()
@@ -1063,6 +1084,9 @@ def _w4a16_fused_moe_launch_flat(
         swiglu_alpha,
         swiglu_beta,
     )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        norm_activation, relu2_clamp_scale
+    )
     norm_scale_format = _normalize_scale_format(scale_format)
     norm_w13_layout = (
         w13_layout if weight_layout in ("modelopt", "trellis_t256") else "packed"
@@ -1074,25 +1098,36 @@ def _w4a16_fused_moe_launch_flat(
     )
     broadcast_suh = False
     if full_rotation:
-        if suh_gate_table is None or suh_up_table is None:
+        launch_is_gated = validate_activation(activation)
+        if suh_gate_table is None or (launch_is_gated and suh_up_table is None):
             raise ValueError(
                 "full_rotation launch requires suh_gate_table and suh_up_table"
+                if launch_is_gated
+                else "ungated full_rotation launch requires suh_gate_table"
+            )
+        if not launch_is_gated and suh_up_table is not None:
+            raise ValueError(
+                "ungated full_rotation launch does not accept suh_up_table"
             )
         if suh_gate_table.data_ptr() % 8 != 0:
             raise ValueError(
                 f"full_rotation requires 8-byte-aligned suh_gate_table, got {suh_gate_table.data_ptr():#x}"
             )
-        if suh_up_table.data_ptr() % 8 != 0:
-            raise ValueError(
-                f"full_rotation requires 8-byte-aligned suh_up_table, got {suh_up_table.data_ptr():#x}"
-            )
         suh_gate_arg = suh_gate_table.reshape(-1)
-        suh_up_arg = suh_up_table.reshape(-1)
         broadcast_suh = suh_gate_arg.numel() == hidden_size
-        if broadcast_suh != (suh_up_arg.numel() == hidden_size):
-            raise ValueError(
-                "suh gate/up tables must both be per-expert or both broadcast"
-            )
+        if launch_is_gated:
+            assert suh_up_table is not None
+            if suh_up_table.data_ptr() % 8 != 0:
+                raise ValueError(
+                    f"full_rotation requires 8-byte-aligned suh_up_table, got {suh_up_table.data_ptr():#x}"
+                )
+            suh_up_arg = suh_up_table.reshape(-1)
+            if broadcast_suh != (suh_up_arg.numel() == hidden_size):
+                raise ValueError(
+                    "suh gate/up tables must both be per-expert or both broadcast"
+                )
+        else:
+            suh_up_arg = suh_gate_arg
         rotation_input_dtype = _normalize_element_dtype(rotation_input.dtype)
     else:
         suh_gate_arg = _rot_scales_dummy(w13_global_scale.device)
@@ -1134,6 +1169,7 @@ def _w4a16_fused_moe_launch_flat(
             bool(swiglu_clamp_after_silu),
             float(swiglu_alpha),
             float(swiglu_beta),
+            relu2_clamp_scale,
             int(fc1_tile_k),
             int(fc1_tile_n),
             int(fc2_tile_k),
@@ -1168,6 +1204,7 @@ def _w4a16_fused_moe_launch_flat(
             bool(launcher.swiglu_clamp_after_silu),
             float(launcher.swiglu_alpha),
             float(launcher.swiglu_beta),
+            getattr(launcher, "relu2_clamp_scale", None),
             int(launcher.fc1_tile_k),
             int(launcher.fc1_tile_n),
             int(launcher.fc2_tile_k),
@@ -1393,6 +1430,7 @@ def _w4a16_fused_moe_launch_flat(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
         weight_layout=weight_layout,
         scale_format=scale_format,
         w13_layout=w13_layout,

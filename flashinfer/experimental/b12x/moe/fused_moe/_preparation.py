@@ -50,7 +50,11 @@ from b12x.moe._shared.kernels.w4a8.weights import (
     W4A8_DEFAULT_WEIGHT_PACK,
     normalize_w4a8_weight_pack,
 )
-from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
+from b12x.moe._shared.trellis_codebooks import (
+    LUT_E4M3,
+    PROCEDURAL_NPK,
+    normalize_trellis_bits,
+)
 from .planning import _packed_recipe
 from .weights import PreparedExperts
 from .execution import ExecutionCapacity, RoutingSpec
@@ -351,6 +355,7 @@ def _query(
             if plan.trellis_pair_kinds is None
             else tuple(sorted(plan.trellis_pair_kinds))
         ),
+        trellis_tier_bits=plan.trellis_tier_bits,
         intermediate_hadamard_blocks=plan.intermediate_hadamard_blocks,
         nrv2_rescale_scales=bool(
             has_nvfp4
@@ -393,6 +398,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         "trellis_pair_kinds": None
         if plan.trellis_pair_kinds is None
         else tuple(sorted(plan.trellis_pair_kinds)),
+        "trellis_tier_bits": plan.trellis_tier_bits,
         "intermediate_hadamard_blocks": plan.intermediate_hadamard_blocks,
     }
     if w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK:
@@ -410,6 +416,14 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
 def _decode_query(payload) -> MoeDecodeQuery:
     values = dict(payload)
     values["controls"] = FrozenMapping(values["controls"])
+    if values.get("trellis_tier_bits") is not None:
+        values["trellis_tier_bits"] = tuple(
+            normalize_trellis_bits(v) for v in values["trellis_tier_bits"]
+        )
+    if values.get("trellis_tile_config") is not None:
+        values["trellis_tile_config"] = tuple(
+            int(v) for v in values["trellis_tile_config"]
+        )
     return MoeDecodeQuery(**values)
 
 

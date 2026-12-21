@@ -96,6 +96,7 @@ class Caps(_impl.TPMoEScratchCaps):
                     if weight.trellis_pair_kinds is None
                     else tuple(sorted(weight.trellis_pair_kinds))
                 ),
+                trellis_tier_bits=weight.trellis_tier_bits,
                 intermediate_hadamard_blocks=weight.intermediate_hadamard_blocks,
             )
             if self.decode_config is None:

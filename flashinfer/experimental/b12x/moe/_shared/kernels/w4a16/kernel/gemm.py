@@ -616,8 +616,8 @@ class W4A16GemmKernel:
                 "dual_a is only valid for projection-major trellis_t256 FC1"
             )
         self.route_major_a = bool(route_major_a)
-        if self.route_major_a and not self.dual_a:
-            raise ValueError("route_major_a requires the exact dual-A FC1 path")
+        if self.route_major_a and not self.weight_layout_trellis256:
+            raise ValueError("route_major_a requires trellis_t256 FC1")
         self.fused_topk_sum = bool(fused_topk_sum)
         self.fused_sum_fp32 = bool(fused_sum_fp32)
         self.fused_sum_router_weights_fp32 = bool(fused_sum_fp32 and _FP32_TOPK_WEIGHTS)

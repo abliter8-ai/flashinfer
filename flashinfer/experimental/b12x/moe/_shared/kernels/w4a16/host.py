@@ -130,8 +130,6 @@ class W4A16BufferPlan:
 
 def validate_activation(activation: str) -> bool:
     activation = normalize_moe_activation(activation)
-    if activation == "clamped_relu2":
-        raise ValueError("W4A16 does not support activation='clamped_relu2'")
     return is_gated_moe_activation(activation)
 
 
@@ -515,16 +513,17 @@ def make_w4a16_packed_buffers(
         if need_rotation_a
         else None
     )
+    is_gated_prep = bool(getattr(prepared, "is_gated", True))
     rotation_a_up = (
-        rotation_a_gate
-        if need_rotation_a and bool(getattr(prepared, "intermediate_hadamard", False))
+        None
+        if not need_rotation_a or not is_gated_prep
+        else rotation_a_gate
+        if bool(getattr(prepared, "intermediate_hadamard", False))
         else torch.empty(
             (plan.routed_rows, int(prepared.hidden_size)),
             dtype=torch.float16,
             device=device,
         )
-        if need_rotation_a
-        else None
     )
     return W4A16PackedBuffers(
         intermediate_cache13=torch.empty(

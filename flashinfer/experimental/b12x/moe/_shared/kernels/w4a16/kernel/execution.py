@@ -19,7 +19,10 @@ import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.pointers import make_ptr
 from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
-from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x.moe._shared.kernels.w4a16.host import packed_gemm_scratch_elements
 from b12x.moe._shared.kernels.w4a16.host import plan_w4a16_buffers
 from b12x.moe._shared.kernels.w4a16.host import prefill_fused_sum_eligible
@@ -623,6 +626,7 @@ def run_w4a16_moe(
     route_pack_launches=None,
     routes_packed: bool = False,
     stream: cuda.CUstream | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> torch.Tensor:
     activation = normalize_moe_activation(activation)
     is_gated = validate_activation(activation)
@@ -631,6 +635,9 @@ def run_w4a16_moe(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     full_rotation = bool(full_rotation)
     external_input_boundary = bool(external_input_boundary)
@@ -780,11 +787,16 @@ def run_w4a16_moe(
     else:
         w13_layout = "packed"
     dual_a_required = bool(
-        intermediate_rotation_scales is not None
+        is_gated
+        and intermediate_rotation_scales is not None
         and weight_layout == "trellis_t256"
         and w13_layout == "trellis_t256_proj"
     )
-    if full_rotation and not dual_a_required:
+    if full_rotation and (
+        intermediate_rotation_scales is None
+        or weight_layout != "trellis_t256"
+        or (is_gated and not dual_a_required)
+    ):
         raise ValueError(
             "full_rotation requires projection-major trellis intermediate rotation"
         )
@@ -850,17 +862,27 @@ def run_w4a16_moe(
         intermediate_size_full = int(prepared.intermediate_size)
         # H-side tables may hold a single broadcast row; the kernels index them
         # with a zero expert stride.
-        rotation_width = (6 if intermediate_hadamard else 3) * intermediate_size_full
-        for name, table, shapes in (
+        rotation_width = (
+            6 if intermediate_hadamard else (3 if is_gated else 2)
+        ) * intermediate_size_full
+        if not is_gated and suh_up_table is not None:
+            raise ValueError("ungated full_rotation does not accept suh_up_table")
+        table_specs = [
             (
                 "suh_gate_table",
                 suh_gate_table,
                 ((num_local_experts, hidden_size), (1, hidden_size)),
             ),
-            (
-                "suh_up_table",
-                suh_up_table,
-                ((num_local_experts, hidden_size), (1, hidden_size)),
+            *(
+                [
+                    (
+                        "suh_up_table",
+                        suh_up_table,
+                        ((num_local_experts, hidden_size), (1, hidden_size)),
+                    )
+                ]
+                if is_gated
+                else []
             ),
             (
                 "svh_table",
@@ -872,7 +894,8 @@ def run_w4a16_moe(
                 intermediate_rotation_scales,
                 ((num_local_experts, rotation_width),),
             ),
-        ):
+        ]
+        for name, table, shapes in table_specs:
             if table is None:
                 raise ValueError(f"full_rotation requires {name}")
             if (
@@ -887,10 +910,13 @@ def run_w4a16_moe(
                     f"contiguous={table.is_contiguous()}"
                 )
         required_a = m * topk * hidden_size
-        for name, scratch in (
+        if not is_gated and rotation_a_up is not None:
+            raise ValueError("ungated full_rotation does not accept rotation_a_up")
+        scratch_specs = [
             ("rotation_a_gate", rotation_a_gate),
-            ("rotation_a_up", rotation_a_up),
-        ):
+            *([("rotation_a_up", rotation_a_up)] if is_gated else []),
+        ]
+        for name, scratch in scratch_specs:
             if scratch is None and external_input_boundary:
                 continue
             if scratch is None:
@@ -906,12 +932,14 @@ def run_w4a16_moe(
                     f"{required_a} elements"
                 )
         if not external_input_boundary:
-            assert rotation_a_gate is not None and rotation_a_up is not None
-            if (
-                not intermediate_hadamard
-                and rotation_a_gate.data_ptr() == rotation_a_up.data_ptr()
-            ):
-                raise ValueError("full_rotation gate/up A scratches must not alias")
+            assert rotation_a_gate is not None
+            if is_gated:
+                assert rotation_a_up is not None
+                if (
+                    not intermediate_hadamard
+                    and rotation_a_gate.data_ptr() == rotation_a_up.data_ptr()
+                ):
+                    raise ValueError("full_rotation gate/up A scratches must not alias")
     elif any(
         value is not None
         for value in (
@@ -1358,6 +1386,7 @@ def run_w4a16_moe(
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            relu2_clamp_scale=relu2_clamp_scale,
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=w13_layout,
@@ -1408,6 +1437,7 @@ def run_w4a16_moe(
             swiglu_clamp_after_silu,
             float(swiglu_alpha),
             float(swiglu_beta),
+            relu2_clamp_scale,
             weight_layout,
             scale_format,
             w13_layout,
@@ -1443,6 +1473,7 @@ def run_w4a16_moe(
             fused_launch.swiglu_clamp_after_silu,
             float(fused_launch.swiglu_alpha),
             float(fused_launch.swiglu_beta),
+            getattr(fused_launch, "relu2_clamp_scale", None),
             getattr(fused_launch, "weight_layout", "packed"),
             getattr(fused_launch, "scale_format", "e4m3_k16"),
             getattr(
@@ -1748,19 +1779,20 @@ def run_w4a16_moe(
             "(no calibration / tc-decode; direct routing requires full_rotation)"
         )
     if _intermediate_rotation:
+        rot_mult = (
+            6 if (intermediate_hadamard and full_rotation) else (3 if is_gated else 2)
+        )
         need = (
-            int(prepared.num_experts)
-            * (6 if intermediate_hadamard else 3)
-            * intermediate_size
+            int(prepared.num_experts) * rot_mult * intermediate_size
             if full_rotation
-            else int(m) * topk * 3 * intermediate_size
+            else int(m) * topk * rot_mult * intermediate_size
         )
         rot_arg = intermediate_rotation_scales.reshape(-1)
         if int(rot_arg.numel()) < need or rot_arg.dtype != torch.float16:
             raise ValueError(
                 "intermediate_rotation_scales must be fp16 with >= "
                 f"{need} elements ({'experts' if full_rotation else 'routes'}"
-                f"*{6 if intermediate_hadamard and full_rotation else 3}*intermediate); got "
+                f"*{rot_mult}*intermediate); got "
                 f"numel={int(rot_arg.numel())} dtype={rot_arg.dtype}"
             )
         rot_arg = rot_arg[:need]
@@ -1915,6 +1947,7 @@ def run_w4a16_moe(
             launcher=fused,
             fc1_compact_span=fc1_compact_span,
             fc2_compact_span=fc2_compact_span,
+            relu2_clamp_scale=relu2_clamp_scale,
         )
     else:
         torch.ops.b12x.w4a16_fused_moe_launch(

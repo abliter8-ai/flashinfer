@@ -1908,18 +1908,29 @@ def prepare_trellis256_moe_weights(
 
     have_gate_suh = gate_suh is not None
     have_up_suh = up_suh is not None
-    if have_gate_suh != have_up_suh:
-        raise ValueError(
-            "trellis_t256 projection input scales require both gate_suh and up_suh"
-        )
+    if is_gated:
+        if have_gate_suh != have_up_suh:
+            raise ValueError(
+                "trellis_t256 projection input scales require both gate_suh and up_suh"
+            )
+    elif have_up_suh:
+        raise ValueError("ungated trellis_t256 does not accept up_suh")
     if have_gate_suh:
-        if w13_layout != "trellis_t256_proj":
+        if is_gated and w13_layout != "trellis_t256_proj":
             raise ValueError(
                 "trellis_t256 gate_suh/up_suh bindings require "
                 "w13_layout='trellis_t256_proj'"
             )
-        assert gate_suh is not None and up_suh is not None
-        for name, scale in (("gate_suh", gate_suh), ("up_suh", up_suh)):
+        if not is_gated and w13_layout != "packed":
+            raise ValueError(
+                "ungated trellis_t256 gate_suh binding requires w13_layout='packed'"
+            )
+        assert gate_suh is not None
+        suh_pairs = [("gate_suh", gate_suh)]
+        if is_gated:
+            assert up_suh is not None
+            suh_pairs.append(("up_suh", up_suh))
+        for name, scale in suh_pairs:
             if scale.device != resolved_device:
                 raise ValueError(
                     f"trellis_t256 {name} must be on {resolved_device}, got {scale.device}"
@@ -1941,22 +1952,33 @@ def prepare_trellis256_moe_weights(
                 )
             if not scale.is_contiguous():
                 raise ValueError(f"trellis_t256 {name} must be contiguous")
-        if (gate_suh.shape[0] == 1) != (up_suh.shape[0] == 1):
+        if (
+            is_gated
+            and up_suh is not None
+            and (gate_suh.shape[0] == 1) != (up_suh.shape[0] == 1)
+        ):
             raise ValueError(
                 "trellis_t256 gate_suh and up_suh must both be per-expert "
                 "or both broadcast"
             )
 
+    required_rotations = (
+        (gate_suh, up_suh, intermediate_rotations, down_svh)
+        if is_gated
+        else (gate_suh, intermediate_rotations, down_svh)
+    )
     have_full_rotation = any(
         value is not None
         for value in (gate_suh, up_suh, intermediate_rotations, down_svh)
     )
     if have_full_rotation and not all(
-        value is not None
-        for value in (gate_suh, up_suh, intermediate_rotations, down_svh)
+        value is not None for value in required_rotations
     ):
         raise ValueError(
             "full-rotation trellis_t256 requires gate_suh, up_suh, "
+            "intermediate_rotations, and down_svh"
+            if is_gated
+            else "ungated full-rotation trellis_t256 requires gate_suh, "
             "intermediate_rotations, and down_svh"
         )
     if have_full_rotation:
@@ -1969,7 +1991,7 @@ def prepare_trellis256_moe_weights(
             (
                 "intermediate_rotations",
                 intermediate_rotations,
-                ((num_experts, 3 * intermediate_size),),
+                ((num_experts, (3 if is_gated else 2) * intermediate_size),),
             ),
             (
                 "down_svh",
@@ -2492,19 +2514,25 @@ def _finalize_prepared_trellis_weights(
     intermediate_hadamard: bool = False,
     fc1_cpu_descriptors: torch.Tensor | None = None,
     fc2_cpu_descriptors: torch.Tensor | None = None,
+    allocate=None,
 ) -> PreparedW4A16MoeWeights:
     """Shared validation and construction tail of the trellis preparers."""
 
-    for name, scale, shapes in (
+    scale_entries = [
         ("gate_suh", gate_suh, ((1, hidden_size), (num_experts, hidden_size))),
-        ("up_suh", up_suh, ((1, hidden_size), (num_experts, hidden_size))),
+        *(
+            [("up_suh", up_suh, ((1, hidden_size), (num_experts, hidden_size)))]
+            if up_suh is not None
+            else []
+        ),
         (
             "intermediate_rotations",
             intermediate_rotations,
             ((num_experts, rotation_columns),),
         ),
         ("down_svh", down_svh, ((1, hidden_size), (num_experts, hidden_size))),
-    ):
+    ]
+    for name, scale, shapes in scale_entries:
         if (
             scale.device != device
             or scale.dtype != torch.float16
@@ -2517,7 +2545,7 @@ def _finalize_prepared_trellis_weights(
             )
         if not bool(torch.all(torch.isfinite(scale))):
             raise ValueError(f"{name} contains non-finite values")
-    if (gate_suh.shape[0] == 1) != (up_suh.shape[0] == 1):
+    if up_suh is not None and (gate_suh.shape[0] == 1) != (up_suh.shape[0] == 1):
         raise ValueError("gate_suh and up_suh must both be broadcast or per-expert")
 
     tile_config = tuple(int(value) for value in tile_config)
@@ -2535,8 +2563,10 @@ def _finalize_prepared_trellis_weights(
     if (fc1_tile_k * fc1_tile_n) // 64 != (fc2_tile_k * fc2_tile_n) // 64:
         raise ValueError("FC1 and FC2 pair tiles must use the same CTA thread count")
 
+    alloc = torch.empty if allocate is None else allocate
     if dummy_scale is None:
-        dummy_scale = torch.zeros(4, dtype=torch.uint8, device=device)
+        dummy_scale = alloc((4,), dtype=torch.uint8, device=device)
+        dummy_scale.zero_()
     elif (
         dummy_scale.device != device
         or dummy_scale.dtype != torch.uint8
@@ -2548,7 +2578,12 @@ def _finalize_prepared_trellis_weights(
             "dummy_scale must be contiguous aligned uint8[4] on the weight device"
         )
     if workspace is None:
-        workspace = _make_workspace(device, max_blocks_per_sm=4)
+        ws_tmp = _make_workspace(device, max_blocks_per_sm=4)
+        if allocate is not None:
+            workspace = allocate(ws_tmp.shape, dtype=ws_tmp.dtype, device=device)
+            workspace.copy_(ws_tmp)
+        else:
+            workspace = ws_tmp
     elif (
         workspace.device != device
         or workspace.dtype != torch.int32
@@ -2585,7 +2620,9 @@ def _finalize_prepared_trellis_weights(
             name="fc2 P33_P43 descriptors",
             cpu_descriptors=fc2_cpu_descriptors,
         )
-    global_scale = torch.ones((num_experts,), dtype=torch.float32, device=device)
+    global_scale = alloc((num_experts,), dtype=torch.float32, device=device)
+    global_scale.fill_(1.0)
+    is_gated = up_suh is not None
     return PreparedW4A16MoeWeights(
         w13=w13.view(torch.int32) if w13.dtype == torch.int16 else w13,
         w13_scale=dummy_scale,
@@ -2597,12 +2634,12 @@ def _finalize_prepared_trellis_weights(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         num_experts=num_experts,
-        is_gated=True,
+        is_gated=is_gated,
         params_dtype=params_dtype,
         fc1_tile_n=fc1_tile_n,
         fc2_tile_n=fc2_tile_n,
         source_format="exl3",
-        w13_layout="trellis_t256_proj",
+        w13_layout="trellis_t256_proj" if is_gated else "packed",
         weight_layout="trellis_t256",
         scale_format="e4m3_k32",
         trellis=TrellisWeightState(

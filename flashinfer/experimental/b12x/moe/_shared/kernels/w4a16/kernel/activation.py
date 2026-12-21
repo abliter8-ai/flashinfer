@@ -13,7 +13,10 @@ from b12x.moe._shared.kernels.activations import SWIGLUOAI_UNINTERLEAVE
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import cutlass
-from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x.moe._shared.kernels.w4a16.host import validate_activation
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _covering_count,
@@ -34,6 +37,7 @@ class W4A16ActivationKernel:
         swiglu_clamp_after_silu: bool = False,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        relu2_clamp_scale: float | None = None,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -42,6 +46,9 @@ class W4A16ActivationKernel:
             swiglu_limit,
             swiglu_alpha,
             swiglu_beta,
+        )
+        relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+            activation, relu2_clamp_scale
         )
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -59,6 +66,10 @@ class W4A16ActivationKernel:
         self.swiglu_limit = 0.0 if swiglu_limit is None else swiglu_limit
         self.swiglu_alpha = float(swiglu_alpha)
         self.swiglu_beta = float(swiglu_beta)
+        self.has_relu2_clamp = relu2_clamp_scale is not None
+        self.relu2_clamp_scale = (
+            0.0 if relu2_clamp_scale is None else float(relu2_clamp_scale)
+        )
         self.element_dtype = element_dtype
         self.is_fp16 = element_dtype == "fp16"
         self.fast_math = bool(fast_math)
@@ -78,6 +89,8 @@ class W4A16ActivationKernel:
             self.swiglu_clamp_after_silu,
             self.swiglu_alpha,
             self.swiglu_beta,
+            self.has_relu2_clamp,
+            self.relu2_clamp_scale,
             self.element_dtype,
             self.fast_math,
             self.cta_threads,
@@ -196,6 +209,9 @@ class W4A16ActivationKernel:
                     )
             else:
                 x = fc1_flat[idx].to(cutlass.Float32)
+                if cutlass.const_expr(self.has_relu2_clamp):
+                    cscale = cutlass.Float32(self.relu2_clamp_scale)
+                    x = cscale * cute.math.tanh(x / cscale, fastmath=self.fast_math)
                 if x < cutlass.Float32(0.0):
                     x = cutlass.Float32(0.0)
                 activated_flat[idx] = self._cast_elem(x * x)

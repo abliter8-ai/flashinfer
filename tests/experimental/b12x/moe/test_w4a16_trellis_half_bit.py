@@ -1278,7 +1278,7 @@ def test_half_bit_fail_closed_regressions_across_all_boundaries() -> None:
         W4A16MixedTrellisKernel(
             driver=mul1_k25_moe, tier0=mul1_k25_moe, tier1=mul1_k25_moe
         )
-    with pytest.raises(ValueError, match="mul1"):
+    with pytest.raises(ValueError, match="match the sum"):
         W4A16MixedTrellis3Kernel(
             driver=mul1_k25_moe,
             tier0=mul1_k25_moe,
