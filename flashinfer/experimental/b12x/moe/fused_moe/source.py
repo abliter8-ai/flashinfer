@@ -185,8 +185,13 @@ class TrellisSource:
                     )
                 cb = normalize_trellis_bits(bit)
                 validate_codebook_bits(self.config.codebook.value, cb)
-                if self.config.codebook.value == "mcg" and cb < 3:
-                    raise ValueError("MCG trellis execution requires at least K3")
+                if self.config.codebook.value == "mcg":
+                    if cb < 3:
+                        raise ValueError("MCG trellis execution requires at least K3")
+                    if len(raw_tiers) in (2, 3) and cb > 5:
+                        raise ValueError(
+                            "2- and 3-tier mixed MCG trellis execution supports only K3, K4, and K5"
+                        )
                 norm_list.append(cb)
             if len(set(norm_list)) != len(norm_list):
                 raise ValueError(

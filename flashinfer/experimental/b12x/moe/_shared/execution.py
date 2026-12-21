@@ -535,8 +535,13 @@ class MoEWeightPreparationPlan:
                         raise ValueError(
                             f"half-bit Trellis tier rate {tb} bpw requires W4A16-only quant_modes"
                         )
-                    if codebook == "mcg" and tb < 3:
-                        raise ValueError("MCG Trellis weights require trellis_bits>=3")
+                    if codebook == "mcg":
+                        if tb < 3:
+                            raise ValueError("MCG Trellis weights require trellis_bits>=3")
+                        if len(raw_tiers) in (2, 3) and tb > 5:
+                            raise ValueError(
+                                "2- and 3-tier mixed MCG Trellis execution supports only K3, K4, and K5"
+                            )
                 tier_bits = tuple(sorted(raw_tiers))
             blocks = (
                 None

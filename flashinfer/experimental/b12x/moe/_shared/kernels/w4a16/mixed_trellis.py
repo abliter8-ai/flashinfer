@@ -47,6 +47,7 @@ from b12x.moe._shared.kernels.activations import (
     normalize_relu2_clamp_scale_for_activation,
 )
 from b12x.moe._shared.trellis_codebooks import (
+    codebook_requires_lut,
     MUL1,
     TRELLIS256_BITS,
     TRELLIS256_INTEGER_BITS,
@@ -103,12 +104,6 @@ class MixedTrellisCompileResult:
     relu2_clamp_scale: float | None = None
     route_pack_launches: object | None = None
 
-    @property
-    def trellis_lut(self) -> torch.Tensor:
-        return _trellis256_execution_lut(
-            torch.device("cuda", torch.cuda.current_device()),
-            self.trellis_codebook,
-        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -157,6 +152,7 @@ class MixedTrellisBinding:
     up_suh_ptr: object
     global_to_combined_ptr: object
     down_svh_ptr: object
+    trellis_lut_ptr: object
 
 
 @dataclass(frozen=True)
@@ -181,6 +177,7 @@ class MixedTrellis3Binding:
     up_suh_ptr: object
     global_to_combined_ptr: object
     down_svh_ptr: object
+    trellis_lut_ptr: object
 
 
 @dataclass(frozen=True)
@@ -205,6 +202,7 @@ class MixedTrellis4Binding:
     up_suh_ptr: object
     global_to_combined_ptr: object
     down_svh_ptr: object
+    trellis_lut_ptr: object
 
 
 @dataclass
@@ -4096,6 +4094,16 @@ def bind_mixed_trellis(
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
+        trellis_lut_ptr=make_ptr(
+            cutlass.Uint8,
+            (
+                _trellis256_execution_lut(device, launch.trellis_codebook).data_ptr()
+                if codebook_requires_lut(launch.trellis_codebook)
+                else rotations.gate_suh.data_ptr()
+            ),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
     )
 
 
@@ -4214,14 +4222,7 @@ def run_bound_mixed_trellis(
         binding.intermediate_rotations_ptr,
         binding.gate_suh_ptr,
         binding.up_suh_ptr,
-        make_ptr(
-            cutlass.Uint8,
-            _trellis256_execution_lut(
-                binding.device, launch.trellis_codebook
-            ).data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
+        binding.trellis_lut_ptr,
         Int32(launch.tier0_num_experts),
         Int32(launch.tier1_num_experts),
         Int32(binding.fc2_counts[0]),
@@ -4486,6 +4487,16 @@ def bind_mixed_trellis3(
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
+        trellis_lut_ptr=make_ptr(
+            cutlass.Uint8,
+            (
+                _trellis256_execution_lut(device, launch.trellis_codebook).data_ptr()
+                if codebook_requires_lut(launch.trellis_codebook)
+                else rotations.gate_suh.data_ptr()
+            ),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
     )
 
 
@@ -4610,14 +4621,7 @@ def run_bound_mixed_trellis3(
         binding.intermediate_rotations_ptr,
         binding.gate_suh_ptr,
         binding.up_suh_ptr,
-        make_ptr(
-            cutlass.Uint8,
-            _trellis256_execution_lut(
-                binding.device, launch.trellis_codebook
-            ).data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
+        binding.trellis_lut_ptr,
         Int32(int(launch.tier0_num_experts)),
         Int32(int(launch.tier1_num_experts)),
         Int32(int(launch.tier2_num_experts)),
@@ -4893,6 +4897,16 @@ def bind_mixed_trellis4(
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
+        trellis_lut_ptr=make_ptr(
+            cutlass.Uint8,
+            (
+                _trellis256_execution_lut(device, launch.trellis_codebook).data_ptr()
+                if codebook_requires_lut(launch.trellis_codebook)
+                else rotations.gate_suh.data_ptr()
+            ),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
     )
 
 
@@ -5018,14 +5032,7 @@ def run_bound_mixed_trellis4(
         binding.intermediate_rotations_ptr,
         binding.gate_suh_ptr,
         binding.up_suh_ptr,
-        make_ptr(
-            cutlass.Uint8,
-            _trellis256_execution_lut(
-                binding.device, launch.trellis_codebook
-            ).data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
+        binding.trellis_lut_ptr,
         Int32(int(launch.tier0_num_experts)),
         Int32(int(launch.tier1_num_experts)),
         Int32(int(launch.tier2_num_experts)),

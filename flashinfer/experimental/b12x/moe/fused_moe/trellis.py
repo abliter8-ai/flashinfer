@@ -935,8 +935,6 @@ def _projection_prepared(
         tuple(tier.w13 for tier in tiers), allocate=allocate
     )
     tiers = [replace(tier, w13=w13) for tier, w13 in zip(tiers, tier_w13, strict=True)]
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
     combined_w2, tier_w2 = _coalesce_payloads(
         tuple(tier.w2 for tier in tiers), allocate=allocate
     )

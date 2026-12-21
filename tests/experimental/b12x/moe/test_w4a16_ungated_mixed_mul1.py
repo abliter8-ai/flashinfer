@@ -143,6 +143,25 @@ def _mul1_config(granularity: str = "per_expert_projection") -> TrellisConfig:
 
 
 def test_trellis_source_tier_bits_validation() -> None:
+    mcg_cfg = TrellisConfig.from_dict(
+        {
+            "version": 2,
+            "codebook": "mcg",
+            "rate": {"granularity": "per_expert"},
+            "scale": {
+                "input_scales": {"vectors": "per_expert", "gains": "none"},
+                "intermediate_scales": {"vectors": "per_expert", "gains": "none"},
+                "output_scales": {"vectors": "per_expert", "gains": "none"},
+            },
+            "transform": {
+                "projection": {"kind": "scaled_hadamard", "block_size": 128},
+                "expert": {"kind": "none"},
+            },
+        }
+    )
+    for bad_mcg in ((3, 6), (3, 4, 6)):
+        with pytest.raises(ValueError, match="supports only K3, K4, and K5"):
+            TrellisSource(config=mcg_cfg, tier_bits=bad_mcg)
     cfg = _mul1_config("per_expert_projection")
     src3 = TrellisSource(config=cfg, tier_bits=(3, 2.5, 2))
     assert src3.tier_bits == (2, 2.5, 3)
@@ -1148,9 +1167,29 @@ def test_gpu_mixed_mul1_multicta_carveout_prefill_and_tp_extent(
     ep_active = ep
     req = ep.request(name=f"mixed_cov_{m}_{first_slot}", prepare_call=_make_call)
 
-    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
-        sess.prepare((req,))
-        scratch = _alloc_scratch(ep_active.scratch_specs())
+    carveouts_seen: list[object] = []
+    if override_cfg is not None:
+        import b12x.moe._shared.kernels.w4a16.mixed_trellis as _mt_mod
+
+        _orig_carveout = _mt_mod._cooperative_smem_carveout
+
+        def _spy_carveout(*a, **kw):
+            res = _orig_carveout(*a, **kw)
+            carveouts_seen.append(res)
+            return res
+
+        _mt_mod._CACHE4.clear()
+        _mt_mod._cooperative_smem_carveout = _spy_carveout
+
+    try:
+        with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+            sess.prepare((req,))
+            scratch = _alloc_scratch(ep_active.scratch_specs())
+    finally:
+        if override_cfg is not None:
+            _mt_mod._cooperative_smem_carveout = _orig_carveout
+    if override_cfg is not None:
+        assert carveouts_seen and all(c is not None for c in carveouts_seen)
 
     gen = torch.Generator(device="cpu").manual_seed(777 + m)
     x = (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 0.8).to(
@@ -1202,3 +1241,135 @@ def test_gpu_mixed_mul1_multicta_carveout_prefill_and_tp_extent(
 
     cos = F.cosine_similarity(out.float().reshape(1, -1), ref.reshape(1, -1)).item()
     assert cos > 0.9999, f"cosine similarity {cos} below 0.9999 (m={m}, first_slot={first_slot})"
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires SM120 or SM121 GPU")
+@pytest.mark.parametrize("tier_bits", [(2, 3, 4), (2.5, 3, 3.5, 4)])
+def test_gpu_mixed_mul1_zero_lut_and_cold_cudagraph_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    tier_bits: tuple[int | float, ...],
+) -> None:
+    import b12x.moe._shared.kernels.w4a16.mixed_trellis as mixed_trellis_mod
+    from b12x._lib.device_constants import clear_device_constants
+
+    def _forbid_lut(*_args, **_kwargs):
+        raise AssertionError("table-free MUL1 mixed-Trellis must never materialize E4M3 LUT")
+
+    monkeypatch.setattr(mixed_trellis_mod, "_trellis256_execution_lut", _forbid_lut)
+    clear_device_constants()
+
+    device = torch.device("cuda")
+    num_experts, hidden, inter, top_k, m, max_tokens = 16, 256, 256, 4, 6, 16
+    codes, rate_bytes, in_sc, inter_sc, out_sc, _raw = _build_synthetic_mixed_layer(
+        num_experts=num_experts,
+        hidden=hidden,
+        inter=inter,
+        tier_bits=tier_bits,
+        seed=4200 + len(tier_bits),
+    )
+    wp = fused_moe.plan_weights(
+        source=TrellisSource(
+            config=_mul1_config("per_expert_projection"),
+            tier_bits=tier_bits,
+        ),
+        activation=ActivationSpec(
+            mode=ActivationMode.A16,
+            nonlinearity="clamped_relu2",
+            relu2_clamp_scale=16.0,
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=MoEGeometry(
+            num_experts=num_experts, hidden_size=hidden, intermediate_size=inter
+        ),
+    )
+    pe = fused_moe.prepare_weights(
+        plan=wp,
+        weights=TrellisWeights(
+            codes=codes,
+            rate=rate_bytes,
+            input_scales=ScaleFactors(vectors=in_sc),
+            intermediate_scales=ScaleFactors(vectors=inter_sc),
+            output_scales=ScaleFactors(vectors=out_sc),
+        ),
+        device=device,
+    )
+    ep = fused_moe.plan_execution(
+        experts=pe,
+        capacity=ExecutionCapacity(max_tokens=max_tokens, top_k=top_k),
+    )
+
+    def _alloc_scratch(specs):
+        return {
+            spec.name: torch.empty(spec.nbytes, dtype=torch.uint8, device=device)
+            for spec in specs
+        }
+
+    x_cap = torch.zeros((max_tokens, hidden), dtype=torch.bfloat16, device=device)
+    w_cap = torch.full((max_tokens, top_k), 0.25, dtype=torch.float32, device=device)
+    ids_cap = torch.zeros((max_tokens, top_k), dtype=torch.int32, device=device)
+    out_cap = torch.empty((max_tokens, hidden), dtype=torch.bfloat16, device=device)
+
+    def _make_call(state):
+        scr = _alloc_scratch(state.scratch.scratch_specs())
+        bnd = state.bind(
+            a=x_cap,
+            experts=pe,
+            topk_weights=w_cap,
+            topk_ids=ids_cap,
+            output=out_cap,
+            scratch=scr,
+        )
+        return PreparedCall(run=lambda: state.run(binding=bnd), produce=lambda: None)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        sess.prepare((ep.request(name=f"cold_cap_{len(tier_bits)}", prepare_call=_make_call),))
+        scratch = _alloc_scratch(ep.scratch_specs())
+
+    # Clear constants again right before bind + CUDA graph capture with NO prior eager launch.
+    clear_device_constants()
+    gen = torch.Generator(device="cpu").manual_seed(9100 + len(tier_bits))
+    x = (torch.randn((m, hidden), generator=gen, dtype=torch.float32) * 0.6).to(
+        device=device, dtype=torch.bfloat16
+    )
+    ids = torch.stack(
+        [
+            torch.randperm(num_experts, generator=gen, dtype=torch.int32)[:top_k]
+            for _ in range(m)
+        ]
+    ).to(device=device)
+    w = torch.softmax(
+        torch.randn((m, top_k), generator=gen, dtype=torch.float32), dim=-1
+    ).to(device=device)
+    out = torch.full((m, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    bnd = fused_moe.bind(
+        a=x,
+        experts=pe,
+        topk_weights=w,
+        topk_ids=ids,
+        output=out,
+        scratch=scratch,
+        plan=ep,
+    )
+    torch.cuda.synchronize(device)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fused_moe.run(binding=bnd)
+    out.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out).all()
+
+    eager = torch.empty_like(out)
+    bnd_eager = fused_moe.bind(
+        a=x,
+        experts=pe,
+        topk_weights=w,
+        topk_ids=ids,
+        output=eager,
+        scratch=scratch,
+        plan=ep,
+    )
+    fused_moe.run(binding=bnd_eager)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out, eager)

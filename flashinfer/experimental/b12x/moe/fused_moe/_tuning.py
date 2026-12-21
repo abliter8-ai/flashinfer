@@ -17,6 +17,8 @@ from b12x.moe._shared.trellis_codebooks import (
     TRELLIS256_BITS,
     is_canonical_trellis_bits,
     is_half_bit_trellis,
+    mixed_trellis_max_planner_bits,
+    mixed_trellis_max_route_block_size,
     trellis_planner_weight_bits,
 )
 
@@ -465,22 +467,6 @@ def _mixed_trellis_w4a16_tunable(query: MoeDecodeQuery) -> bool:
     )
 
 
-def _mixed_trellis_max_planner_bits(query: MoeDecodeQuery) -> int:
-    if query.trellis_tier_bits:
-        return max(trellis_planner_weight_bits(b) for b in query.trellis_tier_bits)
-    return 5
-
-
-def _mixed_trellis_max_route_block_size(query: MoeDecodeQuery) -> int:
-    if (
-        query.trellis_tier_bits is not None
-        and len(query.trellis_tier_bits) == 4
-        and max(query.trellis_tier_bits) >= 5
-    ):
-        return 32
-    return 48
-
-
 def _validate_w4a16_launch(query, config):
     knobs = (
         config.w4a16_tile_config,
@@ -541,7 +527,7 @@ def _validate_w4a16_launch(query, config):
     if is_mixed_trellis:
         if tiles[0] < 128:
             raise ValueError("mixed Trellis FC1 requires tile_k >= 128")
-        if block > _mixed_trellis_max_route_block_size(query):
+        if block > mixed_trellis_max_route_block_size(query.trellis_tier_bits):
             raise ValueError(
                 "mixed Trellis route-block size exceeds cooperative tier budget"
             )
@@ -572,7 +558,7 @@ def _validate_w4a16_launch(query, config):
         "e4m3_k32" if is_trellis else (query.w4a16_scale_format or "e4m3_k16")
     )
     weight_bits = (
-        _mixed_trellis_max_planner_bits(query)
+        mixed_trellis_max_planner_bits(query.trellis_tier_bits)
         if is_mixed_trellis
         else trellis_planner_weight_bits(query.trellis_bits or 3)
         if is_uniform_trellis
@@ -2967,7 +2953,7 @@ def _tuning_parameters(query, device):
             for a, b in product(fc1_mixed_tiles, _W4A16_MOE_TILES)
             if a[0] * a[1] == b[0] * b[1]
         )
-        max_mixed_bsm = _mixed_trellis_max_route_block_size(query)
+        max_mixed_bsm = mixed_trellis_max_route_block_size(query.trellis_tier_bits)
         blocks = (
             (query.w4a16_block_size_m,)
             if query.w4a16_block_size_m is not None
@@ -3303,7 +3289,7 @@ def _tuning_parameters(query, device):
     if is_mixed_trellis:
         from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
 
-        _max_mbsm = _mixed_trellis_max_route_block_size(query)
+        _max_mbsm = mixed_trellis_max_route_block_size(query.trellis_tier_bits)
         _mixed_default_bsm = min(
             query.w4a16_block_size_m
             if query.w4a16_block_size_m is not None

@@ -13240,9 +13240,7 @@ def _resolve_trellis_route_block_size(
         if is_mixed
         else trellis_planner_weight_bits(caps.weight_plan.trellis_bits or 3)
     )
-    fc1_rows = (
-        caps.n if is_mixed else _activation_w1_rows(caps.weight_plan.activation, caps.n)
-    )
+    fc1_rows = caps.n
     for block_rows in reversed(candidates):
         fc2_block = 8 if (is_mixed and block_rows in (32, 64)) else block_rows
         phases = (
