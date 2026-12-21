@@ -577,9 +577,8 @@ def plan_weights(
             if trellismx
             else (128, 128, 128, 128)
             if source.tier_bits is not None
+            or (config.codebook.value == "mcg" and source.uniform_bits is None)
             or (expert.kind == "intermediate_hadamard" and bits == 2)
-            else (128, 256, 64, 256)
-            if config.codebook.value == "mcg" and source.uniform_bits is None
             else (64, 256, 64, 256)
             if geometry.intermediate_size % 256 == 0 and geometry.hidden_size % 256 == 0
             else (64, 128, 64, 128)

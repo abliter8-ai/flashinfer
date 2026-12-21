@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import math
 import numbers
+from collections.abc import Sequence
 from typing import TypeAlias
 
 TrellisBits: TypeAlias = int | float
@@ -177,6 +178,26 @@ def trellis_planner_weight_bits(bits: TrellisBits) -> int:
     """Conservative integer weight-bit width for W4A16 tile-config planning."""
 
     return max(4, (trellis_half_bits(bits) + 1) // 2)
+
+
+def mixed_trellis_max_planner_bits(
+    tier_bits: Sequence[TrellisBits] | None, *, default: int = 5
+) -> int:
+    """Conservative W4A16 tile-planner bit width across a mixed-Trellis tier tuple."""
+
+    if tier_bits:
+        return max(trellis_planner_weight_bits(b) for b in tier_bits)
+    return int(default)
+
+
+def mixed_trellis_max_route_block_size(
+    tier_bits: Sequence[TrellisBits] | None, *, default: int = 48
+) -> int:
+    """Maximum packed route block size supported by mixed-Trellis shared memory."""
+
+    if tier_bits is not None and len(tier_bits) == 4 and max(tier_bits) >= 5:
+        return 32
+    return int(default)
 
 
 def encode_trellis_rate_nibble(bits: TrellisBits) -> int:

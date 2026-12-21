@@ -370,6 +370,7 @@ class W4A16FusedMoeKernel:
         # intermediate chain still runs inside the kernel; only the input
         # rotation phase is skipped and A stays token-major.
         self.external_input_boundary = bool(external_input_boundary)
+        self.full_rotation = bool(full_rotation)
         if self.intermediate_rotation:
             if weight_layout != "trellis_t256":
                 raise ValueError(
@@ -385,15 +386,19 @@ class W4A16FusedMoeKernel:
                         "intermediate_rotation requires gated silu (with optional "
                         "swiglu_limit) or unclamped situ"
                     )
-            elif activation not in {"relu2", "clamped_relu2"}:
-                raise ValueError(
-                    "ungated intermediate_rotation requires relu2 or clamped_relu2"
-                )
+            else:
+                if activation not in {"relu2", "clamped_relu2"}:
+                    raise ValueError(
+                        "ungated intermediate_rotation requires relu2 or clamped_relu2"
+                    )
+                if not self.full_rotation:
+                    raise ValueError(
+                        "ungated intermediate_rotation requires full_rotation"
+                    )
             if int(intermediate_size) % 128 != 0:
                 raise ValueError(
                     "intermediate_rotation requires intermediate_size % 128 == 0"
                 )
-        self.full_rotation = bool(full_rotation)
         if self.external_input_boundary and not self.full_rotation:
             raise ValueError(
                 "external_input_boundary requires full_rotation (the intermediate "
@@ -431,6 +436,8 @@ class W4A16FusedMoeKernel:
             if int(hidden_size) % 128 != 0:
                 raise ValueError("full_rotation requires hidden_size % 128 == 0")
         if self.intermediate_hadamard:
+            if not is_gated:
+                raise ValueError("intermediate Hadamard requires a gated activation")
             if not self.full_rotation:
                 raise ValueError("intermediate Hadamard requires full rotation")
             if self.trellis_codebook == MUL1 or is_half_bit_trellis(self.trellis_bits):
@@ -3508,6 +3515,13 @@ class W4A16FusedMoeKernel:
                     )
             else:
                 x = fc1_bf16_flat[idx].to(cutlass.Float32)
+                if cutlass.const_expr(self.has_relu2_clamp):
+                    cscale = cutlass.Float32(self.relu2_clamp_scale)
+                    inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
+                    x = self._cast_elem(
+                        cscale
+                        * cute.math.tanh(x * inv_cscale, fastmath=self.fast_math)
+                    ).to(cutlass.Float32)
                 if x < cutlass.Float32(0.0):
                     x = cutlass.Float32(0.0)
                 activated_bf16_flat[idx] = self._cast_elem(x * x)

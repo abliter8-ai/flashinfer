@@ -129,7 +129,11 @@ from b12x.moe._shared.trellis_codebooks import PROCEDURAL_NPK
 from b12x.moe._shared.trellis_codebooks import TRELLIS256_BITS
 from b12x.moe._shared.trellis_codebooks import is_half_bit_trellis
 from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
-from b12x.moe._shared.trellis_codebooks import trellis_planner_weight_bits
+from b12x.moe._shared.trellis_codebooks import (
+    mixed_trellis_max_planner_bits,
+    mixed_trellis_max_route_block_size,
+    trellis_planner_weight_bits,
+)
 from b12x.preparation import DeviceIdentity
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
@@ -344,6 +348,7 @@ class TPW4A16Workspace:
     planned_swiglu_limit: float | None = None
     planned_swiglu_alpha: float = 1.0
     planned_swiglu_beta: float = 0.0
+    planned_relu2_clamp_scale: float | None = None
     planned_scale_format: str = "e4m3_k16"
     planned_collect_activation_amax: bool = False
     planned_pipeline_stages: int | None = None
@@ -3355,7 +3360,7 @@ def _launch_smem_prequant_route(
                 *hist_args,
                 compile_spec=spec,
             )
-            if not planning() and torch.cuda.is_initialized():
+            if not planning():
                 _SMEM_PREQUANT_CACHE[cache_hist_key] = compiled_hist
         run_compiled(compiled_hist, hist_args)
 
@@ -5839,10 +5844,8 @@ def _plan_core_workspace(
                 if w4a16_block_size_m is not None
                 else select_route_block_size_m(token_capacity, topk, route_E)
             )
-            max_mixed_bsm = (
-                32
-                if (len(resolved_tiers) == 4 and max(resolved_tiers) >= 5)
-                else _PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE
+            max_mixed_bsm = mixed_trellis_max_route_block_size(
+                resolved_tiers, default=_PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE
             )
             block_size_m = min(block_size_m, max_mixed_bsm)
             route_slots_capacity = max_packed_route_slots(
@@ -5950,17 +5953,7 @@ def _plan_core_workspace(
                 full_rotation=True,
                 projection_mixed_trellis=True,
                 trellis_bits=3,
-                trellis_tile_config=trellis_tile_config
-                or (
-                    (128, 256, 64, 256)
-                    if (
-                        trellis_codebook == "mcg"
-                        and trellis_tier_bits is None
-                        and int(k) % 256 == 0
-                        and int(n) % 256 == 0
-                    )
-                    else (128, 128, 128, 128)
-                ),
+                trellis_tile_config=trellis_tile_config or (128, 128, 128, 128),
                 trellis_tier_bits=resolved_tiers,
                 trellis_codebook=trellis_codebook,
                 intermediate_hadamard=False,
@@ -6925,6 +6918,7 @@ def _materialize_workspace_from_core_arena(
             planned_swiglu_limit=plan.swiglu_limit,
             planned_swiglu_alpha=plan.swiglu_alpha,
             planned_swiglu_beta=plan.swiglu_beta,
+            planned_relu2_clamp_scale=plan.relu2_clamp_scale,
             state_E=plan.state_E,
             weight_E=plan.weight_E,
             route_E=plan.route_E,
@@ -12553,11 +12547,7 @@ def _plan_projection_mixed_trellis_launches(
     rotation_input_dtype = _w4a16_element_dtype(core_plan.dtype)
     codebook = core_plan.trellis_codebook or "mcg"
     tiers = resolve_mixed_trellis_tiers(codebook, core_plan.trellis_tier_bits)
-    tile_cfg = core_plan.trellis_tile_config or (
-        (128, 256, 64, 256)
-        if (codebook == "mcg" and core_plan.trellis_tier_bits is None)
-        else (128, 128, 128, 128)
-    )
+    tile_cfg = core_plan.trellis_tile_config or (128, 128, 128, 128)
 
     with torch.cuda.device(core_plan.device):
         props = torch.cuda.get_device_properties(core_plan.device)
@@ -13231,13 +13221,11 @@ def _resolve_trellis_route_block_size(
     budget = int(props.shared_memory_per_block_optin) - 512
     is_mixed = _uses_projection_mixed_trellis(caps.weight_plan)
     max_mixed_bsm = (
-        32
-        if (
-            is_mixed
-            and caps.weight_plan.trellis_tier_bits is not None
-            and len(caps.weight_plan.trellis_tier_bits) == 4
-            and max(caps.weight_plan.trellis_tier_bits) >= 5
+        mixed_trellis_max_route_block_size(
+            caps.weight_plan.trellis_tier_bits,
+            default=_PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE,
         )
+        if is_mixed
         else _PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE
     )
     candidates = route_block_sizes_for_capacity(
@@ -13248,10 +13236,7 @@ def _resolve_trellis_route_block_size(
     if is_mixed:
         candidates = tuple(b for b in candidates if b <= max_mixed_bsm)
     planner_bits = (
-        max(
-            trellis_planner_weight_bits(b)
-            for b in (caps.weight_plan.trellis_tier_bits or (5,))
-        )
+        mixed_trellis_max_planner_bits(caps.weight_plan.trellis_tier_bits)
         if is_mixed
         else trellis_planner_weight_bits(caps.weight_plan.trellis_bits or 3)
     )
@@ -13526,6 +13511,7 @@ def _prewarm_w4a16_planned_launches(
     swiglu_alpha: float,
     swiglu_beta: float,
     swiglu_clamp_after_silu: bool = False,
+    relu2_clamp_scale: float | None = None,
     scale_format: str = "e4m3_k16",
     weight_layout: str = "packed",
     w13_layout: str = "w13",
@@ -13548,7 +13534,11 @@ def _prewarm_w4a16_planned_launches(
     weight_layout = _normalize_w4a16_weight_layout(weight_layout)
     full_rotation = bool(workspace.full_rotation)
     if full_rotation:
-        w13_layout = "trellis_t256_proj"
+        w13_layout = (
+            "trellis_t256_proj"
+            if is_gated_moe_activation(workspace.activation)
+            else "packed"
+        )
     else:
         w13_layout = _normalize_w13_layout(w13_layout)
     collect_activation_amax = bool(collect_activation_amax)
@@ -13660,6 +13650,7 @@ def _prewarm_w4a16_planned_launches(
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     swiglu_alpha=swiglu_alpha,
                     swiglu_beta=swiglu_beta,
+                    relu2_clamp_scale=relu2_clamp_scale,
                     weight_layout=weight_layout,
                     scale_format=scale_format,
                     w13_layout=w13_layout,
@@ -13868,6 +13859,7 @@ def _prewarm_w4a16_planned_launches(
                         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                         swiglu_alpha=swiglu_alpha,
                         swiglu_beta=swiglu_beta,
+                        relu2_clamp_scale=relu2_clamp_scale,
                         weight_layout=weight_layout,
                         scale_format=scale_format,
                         w13_layout=w13_layout,
@@ -13940,6 +13932,7 @@ def _prewarm_w4a16_planned_launches(
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     swiglu_alpha=swiglu_alpha,
                     swiglu_beta=swiglu_beta,
+                    relu2_clamp_scale=relu2_clamp_scale,
                     weight_layout=weight_layout,
                     scale_format=scale_format,
                     w13_layout=w13_layout,
@@ -13979,6 +13972,7 @@ def _prewarm_w4a16_planned_launches(
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     swiglu_alpha=swiglu_alpha,
                     swiglu_beta=swiglu_beta,
+                    relu2_clamp_scale=relu2_clamp_scale,
                     weight_layout=weight_layout,
                     scale_format=scale_format,
                     w13_layout=w13_layout,
@@ -14198,6 +14192,8 @@ def materialize_tp_moe_arena_workspaces(
                     or existing.planned_swiglu_limit != plan.swiglu_limit
                     or existing.planned_swiglu_alpha != plan.swiglu_alpha
                     or existing.planned_swiglu_beta != plan.swiglu_beta
+                    or getattr(existing, "planned_relu2_clamp_scale", None)
+                    != plan.relu2_clamp_scale
                     or _normalize_w4a16_scale_format(
                         getattr(existing, "planned_scale_format", "e4m3_k16")
                     )
@@ -14270,6 +14266,7 @@ def materialize_tp_moe_arena_workspaces(
             materialized.planned_swiglu_limit = plan.swiglu_limit
             materialized.planned_swiglu_alpha = plan.swiglu_alpha
             materialized.planned_swiglu_beta = plan.swiglu_beta
+            materialized.planned_relu2_clamp_scale = plan.relu2_clamp_scale
             materialized.planned_collect_activation_amax = collect_activation_amax
             materialized.planned_prefill_fused_sum_fp32 = (
                 core_plan.prefill_fused_sum_fp32
@@ -14285,6 +14282,7 @@ def materialize_tp_moe_arena_workspaces(
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                 swiglu_alpha=materialized.planned_swiglu_alpha,
                 swiglu_beta=materialized.planned_swiglu_beta,
+                relu2_clamp_scale=materialized.planned_relu2_clamp_scale,
                 scale_format=w4a16_scale_format,
                 weight_layout=w4a16_weight_layout,
                 w13_layout=w13_layout,

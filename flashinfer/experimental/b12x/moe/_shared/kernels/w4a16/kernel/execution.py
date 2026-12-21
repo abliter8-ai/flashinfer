@@ -1799,6 +1799,10 @@ def run_w4a16_moe(
     else:
         rot_arg = None
     if collect_activation_amax:
+        if relu2_clamp_scale is not None:
+            raise ValueError(
+                "collect_activation_amax is not supported with clamped_relu2"
+            )
         assert activation_amax is not None
         assert layer_idx_int is not None
         torch.ops.b12x.w4a16_fused_moe_calibrated_launch(
@@ -1810,6 +1814,7 @@ def run_w4a16_moe(
         )
     elif (
         fused_launch is not None
+        or relu2_clamp_scale is not None
         or _intermediate_rotation
         or weight_layout
         in {"trellis_t256", "iq2_xs", "iq2_xxs", "q8_0", "nrv1", "nrv2"}
@@ -2042,42 +2047,3 @@ def run_w4a16_moe(
             int(stream),
         )
     return output
-
-
-def build_w4a16_tier_local_map(
-    tier0_global_ids,
-    tier1_global_ids,
-    *,
-    map_slots: int,
-    device: torch.device | None = None,
-) -> torch.Tensor:
-    """Build the int32 [map_slots] global-expert descriptor table.
-
-    Entry g = (tier << 8) | local_expert_id for a mapped global expert id g,
-    -1 for unmapped. tierN_global_ids[i] is the global id of that tier's local
-    expert i, i.e. the order the tier's weights were packed in.
-    """
-
-    map_slots = int(map_slots)
-    table = torch.full((map_slots,), -1, dtype=torch.int32)
-    seen: set[int] = set()
-    for tier, ids in ((0, tier0_global_ids), (1, tier1_global_ids)):
-        ids_list = [int(v) for v in ids]
-        if len(ids_list) > 256:
-            raise ValueError(
-                f"tier {tier} has {len(ids_list)} experts; the descriptor "
-                "local-id field is 8 bits"
-            )
-        for local, gid in enumerate(ids_list):
-            if gid < 0 or gid >= map_slots:
-                raise ValueError(
-                    f"tier {tier} local expert {local} has global id {gid} "
-                    f"outside [0, {map_slots})"
-                )
-            if gid in seen:
-                raise ValueError(f"global expert id {gid} is mapped twice")
-            seen.add(gid)
-            table[gid] = (tier << 8) | local
-    if device is not None:
-        table = table.to(device)
-    return table.contiguous()

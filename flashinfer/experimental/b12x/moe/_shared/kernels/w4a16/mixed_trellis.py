@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Protocol, Sequence
+from typing import ClassVar, Protocol, Sequence
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -58,8 +58,11 @@ from b12x.moe._shared.trellis_codebooks import (
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _LUT_E4M3_VALUE_TABLE_ENTRIES,
     _LUT_E4M3_SMEM_REGION_BYTES,
+    _cooperative_smem_carveout,
     _cutlass_element_dtype,
+    _device_shared_mem_per_sm,
     _fake_m_for_specialization,
+    _resident_cta_shared_bytes,
     _trellis256_execution_lut,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
@@ -239,29 +242,32 @@ class MixedTrellisTier(Protocol):
     w2_global_scale: torch.Tensor
 
 
-class W4A16MixedTrellisKernel:
-    """One cooperative grid over two native Trellis bitrates."""
-
-    # Persistent compile keys do not include launch source text. Change this
-    # version whenever the compiled argument or tensor-layout contract changes.
-    ABI_VERSION = 14
-
-    def __init__(
-        self,
-        *,
-        driver: W4A16FusedMoeKernel,
-        tier0: W4A16FusedMoeKernel,
-        tier1: W4A16FusedMoeKernel,
-    ):
-        for name, moe in (("driver", driver), ("tier0", tier0), ("tier1", tier1)):
-            if not moe.full_rotation or not moe.intermediate_rotation:
-                raise ValueError(f"mixed Trellis {name} requires full rotation")
-            if moe.direct_topk_routes or moe.tc_decode_fused_sum:
-                raise ValueError(f"mixed Trellis {name} requires route packing")
-            if moe.weight_layout != "trellis_t256":
-                raise ValueError(f"mixed Trellis {name} requires native t256 weights")
-            if moe.element_dtype != "fp16":
-                raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+def _init_mixed_trellis_kernel(
+    target: "W4A16MixedTrellisKernel",
+    *,
+    driver: W4A16FusedMoeKernel,
+    tiers: tuple[W4A16FusedMoeKernel, ...],
+    allow_mul1: bool,
+) -> None:
+    kernels = (driver, *tiers)
+    names = ("driver", *(f"tier{idx}" for idx in range(len(tiers))))
+    for name, moe in zip(names, kernels, strict=True):
+        if not moe.full_rotation or not moe.intermediate_rotation:
+            raise ValueError(f"mixed Trellis {name} requires full rotation")
+        if moe.direct_topk_routes or moe.tc_decode_fused_sum:
+            raise ValueError(f"mixed Trellis {name} requires route packing")
+        if moe.weight_layout != "trellis_t256":
+            raise ValueError(f"mixed Trellis {name} requires native t256 weights")
+        if moe.element_dtype != "fp16":
+            raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+        if allow_mul1:
+            if moe.trellis_codebook not in ("mcg", MUL1):
+                raise ValueError(
+                    f"mixed Trellis {name} supports only 'mcg' or 'mul1', "
+                    f"got {moe.trellis_codebook!r}"
+                )
+            validate_codebook_bits(moe.trellis_codebook, moe.trellis_bits)
+        else:
             if moe.trellis_codebook == MUL1:
                 raise ValueError(
                     f"mixed Trellis {name} does not support codebook='mul1'"
@@ -271,87 +277,116 @@ class W4A16MixedTrellisKernel:
                     f"mixed Trellis {name} does not support half-bit rate "
                     f"{moe.trellis_bits}"
                 )
-        for attr in (
-            "size_m",
-            "hidden_size",
-            "intermediate_size",
-            "fc1_cols",
-            "top_k",
-            "moe_block_size",
-            "activation",
-            "rotation_input_dtype",
-            "broadcast_suh",
-            "trellis_codebook",
-            "cta_threads",
-            "sms",
-        ):
-            values = tuple(getattr(moe, attr) for moe in (driver, tier0, tier1))
-            if values[1:] != values[:-1]:
-                raise ValueError(f"mixed Trellis kernels disagree on {attr}: {values}")
-        for phase in ("fc1", "fc2"):
-            gemms = tuple(getattr(moe, phase) for moe in (driver, tier0, tier1))
-            geometry = tuple(
-                (
-                    g.n_tiles,
-                    g.k_tiles,
-                    g.tile_n,
-                    g.tile_k,
-                    g.cta_threads,
-                    g.moe_block_size,
-                    g.schedule_route_block_factor,
-                )
-                for g in gemms
+    for attr in (
+        "size_m",
+        "hidden_size",
+        "intermediate_size",
+        "fc1_cols",
+        "top_k",
+        "moe_block_size",
+        "activation",
+        "has_relu2_clamp",
+        "relu2_clamp_scale",
+        "rotation_input_dtype",
+        "broadcast_suh",
+        "trellis_codebook",
+        "cta_threads",
+        "sms",
+    ):
+        values = tuple(getattr(moe, attr) for moe in kernels)
+        if values[1:] != values[:-1]:
+            raise ValueError(f"mixed Trellis kernels disagree on {attr}: {values}")
+    for phase in ("fc1", "fc2"):
+        gemms = tuple(getattr(moe, phase) for moe in kernels)
+        geometry = tuple(
+            (
+                g.n_tiles,
+                g.k_tiles,
+                g.tile_n,
+                g.tile_k,
+                g.cta_threads,
+                g.moe_block_size,
+                g.schedule_route_block_factor,
             )
-            if geometry[1:] != geometry[:-1]:
-                raise ValueError(
-                    f"mixed Trellis kernels disagree on {phase} geometry: {geometry}"
-                )
-        fc2_factor = int(driver.fc2.schedule_route_block_factor)
-        expected_factor = int(driver.moe_block_size // driver.fc2.moe_block_size)
-        if fc2_factor < 1 or expected_factor % fc2_factor != 0:
+            for g in gemms
+        )
+        if geometry[1:] != geometry[:-1]:
             raise ValueError(
-                "mixed Trellis FC2 schedule factor must divide one packed "
-                f"route block: factor={fc2_factor}, maximum={expected_factor}"
+                f"mixed Trellis kernels disagree on {phase} geometry: {geometry}"
             )
-        if (
-            tier0.num_experts > _MAX_TIER_EXPERTS
-            or tier1.num_experts > _MAX_TIER_EXPERTS
-        ):
-            raise ValueError("tier-local expert ids must fit in sixteen bits")
-        if driver.num_experts != tier0.num_experts + tier1.num_experts:
-            raise ValueError("driver expert count must equal the sum of both tiers")
-        self.driver = driver
-        self.tier0 = tier0
-        self.tier1 = tier1
-        self.size_m = driver.size_m
-        self.hidden_size = driver.hidden_size
-        self.intermediate_size = driver.intermediate_size
-        self.top_k = driver.top_k
-        self.cta_threads = driver.cta_threads
-        self.sms = driver.sms
-        self.blocks_per_sm = min(
-            driver.blocks_per_sm, tier0.blocks_per_sm, tier1.blocks_per_sm
+    fc2_factor = int(driver.fc2.schedule_route_block_factor)
+    expected_factor = int(driver.moe_block_size // driver.fc2.moe_block_size)
+    if fc2_factor < 1 or expected_factor % fc2_factor != 0:
+        raise ValueError(
+            "mixed Trellis FC2 schedule factor must divide one packed "
+            f"route block: factor={fc2_factor}, maximum={expected_factor}"
         )
-        self.shared_words = max(
-            driver.shared_words, tier0.shared_words, tier1.shared_words
+    if any(tier.num_experts > _MAX_TIER_EXPERTS for tier in tiers):
+        raise ValueError("tier-local expert ids must fit in sixteen bits")
+    if driver.num_experts != sum(tier.num_experts for tier in tiers):
+        raise ValueError("driver expert count must match the sum of all tiers")
+    target.driver = driver
+    for idx, tier in enumerate(tiers):
+        setattr(target, f"tier{idx}", tier)
+    target.size_m = driver.size_m
+    target.hidden_size = driver.hidden_size
+    target.intermediate_size = driver.intermediate_size
+    target.top_k = driver.top_k
+    target.cta_threads = driver.cta_threads
+    target.sms = driver.sms
+    target.blocks_per_sm = min(k.blocks_per_sm for k in kernels)
+    target.shared_words = max(k.shared_words for k in kernels)
+    target.lut_e4m3_smem_off = max(k.lut_e4m3_smem_off for k in kernels)
+    if target.blocks_per_sm > 1:
+        shared_mem_per_sm = _device_shared_mem_per_sm()
+        resident = _resident_cta_shared_bytes(target.shared_words * 4)
+        if target.blocks_per_sm * resident > shared_mem_per_sm:
+            raise ValueError(
+                "mixed Trellis W4A16 plan does not fit its residency: "
+                f"{target.blocks_per_sm} CTAs of {target.shared_words * 4} shared bytes"
+            )
+        target.smem_carveout = _cooperative_smem_carveout(
+            blocks_per_sm=target.blocks_per_sm,
+            shared_bytes=target.shared_words * 4,
+            shared_mem_per_sm=shared_mem_per_sm,
         )
-        # Each bitrate has a different GEMM scratch footprint. The shared value
-        # table must follow the largest pre-LUT region, otherwise a wider tier
-        # can overwrite a table placed at the driver's (K3) offset.
-        self.lut_e4m3_smem_off = max(
-            driver.lut_e4m3_smem_off,
-            tier0.lut_e4m3_smem_off,
-            tier1.lut_e4m3_smem_off,
+    else:
+        target.smem_carveout = None
+
+
+class W4A16MixedTrellisKernel:
+    """One cooperative grid over two native Trellis bitrates."""
+
+    # Persistent compile keys do not include launch source text. Change this
+    # version whenever the compiled argument or tensor-layout contract changes.
+    ABI_VERSION = 14
+    _CACHE_TAG: ClassVar[str] = "w4a16_mixed_trellis"
+
+    def __init__(
+        self,
+        *,
+        driver: W4A16FusedMoeKernel,
+        tier0: W4A16FusedMoeKernel,
+        tier1: W4A16FusedMoeKernel,
+    ):
+        _init_mixed_trellis_kernel(
+            self, driver=driver, tiers=(tier0, tier1), allow_mul1=False
+        )
+
+    def _tier_kernels(self) -> tuple[W4A16FusedMoeKernel, ...]:
+        return tuple(
+            getattr(self, f"tier{idx}")
+            for idx in range(4)
+            if hasattr(self, f"tier{idx}")
         )
 
     @property
     def __cache_key__(self) -> tuple[object, ...]:
         return (
-            "w4a16_mixed_trellis",
+            self._CACHE_TAG,
             self.ABI_VERSION,
             self.driver.__cache_key__,
-            self.tier0.__cache_key__,
-            self.tier1.__cache_key__,
+            *(tier.__cache_key__ for tier in self._tier_kernels()),
             # Expert counts are runtime artifact data. All E-sized views and
             # dispatch bounds are reconstructed from the launch scalars.
             self.blocks_per_sm,
@@ -825,6 +860,7 @@ class W4A16MixedTrellisKernel:
             block=[self.cta_threads, 1, 1],
             min_blocks_per_mp=self.blocks_per_sm,
             cooperative=True,
+            preferred_smem_carveout=self.smem_carveout,
             stream=stream,
         )
 
@@ -1003,14 +1039,10 @@ class W4A16MixedTrellisKernel:
 
 
 class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
-    """One cooperative grid over three native Trellis bitrates.
+    """One cooperative grid over three native Trellis bitrates."""
 
-    The fixed three-tier ABI keeps K3/K4 execution unchanged and adds K5 only
-    for projection-mixed layers whose descriptor map names a third tier.
-    """
-
-    # The three-tier ABI has an independent persistent compile namespace.
     ABI_VERSION = 7
+    _CACHE_TAG: ClassVar[str] = "w4a16_mixed_trellis3"
 
     def __init__(
         self,
@@ -1020,97 +1052,8 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
         tier1: W4A16FusedMoeKernel,
         tier2: W4A16FusedMoeKernel,
     ):
-        kernels = (driver, tier0, tier1, tier2)
-        for name, moe in zip(
-            ("driver", "tier0", "tier1", "tier2"), kernels, strict=True
-        ):
-            if not moe.full_rotation or not moe.intermediate_rotation:
-                raise ValueError(f"mixed Trellis {name} requires full rotation")
-            if moe.direct_topk_routes or moe.tc_decode_fused_sum:
-                raise ValueError(f"mixed Trellis {name} requires route packing")
-            if moe.weight_layout != "trellis_t256":
-                raise ValueError(f"mixed Trellis {name} requires native t256 weights")
-            if moe.element_dtype != "fp16":
-                raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
-            if moe.trellis_codebook not in ("mcg", MUL1):
-                raise ValueError(
-                    f"mixed Trellis {name} supports only 'mcg' or 'mul1', "
-                    f"got {moe.trellis_codebook!r}"
-                )
-            validate_codebook_bits(moe.trellis_codebook, moe.trellis_bits)
-        for attr in (
-            "size_m",
-            "hidden_size",
-            "intermediate_size",
-            "fc1_cols",
-            "top_k",
-            "moe_block_size",
-            "activation",
-            "relu2_clamp_scale",
-            "rotation_input_dtype",
-            "broadcast_suh",
-            "trellis_codebook",
-            "cta_threads",
-            "sms",
-        ):
-            values = tuple(getattr(moe, attr) for moe in kernels)
-            if values[1:] != values[:-1]:
-                raise ValueError(f"mixed Trellis kernels disagree on {attr}: {values}")
-        for phase in ("fc1", "fc2"):
-            gemms = tuple(getattr(moe, phase) for moe in kernels)
-            geometry = tuple(
-                (
-                    gemm.n_tiles,
-                    gemm.k_tiles,
-                    gemm.tile_n,
-                    gemm.tile_k,
-                    gemm.cta_threads,
-                    gemm.moe_block_size,
-                    gemm.schedule_route_block_factor,
-                )
-                for gemm in gemms
-            )
-            if geometry[1:] != geometry[:-1]:
-                raise ValueError(
-                    f"mixed Trellis kernels disagree on {phase} geometry: {geometry}"
-                )
-        fc2_factor = int(driver.fc2.schedule_route_block_factor)
-        expected_factor = int(driver.moe_block_size // driver.fc2.moe_block_size)
-        if fc2_factor < 1 or expected_factor % fc2_factor != 0:
-            raise ValueError(
-                "mixed Trellis FC2 schedule factor must divide one packed "
-                f"route block: factor={fc2_factor}, maximum={expected_factor}"
-            )
-        tiers = (tier0, tier1, tier2)
-        if any(tier.num_experts > _MAX_TIER_EXPERTS for tier in tiers):
-            raise ValueError("tier-local expert ids must fit in sixteen bits")
-        if driver.num_experts != sum(tier.num_experts for tier in tiers):
-            raise ValueError("driver expert count must match the sum of all tiers")
-        self.driver = driver
-        self.tier0 = tier0
-        self.tier1 = tier1
-        self.tier2 = tier2
-        self.size_m = driver.size_m
-        self.hidden_size = driver.hidden_size
-        self.intermediate_size = driver.intermediate_size
-        self.top_k = driver.top_k
-        self.cta_threads = driver.cta_threads
-        self.sms = driver.sms
-        self.blocks_per_sm = min(tier.blocks_per_sm for tier in kernels)
-        self.shared_words = max(tier.shared_words for tier in kernels)
-        self.lut_e4m3_smem_off = max(tier.lut_e4m3_smem_off for tier in kernels)
-
-    @property
-    def __cache_key__(self) -> tuple[object, ...]:
-        return (
-            "w4a16_mixed_trellis3",
-            self.ABI_VERSION,
-            self.driver.__cache_key__,
-            self.tier0.__cache_key__,
-            self.tier1.__cache_key__,
-            self.tier2.__cache_key__,
-            self.blocks_per_sm,
-            self.shared_words,
+        _init_mixed_trellis_kernel(
+            self, driver=driver, tiers=(tier0, tier1, tier2), allow_mul1=True
         )
 
     @cute.jit
@@ -1542,6 +1485,7 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
             block=[self.cta_threads, 1, 1],
             min_blocks_per_mp=self.blocks_per_sm,
             cooperative=True,
+            preferred_smem_carveout=self.smem_carveout,
             stream=stream,
         )
 
@@ -1737,6 +1681,7 @@ class W4A16MixedTrellis4Kernel(W4A16MixedTrellisKernel):
     """One cooperative grid over four native Trellis bitrates."""
 
     ABI_VERSION = 1
+    _CACHE_TAG: ClassVar[str] = "w4a16_mixed_trellis4"
 
     def __init__(
         self,
@@ -1747,95 +1692,8 @@ class W4A16MixedTrellis4Kernel(W4A16MixedTrellisKernel):
         tier2: W4A16FusedMoeKernel,
         tier3: W4A16FusedMoeKernel,
     ):
-        kernels = (driver, tier0, tier1, tier2, tier3)
-        for name, moe in zip(
-            ("driver", "tier0", "tier1", "tier2", "tier3"), kernels, strict=True
-        ):
-            if not moe.full_rotation or not moe.intermediate_rotation:
-                raise ValueError(f"mixed Trellis {name} requires full rotation")
-            if moe.direct_topk_routes or moe.tc_decode_fused_sum:
-                raise ValueError(f"mixed Trellis {name} requires route packing")
-            if moe.weight_layout != "trellis_t256":
-                raise ValueError(f"mixed Trellis {name} requires native t256 weights")
-            if moe.element_dtype != "fp16":
-                raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
-            if moe.trellis_codebook not in ("mcg", MUL1):
-                raise ValueError(
-                    f"mixed Trellis {name} supports only 'mcg' or 'mul1', "
-                    f"got {moe.trellis_codebook!r}"
-                )
-            validate_codebook_bits(moe.trellis_codebook, moe.trellis_bits)
-        for attr in (
-            "size_m",
-            "hidden_size",
-            "intermediate_size",
-            "fc1_cols",
-            "top_k",
-            "moe_block_size",
-            "activation",
-            "relu2_clamp_scale",
-            "rotation_input_dtype",
-            "broadcast_suh",
-            "trellis_codebook",
-            "cta_threads",
-            "sms",
-        ):
-            values = tuple(getattr(moe, attr) for moe in kernels)
-            if values[1:] != values[:-1]:
-                raise ValueError(f"mixed Trellis kernels disagree on {attr}: {values}")
-        for phase in ("fc1", "fc2"):
-            gemms = tuple(getattr(moe, phase) for moe in kernels)
-            geometry = tuple(
-                (
-                    gemm.n_tiles,
-                    gemm.k_tiles,
-                    gemm.tile_n,
-                    gemm.tile_k,
-                    gemm.cta_threads,
-                    gemm.moe_block_size,
-                    gemm.schedule_route_block_factor,
-                )
-                for gemm in gemms
-            )
-            if geometry[1:] != geometry[:-1]:
-                raise ValueError(
-                    f"mixed Trellis kernels disagree on {phase} geometry: {geometry}"
-                )
-        fc2_factor = int(driver.fc2.schedule_route_block_factor)
-        expected_factor = int(driver.moe_block_size // driver.fc2.moe_block_size)
-        if fc2_factor < 1 or expected_factor % fc2_factor != 0:
-            raise ValueError(
-                "mixed Trellis FC2 schedule factor must divide one packed "
-                f"route block: factor={fc2_factor}, maximum={expected_factor}"
-            )
-        tiers = (tier0, tier1, tier2, tier3)
-        if any(tier.num_experts > _MAX_TIER_EXPERTS for tier in tiers):
-            raise ValueError("tier-local expert ids must fit in sixteen bits")
-        if driver.num_experts != sum(tier.num_experts for tier in tiers):
-            raise ValueError("driver expert count must match the sum of all tiers")
-        self.driver = driver
-        self.tier0 = tier0
-        self.tier1 = tier1
-        self.tier2 = tier2
-        self.tier3 = tier3
-        self.size_m = driver.size_m
-        self.hidden_size = driver.hidden_size
-        self.intermediate_size = driver.intermediate_size
-        self.top_k = driver.top_k
-        self.cta_threads = driver.cta_threads
-        self.sms = driver.sms
-        self.blocks_per_sm = min(tier.blocks_per_sm for tier in kernels)
-        self.shared_words = max(tier.shared_words for tier in kernels)
-        self.lut_e4m3_smem_off = max(tier.lut_e4m3_smem_off for tier in kernels)
-        self._cache_key = (
-            self.ABI_VERSION,
-            self.driver.__cache_key__,
-            self.tier0.__cache_key__,
-            self.tier1.__cache_key__,
-            self.tier2.__cache_key__,
-            self.tier3.__cache_key__,
-            self.blocks_per_sm,
-            self.shared_words,
+        _init_mixed_trellis_kernel(
+            self, driver=driver, tiers=(tier0, tier1, tier2, tier3), allow_mul1=True
         )
 
     @cute.jit
@@ -2370,6 +2228,7 @@ class W4A16MixedTrellis4Kernel(W4A16MixedTrellisKernel):
             block=[self.cta_threads, 1, 1],
             min_blocks_per_mp=self.blocks_per_sm,
             cooperative=True,
+            preferred_smem_carveout=self.smem_carveout,
             stream=stream,
         )
 

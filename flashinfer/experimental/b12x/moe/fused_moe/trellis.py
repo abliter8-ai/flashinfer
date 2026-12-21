@@ -207,11 +207,14 @@ def _effective_input_scales(
     else:
         gains = _selected_scale_tensor(gains, name="input_scales.gains", device=device)
         gain_experts = num_experts if _expert_axis(declaration.gains) else 1
-        allowed = (
-            {(), (1,), (2,)}
-            if gain_experts == 1
-            else {(num_experts,), (num_experts, 2)}
-        )
+        if is_gated:
+            allowed = (
+                {(), (1,), (2,)}
+                if gain_experts == 1
+                else {(num_experts,), (num_experts, 2)}
+            )
+        else:
+            allowed = {(), (1,)} if gain_experts == 1 else {(num_experts,)}
         if tuple(gains.shape) not in allowed:
             raise ValueError(
                 f"selected input scale gains must have one of {sorted(allowed)}"
