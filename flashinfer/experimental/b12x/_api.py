@@ -67,6 +67,7 @@ _OPS: tuple[str, ...] = (
     "gemm.wo_projection",
     "moe.fused_moe",
     "moe.combine_norm",
+    "moe.decode",
     "moe.ep_moe",
     "moe.situ_moe",
     "norm.hyperconnection",
@@ -95,6 +96,7 @@ _OPS: tuple[str, ...] = (
 # implementation live under a private package.
 _OP_MODULE_OVERRIDES: dict[str, str] = {
     "gemm.bmm": "gemm._bmm",
+    "moe.decode": "decode",
 }
 _CACHE_CLEAR_OVERRIDES: dict[str, str] = {
     "gemm.bmm": "clear_bmm_caches",

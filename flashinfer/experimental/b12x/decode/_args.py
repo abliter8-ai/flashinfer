@@ -1,0 +1,282 @@
+"""Direct kernel-parameter slot definitions for SM120 persistent decode kernels.
+
+All pointer and scalar layer arguments are passed directly in the CUDA kernel
+parameter buffer (constant memory ``.param`` space, ~460 B << 32 KiB SM120 limit)
+instead of an indirect GPU parameter table:
+
+- Zero hidden GPU allocations (100% compatible with offline ``CompilePool`` workers
+  and ``CoreStorage.transient()`` leak checks).
+- Every device pointer sits directly in the CUDA graph kernel launch parameters so
+  runtime core serializers can inspect and relocate every weight, activation,
+  scratch, and peer IPC pointer automatically.
+- Zero host-to-device parameter copy overhead and 0-cycle constant-cache broadcast
+  loads (``ld.param.u64`` / ``LDC.64``).
+"""
+
+from __future__ import annotations
+
+import cutlass.cute as cute
+from cutlass import Int64
+
+W4A8_ARG_NUM_PTRS = 47
+W4A8_ARG_NUM_SCALARS = 5
+TMX_PRE_NUM_PTRS = 25
+TMX_PRE_NUM_SCALARS = 5
+TMX_POST_NUM_PTRS = 20
+TMX_POST_NUM_SCALARS = 4
+
+# W4A8DecodeLayerKernel / W4A8DecodeFfnKernel argument slots (0..51)
+W4A8_ARG_PEER_PTRS = 0
+W4A8_ARG_SIGNAL_PTRS = 1
+W4A8_ARG_ATTN_OUT = 2
+W4A8_ARG_POSITIONS = 3
+W4A8_ARG_COS_SIN = 4
+W4A8_ARG_WO_A_W = 5
+W4A8_ARG_WO_A_S = 6
+W4A8_ARG_WO_B_W = 7
+W4A8_ARG_WO_B_S = 8
+W4A8_ARG_RESID_IN = 9
+W4A8_ARG_ATTN_FN = 10
+W4A8_ARG_ATTN_SCALE = 11
+W4A8_ARG_ATTN_BIAS = 12
+W4A8_ARG_ATTN_POST_IN = 13
+W4A8_ARG_ATTN_COMB_IN = 14
+W4A8_ARG_ATTN_PRE_IN = 15
+W4A8_ARG_FFN_NORM_W = 16
+W4A8_ARG_TOKEN_SCALE = 17
+W4A8_ARG_FFN_FN = 18
+W4A8_ARG_FFN_SCALE = 19
+W4A8_ARG_FFN_BIAS = 20
+W4A8_ARG_FFN_POST_IN = 21
+W4A8_ARG_FFN_COMB_IN = 22
+W4A8_ARG_NEXT_NORM_W = 23
+W4A8_ARG_ROUTER_W = 24
+W4A8_ARG_CORR_BIAS = 25
+W4A8_ARG_IMG_BIAS = 26
+W4A8_ARG_IMG_MASK = 27
+W4A8_ARG_NUM_VALID = 28
+W4A8_ARG_W13_RP = 29
+W4A8_ARG_W13_SFB = 30
+W4A8_ARG_ALPHA13 = 31
+W4A8_ARG_W2_RP = 32
+W4A8_ARG_W2_SFB = 33
+W4A8_ARG_ALPHA2 = 34
+W4A8_ARG_SH_GU_W = 35
+W4A8_ARG_SH_GU_S = 36
+W4A8_ARG_SH_DOWN_W = 37
+W4A8_ARG_SH_DOWN_S = 38
+W4A8_ARG_RESID_OUT = 39
+W4A8_ARG_NEXT_Y_NORM = 40
+W4A8_ARG_NEXT_Y_FP8 = 41
+W4A8_ARG_NEXT_Y_SF_ROWS = 42
+W4A8_ARG_NEXT_Y_SF_MMA = 43
+W4A8_ARG_NEXT_PRE_MIX = 44
+W4A8_ARG_STREAM_MEAN = 45
+W4A8_ARG_HEAD_HIDDEN = 46
+W4A8_ARG_SHARD_PACKS = 47
+W4A8_ARG_REGION_PACKS = 48
+W4A8_ARG_BANK_STRIDE_PACKS = 49
+W4A8_ARG_AG_OFF_PACKS = 50
+W4A8_ARG_COS_SIN_STRIDE = 51
+W4A8_ARG_COUNT = 52
+
+# TrellisMXPreFfnKernel argument slots (0..29)
+TMX_PRE_PEER_PTRS = 0
+TMX_PRE_SIGNAL_PTRS = 1
+TMX_PRE_ATTN_OUT = 2
+TMX_PRE_POSITIONS = 3
+TMX_PRE_COS_SIN = 4
+TMX_PRE_WO_A_W = 5
+TMX_PRE_WO_A_S = 6
+TMX_PRE_WO_B_W = 7
+TMX_PRE_WO_B_S = 8
+TMX_PRE_RESID_IN = 9
+TMX_PRE_ATTN_FN = 10
+TMX_PRE_ATTN_SCALE = 11
+TMX_PRE_ATTN_BIAS = 12
+TMX_PRE_FFN_NORM_W = 13
+TMX_PRE_TOKEN_SCALE = 14
+TMX_PRE_ROUTER_W = 15
+TMX_PRE_CORR_BIAS = 16
+TMX_PRE_IMG_BIAS = 17
+TMX_PRE_IMG_MASK = 18
+TMX_PRE_NUM_VALID = 19
+TMX_PRE_SH_GU_W = 20
+TMX_PRE_SH_GU_S = 21
+TMX_PRE_GATE_UP_SUH = 22
+TMX_PRE_P8_PACKED_A = 23
+TMX_PRE_P8_SCALE_FLAT = 24
+TMX_PRE_SHARD_PACKS = 25
+TMX_PRE_REGION_PACKS = 26
+TMX_PRE_BANK_STRIDE_PACKS = 27
+TMX_PRE_AG_OFF_PACKS = 28
+TMX_PRE_COS_SIN_STRIDE = 29
+TMX_PRE_COUNT = 30
+
+# TrellisMXPostFfnKernel argument slots (0..23)
+TMX_POST_PEER_PTRS = 0
+TMX_POST_SIGNAL_PTRS = 1
+TMX_POST_ROUTE_OUTPUT = 2
+TMX_POST_DOWN_SVH = 3
+TMX_POST_SH_DOWN_W = 4
+TMX_POST_SH_DOWN_S = 5
+TMX_POST_FFN_FN = 6
+TMX_POST_FFN_SCALE = 7
+TMX_POST_FFN_BIAS = 8
+TMX_POST_FFN_POST_IN = 9
+TMX_POST_FFN_COMB_IN = 10
+TMX_POST_NEXT_NORM_W = 11
+TMX_POST_RESID_OUT = 12
+TMX_POST_NEXT_Y_NORM = 13
+TMX_POST_NEXT_Y_FP8 = 14
+TMX_POST_NEXT_Y_SF_ROWS = 15
+TMX_POST_NEXT_Y_SF_MMA = 16
+TMX_POST_NEXT_PRE_MIX = 17
+TMX_POST_STREAM_MEAN = 18
+TMX_POST_HEAD_HIDDEN = 19
+TMX_POST_SHARD_PACKS = 20
+TMX_POST_REGION_PACKS = 21
+TMX_POST_BANK_STRIDE_PACKS = 22
+TMX_POST_AG_OFF_PACKS = 23
+TMX_POST_COUNT = 24
+
+
+def load_arg_i64(args: tuple, slot: int) -> Int64:
+    """Return a direct ``Int64`` kernel parameter at ``slot``."""
+    return Int64(args[slot])
+
+
+def load_arg_ptr(
+    args: tuple,
+    slot: int,
+    dtype,
+    assumed_align: int = 16,
+):
+    """Cast a direct ``cute.Pointer`` kernel parameter at ``slot`` to ``dtype``."""
+    return cute.make_ptr(
+        dtype,
+        args[slot].toint(),
+        cute.AddressSpace.gmem,
+        assumed_align=assumed_align,
+    )
+
+
+__all__ = [
+    "TMX_POST_NUM_PTRS",
+    "TMX_POST_NUM_SCALARS",
+    "TMX_PRE_NUM_PTRS",
+    "TMX_PRE_NUM_SCALARS",
+    "W4A8_ARG_NUM_PTRS",
+    "W4A8_ARG_NUM_SCALARS",
+    "TMX_POST_AG_OFF_PACKS",
+    "TMX_POST_BANK_STRIDE_PACKS",
+    "TMX_POST_COUNT",
+    "TMX_POST_DOWN_SVH",
+    "TMX_POST_FFN_BIAS",
+    "TMX_POST_FFN_COMB_IN",
+    "TMX_POST_FFN_FN",
+    "TMX_POST_FFN_POST_IN",
+    "TMX_POST_FFN_SCALE",
+    "TMX_POST_HEAD_HIDDEN",
+    "TMX_POST_NEXT_NORM_W",
+    "TMX_POST_NEXT_PRE_MIX",
+    "TMX_POST_NEXT_Y_FP8",
+    "TMX_POST_NEXT_Y_NORM",
+    "TMX_POST_NEXT_Y_SF_MMA",
+    "TMX_POST_NEXT_Y_SF_ROWS",
+    "TMX_POST_PEER_PTRS",
+    "TMX_POST_REGION_PACKS",
+    "TMX_POST_RESID_OUT",
+    "TMX_POST_ROUTE_OUTPUT",
+    "TMX_POST_SHARD_PACKS",
+    "TMX_POST_SH_DOWN_S",
+    "TMX_POST_SH_DOWN_W",
+    "TMX_POST_SIGNAL_PTRS",
+    "TMX_POST_STREAM_MEAN",
+    "TMX_PRE_AG_OFF_PACKS",
+    "TMX_PRE_ATTN_BIAS",
+    "TMX_PRE_ATTN_FN",
+    "TMX_PRE_ATTN_OUT",
+    "TMX_PRE_ATTN_SCALE",
+    "TMX_PRE_BANK_STRIDE_PACKS",
+    "TMX_PRE_CORR_BIAS",
+    "TMX_PRE_COS_SIN",
+    "TMX_PRE_COS_SIN_STRIDE",
+    "TMX_PRE_COUNT",
+    "TMX_PRE_FFN_NORM_W",
+    "TMX_PRE_GATE_UP_SUH",
+    "TMX_PRE_IMG_BIAS",
+    "TMX_PRE_IMG_MASK",
+    "TMX_PRE_NUM_VALID",
+    "TMX_PRE_P8_PACKED_A",
+    "TMX_PRE_P8_SCALE_FLAT",
+    "TMX_PRE_PEER_PTRS",
+    "TMX_PRE_POSITIONS",
+    "TMX_PRE_REGION_PACKS",
+    "TMX_PRE_RESID_IN",
+    "TMX_PRE_ROUTER_W",
+    "TMX_PRE_SHARD_PACKS",
+    "TMX_PRE_SH_GU_S",
+    "TMX_PRE_SH_GU_W",
+    "TMX_PRE_SIGNAL_PTRS",
+    "TMX_PRE_TOKEN_SCALE",
+    "TMX_PRE_WO_A_S",
+    "TMX_PRE_WO_A_W",
+    "TMX_PRE_WO_B_S",
+    "TMX_PRE_WO_B_W",
+    "W4A8_ARG_AG_OFF_PACKS",
+    "W4A8_ARG_ALPHA13",
+    "W4A8_ARG_ALPHA2",
+    "W4A8_ARG_ATTN_BIAS",
+    "W4A8_ARG_ATTN_COMB_IN",
+    "W4A8_ARG_ATTN_FN",
+    "W4A8_ARG_ATTN_OUT",
+    "W4A8_ARG_ATTN_POST_IN",
+    "W4A8_ARG_ATTN_PRE_IN",
+    "W4A8_ARG_ATTN_SCALE",
+    "W4A8_ARG_BANK_STRIDE_PACKS",
+    "W4A8_ARG_CORR_BIAS",
+    "W4A8_ARG_COS_SIN",
+    "W4A8_ARG_COS_SIN_STRIDE",
+    "W4A8_ARG_COUNT",
+    "W4A8_ARG_FFN_BIAS",
+    "W4A8_ARG_FFN_COMB_IN",
+    "W4A8_ARG_FFN_FN",
+    "W4A8_ARG_FFN_NORM_W",
+    "W4A8_ARG_FFN_POST_IN",
+    "W4A8_ARG_FFN_SCALE",
+    "W4A8_ARG_HEAD_HIDDEN",
+    "W4A8_ARG_IMG_BIAS",
+    "W4A8_ARG_IMG_MASK",
+    "W4A8_ARG_NEXT_NORM_W",
+    "W4A8_ARG_NEXT_PRE_MIX",
+    "W4A8_ARG_NEXT_Y_FP8",
+    "W4A8_ARG_NEXT_Y_NORM",
+    "W4A8_ARG_NEXT_Y_SF_MMA",
+    "W4A8_ARG_NEXT_Y_SF_ROWS",
+    "W4A8_ARG_NUM_VALID",
+    "W4A8_ARG_PEER_PTRS",
+    "W4A8_ARG_POSITIONS",
+    "W4A8_ARG_REGION_PACKS",
+    "W4A8_ARG_RESID_IN",
+    "W4A8_ARG_RESID_OUT",
+    "W4A8_ARG_ROUTER_W",
+    "W4A8_ARG_SHARD_PACKS",
+    "W4A8_ARG_SH_DOWN_S",
+    "W4A8_ARG_SH_DOWN_W",
+    "W4A8_ARG_SH_GU_S",
+    "W4A8_ARG_SH_GU_W",
+    "W4A8_ARG_SIGNAL_PTRS",
+    "W4A8_ARG_STREAM_MEAN",
+    "W4A8_ARG_TOKEN_SCALE",
+    "W4A8_ARG_W13_RP",
+    "W4A8_ARG_W13_SFB",
+    "W4A8_ARG_W2_RP",
+    "W4A8_ARG_W2_SFB",
+    "W4A8_ARG_WO_A_S",
+    "W4A8_ARG_WO_A_W",
+    "W4A8_ARG_WO_B_S",
+    "W4A8_ARG_WO_B_W",
+    "load_arg_i64",
+    "load_arg_ptr",
+]

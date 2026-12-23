@@ -16,12 +16,17 @@ import importlib
 from typing import Any
 
 _OP_MODULES = ("fused_moe", "combine_norm", "ep_moe", "situ_moe")
-_SUBMODULES = _OP_MODULES
+_MODULE_ALIASES = {"decode": "b12x.decode"}
+_SUBMODULES = (*_OP_MODULES, *_MODULE_ALIASES)
 
 
 def __getattr__(name: str) -> Any:
-    if name in _SUBMODULES:
+    if name in _OP_MODULES:
         module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    if name in _MODULE_ALIASES:
+        module = importlib.import_module(_MODULE_ALIASES[name])
         globals()[name] = module
         return module
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
