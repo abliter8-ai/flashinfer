@@ -1581,6 +1581,178 @@ def test_plan_benchmark_call_valid_packed_fixtures_all_formats(
         assert call.output is None
 
 
+def test_dual_bank_decode_tuning_contract_and_env_isolation(monkeypatch) -> None:
+    from b12x.attention._shared.mla.kernel import prepare_unified_decode_launch
+
+    monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
+    monkeypatch.delenv("B12X_MLA_SM120_DSV4_H16_NATIVE", raising=False)
+    monkeypatch.delenv("B12X_MLA_SM120_GLM_H8_NATIVE", raising=False)
+    monkeypatch.delenv("B12X_AUTOTUNE_EFFORT", raising=False)
+
+    assert "max_extra_width" in TUNING.query_fields
+
+    # Distinct max_extra_width values produce distinct selection keys even when
+    # both share default max_chunks_per_row=64.
+    caps_128 = sparse_mla.Caps(
+        device="cuda:0",
+        num_q_heads=16,
+        max_q_rows=4,
+        max_width=128,
+        softmax_scale=576**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=576,
+        v_head_dim=512,
+        page_size=64,
+        model_type=ModelType.GLM_NSA,
+        scale_format=ScaleFormat.ARBITRARY_FP32,
+        cache_record_bytes=656,
+        has_extra_cache=True,
+        max_extra_width=128,
+        extra_page_size=64,
+        mode="decode",
+    )
+    caps_256 = replace(caps_128, max_extra_width=256)
+    decl_128 = sparse_mla.plan(caps_128)
+    decl_256 = sparse_mla.plan(caps_256)
+    assert decl_128.query.operation == "dual_attention"
+    assert decl_128.query.max_extra_width == 128
+    assert decl_256.query.max_extra_width == 256
+    assert TUNING.encode_query(decl_128.query) != TUNING.encode_query(decl_256.query)
+
+    # Default config matches prepare_unified_decode_launch across devices and widths,
+    # and default/audit efforts enumerate multi-split ladders.
+    for heads, width, extra_width in ((16, 128, 128), (16, 2048, 128), (8, 2048, 128)):
+        caps = replace(
+            caps_128,
+            num_q_heads=heads,
+            max_width=width,
+            max_extra_width=extra_width,
+        )
+        decl = sparse_mla.plan(caps)
+        expected_chunks = (width + 63) // 64 + (extra_width + 63) // 64
+        for dev in ALL_DEVICES:
+            default = TUNING.configure(decl.query, device=dev).default
+            assert (
+                type(default.num_splits) is int
+                and 1 <= default.num_splits <= expected_chunks
+            )
+            assert default.dsv4_heads_per_block is None
+            off_choices = [
+                cfg
+                for _, cfg in TUNING.choices(
+                    replace(decl.query, autotune_effort="off"), dev
+                )
+            ]
+            def_choices = [cfg for _, cfg in TUNING.choices(decl.query, dev)]
+            audit_choices = [
+                cfg
+                for _, cfg in TUNING.choices(
+                    replace(decl.query, autotune_effort="audit"), dev
+                )
+            ]
+            assert off_choices == [default]
+            assert default in def_choices
+            assert 2 <= len(def_choices) <= 5
+            assert len(audit_choices) == expected_chunks
+            assert {cfg.dsv4_heads_per_block for cfg in audit_choices} == {None}
+            if dev is not None:
+                q = torch.empty((4, heads, 576), dtype=torch.bfloat16)
+                kv = torch.empty((1, 64, 656), dtype=torch.uint8)
+                idx = torch.empty((4, width), dtype=torch.int32)
+                extra_idx = torch.empty((4, extra_width), dtype=torch.int32)
+                ws = SimpleNamespace(max_chunks_per_row=caps.max_chunks_per_row)
+                unforced = prepare_unified_decode_launch(
+                    q_all=q,
+                    swa_k_cache=kv,
+                    swa_indices=idx,
+                    indexed_k_cache=kv,
+                    indexed_indices=extra_idx,
+                    indexed_page_size=64,
+                    workspace=ws,
+                    swa_page_size=64,
+                    sm_count=dev.sm_count,
+                    scale_format_override=int(ScaleFormat.ARBITRARY_FP32),
+                    model_type_override=int(ModelType.GLM_NSA),
+                    fp8_rope_override=False,
+                    latent_scale_per_token=False,
+                    controls=FrozenMapping(),
+                )
+                assert unforced.num_chunks == expected_chunks
+                assert default.num_splits == unforced.num_splits
+
+    # Explicit overrides work within combined chunk capacity and reject invalid splits/hpb.
+    override = SparseMlaConfig(num_splits=4, dsv4_heads_per_block=None)
+    assert (
+        TUNING.configure(decl_128.query, device=SM120_188, override=override).pinned
+        == override
+    )
+    with pytest.raises(ValueError, match="exceeds capacity"):
+        TUNING.validate_config(
+            decl_128.query,
+            SparseMlaConfig(num_splits=5, dsv4_heads_per_block=None),
+            SM120_188,
+        )
+    with pytest.raises(ValueError, match="only supported for DSV4"):
+        TUNING.validate_config(
+            decl_128.query,
+            SparseMlaConfig(num_splits=2, dsv4_heads_per_block=8),
+            SM120_188,
+        )
+
+    # B12X_MLA_SM120_NUM_SPLITS is captured in the query, keys selection, and lowers to
+    # an explicit integer num_splits in CompileJob (never None behind compile_sparse_mla).
+    detected = DetectedDevice(0, SM120_188)
+    monkeypatch.setenv("B12X_MLA_SM120_NUM_SPLITS", "3")
+    decl_env = sparse_mla.plan(caps_128)
+    assert decl_env.query.forced_num_splits_env == 3
+    assert TUNING.encode_query(decl_env.query) != TUNING.encode_query(decl_128.query)
+    cfg_env = TUNING.configure(decl_env.query, device=SM120_188).default
+    assert cfg_env == SparseMlaConfig(num_splits=3, dsv4_heads_per_block=None)
+    assert [cfg for _, cfg in TUNING.choices(decl_env.query, SM120_188)] == [cfg_env]
+    (job_env,) = decl_env._compile_jobs(cfg_env, detected)
+    assert job_env.args[-3:] == (3, None, None)
+
+    # Dual-bank GLM_NSA heads=8 captures B12X_MLA_SM120_GLM_H8_NATIVE in query and CompileJob.
+    monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
+    caps_h8 = replace(caps_128, num_q_heads=8)
+    monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "1")
+    decl_h8_on = sparse_mla.plan(caps_h8)
+    monkeypatch.setenv("B12X_MLA_SM120_GLM_H8_NATIVE", "0")
+    decl_h8_off = sparse_mla.plan(caps_h8)
+    assert decl_h8_on.query.glm_h8_native_env is True
+    assert decl_h8_off.query.glm_h8_native_env is False
+    assert TUNING.encode_query(decl_h8_on.query) != TUNING.encode_query(
+        decl_h8_off.query
+    )
+    cfg_h8 = TUNING.configure(decl_h8_on.query, device=SM120_188).default
+    (job_h8_on,) = decl_h8_on._compile_jobs(cfg_h8, detected)
+    (job_h8_off,) = decl_h8_off._compile_jobs(cfg_h8, detected)
+    assert job_h8_on.args[-3:] == (cfg_h8.num_splits, None, True)
+    assert job_h8_off.args[-3:] == (cfg_h8.num_splits, None, False)
+
+    # Dual-bank extend remains a non-decode singleton while distinguishing max_extra_width.
+    extend_128 = sparse_mla.plan(replace(caps_128, mode="extend"))
+    extend_256 = sparse_mla.plan(replace(caps_256, mode="extend"))
+    assert TUNING.encode_query(extend_128.query) != TUNING.encode_query(
+        extend_256.query
+    )
+    singleton = SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None)
+    assert TUNING.configure(extend_128.query, device=SM120_188).default == singleton
+    assert [cfg for _, cfg in TUNING.choices(extend_128.query, SM120_188)] == [
+        singleton
+    ]
+
+    # Invalid max_extra_width combinations are rejected.
+    for bad_q in (
+        replace(decl_128.query, max_extra_width=-1),
+        replace(decl_128.query, max_extra_width=True),
+        replace(decl_128.query, max_extra_width=0),
+        replace(_decode_query(model_type=int(ModelType.GLM_NSA)), max_extra_width=128),
+    ):
+        with pytest.raises(ValueError, match="max_extra_width"):
+            TUNING.validate_query(bad_q, SM120_188)
+
+
 # ---------------------------------------------------------------------------
 # GPU parity, CUDAGraph replay, and live PreparationSession(autotune=True)
 # ---------------------------------------------------------------------------

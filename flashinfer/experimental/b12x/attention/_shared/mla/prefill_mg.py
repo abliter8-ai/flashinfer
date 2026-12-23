@@ -817,6 +817,7 @@ def s2_qk_rope_regs_mg_glm(
     lane: Int32,
     page_block_size: Int32,
     stride_kv_block: Int64,
+    base_delta: Int64 = Int64(0),
     *,
     d_rope: cutlass.Constexpr,
     n_hg: cutlass.Constexpr = 2,
@@ -824,6 +825,7 @@ def s2_qk_rope_regs_mg_glm(
     scale_format: cutlass.Constexpr = 1,
     fp8_rope: cutlass.Constexpr = False,
     coherent_loads: cutlass.Constexpr = False,
+    has_base_delta: cutlass.Constexpr = False,
 ):
     """GLM MG QK-RoPE. Mirrors ``s2_qk_rope_regs_mg_dsv4`` (registerized Q-rope A,
     KV-rope B from global) but with the GLM record geometry and the GLM B-operand
@@ -863,6 +865,8 @@ def s2_qk_rope_regs_mg_glm(
             )
         else:
             rope_base = _glm_rope_base_off(idx, page_block_size, stride_kv_block)
+        if cutlass.const_expr(has_base_delta):
+            rope_base = rope_base + base_delta
 
         if cutlass.const_expr(scale_format == 2 and fp8_rope):
             rope_scale, _, _, _ = ld_global_v4_f32(
@@ -12507,7 +12511,7 @@ class UnifiedPrefillMGKernel:
             extra_row = cute.make_tensor(
                 extra_indices.iterator
                 + token_idx.to(Int64) * Int64(self.extra_indices_stride_row),
-                cute.make_layout(self.extra_topk),
+                cute.make_layout(self.extra_topk if self.extra_topk > 0 else 1),
             )
         else:
             extra_row = topk_row
@@ -12558,7 +12562,7 @@ class UnifiedPrefillMGKernel:
                         g_end0 = Int32(_CAND_WINDOW)
                         if g_end0 > extra_section_len:
                             g_end0 = extra_section_len
-                        if cutlass.const_expr(is_dsv41):
+                        if cutlass.const_expr(is_glm):
                             io_issue_gather_glm_mg(
                                 extra_kv_cache_u8,
                                 extra_row,
@@ -12571,14 +12575,17 @@ class UnifiedPrefillMGKernel:
                                 io_lane,
                                 bi=t.bi,
                                 kv_smem_stride=(
-                                    L.kv_smem_stride if dsv41_fp8_pv else 304
+                                    (L.kv_smem_stride if dsv41_fp8_pv else 304)
+                                    if is_dsv41
+                                    else L.kv_smem_stride
                                 ),
                                 io_threads=_PREFILL_IO_THREADS,
                                 scale_format=t.scale_format,
                                 fp8_rope=t.fp8_rope,
                                 has_rope=has_rope,
+                                per_token_latent_scale=t.latent_scale_per_token,
                                 kv_sc_dst_addr=kv_sc_addr,
-                                dsv41=True,
+                                dsv41=is_dsv41,
                                 dsv41_swa=False,
                                 dsv41_fp8=dsv41_fp8_pv,
                                 ratio_dst_addr=kv_ratio_addr,
@@ -13221,7 +13228,7 @@ class UnifiedPrefillMGKernel:
                                 g_end = g_start + Int32(_CAND_WINDOW)
                                 if g_end > extra_section_len:
                                     g_end = extra_section_len
-                                if cutlass.const_expr(is_dsv41):
+                                if cutlass.const_expr(is_glm):
                                     io_issue_gather_glm_mg(
                                         extra_kv_cache_u8,
                                         extra_row,
@@ -13234,14 +13241,17 @@ class UnifiedPrefillMGKernel:
                                         io_lane,
                                         bi=t.bi,
                                         kv_smem_stride=(
-                                            L.kv_smem_stride if dsv41_fp8_pv else 304
+                                            (L.kv_smem_stride if dsv41_fp8_pv else 304)
+                                            if is_dsv41
+                                            else L.kv_smem_stride
                                         ),
                                         io_threads=_PREFILL_IO_THREADS,
                                         scale_format=t.scale_format,
                                         fp8_rope=t.fp8_rope,
                                         has_rope=has_rope,
+                                        per_token_latent_scale=t.latent_scale_per_token,
                                         kv_sc_dst_addr=kv_sc_addr + buf * kv_sc_buf,
-                                        dsv41=True,
+                                        dsv41=is_dsv41,
                                         dsv41_swa=False,
                                         dsv41_fp8=dsv41_fp8_pv,
                                         ratio_dst_addr=kv_ratio_addr
@@ -13271,7 +13281,7 @@ class UnifiedPrefillMGKernel:
                                 g_end = g_start + Int32(_CAND_WINDOW)
                                 if g_end > section_len:
                                     g_end = section_len
-                                if cutlass.const_expr(is_dsv41):
+                                if cutlass.const_expr(is_glm):
                                     io_issue_gather_glm_mg(
                                         kv_cache_u8,
                                         topk_row,
@@ -13283,13 +13293,16 @@ class UnifiedPrefillMGKernel:
                                         stride_kv_block,
                                         io_lane,
                                         bi=t.bi,
-                                        kv_smem_stride=544,
+                                        kv_smem_stride=(
+                                            544 if is_dsv41 else L.kv_smem_stride
+                                        ),
                                         io_threads=_PREFILL_IO_THREADS,
                                         scale_format=t.scale_format,
                                         fp8_rope=t.fp8_rope,
                                         has_rope=has_rope,
+                                        per_token_latent_scale=t.latent_scale_per_token,
                                         kv_sc_dst_addr=kv_sc_addr + buf * kv_sc_buf,
-                                        dsv41=True,
+                                        dsv41=is_dsv41,
                                         dsv41_swa=True,
                                         dsv41_fp8=dsv41_fp8_pv,
                                         ratio_dst_addr=kv_ratio_addr
@@ -14470,12 +14483,14 @@ class UnifiedPrefillMGKernel:
                                 lane,
                                 rope_pbs,
                                 rope_stride,
+                                rope_delta,
                                 d_rope=t.d_rope,
                                 n_hg=n_hg,
                                 valid_hpb=self.valid_hpb,
                                 scale_format=t.scale_format,
                                 fp8_rope=t.fp8_rope,
                                 coherent_loads=self.use_pdl,
+                                has_base_delta=has_extra,
                             )
                     elif cutlass.const_expr(bf16_qk):
                         if cutlass.const_expr(reload_bf16_qrope):
@@ -14643,12 +14658,14 @@ class UnifiedPrefillMGKernel:
                                 lane,
                                 rope_pbs,
                                 rope_stride,
+                                rope_delta,
                                 d_rope=t.d_rope,
                                 n_hg=n_hg,
                                 valid_hpb=self.valid_hpb,
                                 scale_format=t.scale_format,
                                 fp8_rope=t.fp8_rope,
                                 coherent_loads=self.use_pdl,
+                                has_base_delta=has_extra,
                             )
                     else:
                         qk0 = s1_qk_nope_block_scaled(
@@ -14699,12 +14716,14 @@ class UnifiedPrefillMGKernel:
                                 lane,
                                 rope_pbs,
                                 rope_stride,
+                                rope_delta,
                                 d_rope=t.d_rope,
                                 n_hg=n_hg,
                                 valid_hpb=self.valid_hpb,
                                 scale_format=t.scale_format,
                                 fp8_rope=t.fp8_rope,
                                 coherent_loads=self.use_pdl,
+                                has_base_delta=has_extra,
                             )
                         elif cutlass.const_expr(not is_glm):
                             qk0, qk1 = s2_qk_rope_global_mg_dsv4(
@@ -16028,6 +16047,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         int(scale_format),
         fp8_rope=bool(fp8_rope),
         latent_scale_per_token=bool(latent_scale_per_token),
+        has_extra_cache=bool(has_extra),
     )
     traits = replace(traits, fp8_internal=bool(fp8_internal))
     layout = make_smem_layout_mg(traits, int(mg_n_hg))
@@ -16899,10 +16919,10 @@ def _sparse_mla_prefill_mg_dual_op(
     pbs_extra: int,
     stride_extra_kv_block: int,
     row_xor: bool,
+    fp8_rope: bool = False,
+    latent_scale_per_token: bool = False,
 ) -> None:
-    # DUAL-CACHE op (DSV4 has_extra union -> MG). Separate from the single-cache
-    # op; both carry the same outer-scale runtime scalar. has_extra is implicitly
-    # True here.
+    # Dual-cache MG prefill custom op for DSV4, DSV41, and GLM_NSA.
     _sparse_mla_prefill_mg_flat_launch(
         q,
         kv_flat,
@@ -16925,13 +16945,14 @@ def _sparse_mla_prefill_mg_dual_op(
         mg_n_hg,
         model_type,
         scale_format,
-        False,  # fp8_rope (dual cache is DSV4-only)
+        fp8_rope,
         True,  # has_extra
         extra_topk,
         num_main_tiles,
         pbs_extra,
         stride_extra_kv_block,
         row_xor,
+        latent_scale_per_token=latent_scale_per_token,
     )
 
 
@@ -16963,6 +16984,8 @@ def _sparse_mla_prefill_mg_dual_fake(
     pbs_extra: int,
     stride_extra_kv_block: int,
     row_xor: bool,
+    fp8_rope: bool = False,
+    latent_scale_per_token: bool = False,
 ) -> None:
     return None
 
@@ -17010,8 +17033,7 @@ def run_unified_prefill_mg(
     else:
         model_type = int(model_type)
     is_glm = is_glm_model_type(model_type)
-    # DSV4 dual-cache (has_extra) union. all-or-none + DSV4-only (GLM has no extra
-    # section). Forced BF16-QK by the caller (FI ships dual-cache as BF16 only).
+    # Dual-cache union is supported for DSV4, DSV41, and GLM_NSA.
     has_extra = extra_kv_cache is not None
     if has_extra:
         if extra_indices is None or extra_page_block_size is None:
@@ -17019,10 +17041,10 @@ def run_unified_prefill_mg(
                 "SM120 sparse MLA MG dual-cache prefill requires extra_kv_cache, "
                 "extra_indices, and extra_page_block_size together"
             )
-        if is_glm:
+        if model_type not in (ModelType.DSV4, ModelType.DSV41, ModelType.GLM_NSA):
             raise ValueError(
-                "SM120 sparse MLA MG dual-cache prefill is DSV4-only "
-                "(q_head_dim==512); GLM/DSV3.2 has no extra cache"
+                "SM120 sparse MLA MG dual-cache prefill supports ModelType.DSV4, "
+                f"ModelType.DSV41, and ModelType.GLM_NSA; got model_type={model_type!r}"
             )
     if traits_override is not None:
         traits = traits_override
@@ -17044,6 +17066,7 @@ def run_unified_prefill_mg(
             scale_format=scale_format,
             fp8_rope=fp8_rope,
             latent_scale_per_token=bool(latent_scale_per_token),
+            has_extra_cache=bool(has_extra),
         )
         compute_mode = int(traits.compute_mode)
         fp8_rope = bool(traits.fp8_rope)
@@ -17163,12 +17186,13 @@ def run_unified_prefill_mg(
                 stride_extra_kv_block = _cache_block_stride_bytes(
                     extra_kv_cache,
                     page_size=pbs_extra,
-                    is_glm=False,
+                    is_glm=bool(is_glm),
+                    record_bytes=int(traits.kv_gmem_stride),
                 )
         extra_topk = int(extra_indices.shape[1])
         num_extra_tiles = (extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         num_tiles = num_main_tiles + num_extra_tiles
-        row_xor = pbs_extra == 2
+        row_xor = (pbs_extra == 2) and (not is_glm)
         extra_indices_t = extra_indices.contiguous()
         if extra_topk_length is None:
             extra_len_t = torch.full(
@@ -17217,6 +17241,8 @@ def run_unified_prefill_mg(
                 int(pbs_extra),
                 int(stride_extra_kv_block),
                 bool(row_xor),
+                bool(traits.fp8_rope),
+                bool(latent_scale_per_token),
             )
         else:
             result = _sparse_mla_prefill_mg_flat_launch(
@@ -17241,7 +17267,7 @@ def run_unified_prefill_mg(
                 int(mg_n_hg),
                 model_type,
                 scale_format,
-                False,
+                bool(traits.fp8_rope),
                 True,
                 int(extra_topk),
                 int(num_main_tiles),
@@ -17250,6 +17276,7 @@ def run_unified_prefill_mg(
                 bool(row_xor),
                 active_heads=active_heads,
                 head_offset=head_offset,
+                latent_scale_per_token=bool(latent_scale_per_token),
                 fp8_internal=bool(traits.fp8_internal),
                 prepared=prepared,
                 q_angles=q_angles,

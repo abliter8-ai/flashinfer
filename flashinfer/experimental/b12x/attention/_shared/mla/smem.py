@@ -26,8 +26,8 @@ Regions (DSV4 ``DecodeDsv4Smem`` order; offsets are const_expr ints):
                                                ``fp8_quant.cuh`` storing FP32)
   * ``kv_fp8[2]``  BI x KV_SMEM_STRIDE fp8    (NoPE only + 16B pad; double-buf)
   * ``kv_sc[2]``   BI x SCALE_BYTES_PER_TOKEN (DSV4 UE8M0 footer bytes; double-buf)
-                                               -- DSV4-ONLY (has_extra_cache); for
-                                               GLM the scales are inline in the
+                                               -- DSV4/DSV4.1 layout (is_dsv4_layout);
+                                               for GLM the scales are inline in the
                                                ``kv_fp8`` ``KV_SMEM_STRIDE`` row.
   * ``kv_rope[2]`` BI x D_ROPE bf16           (linear ``entry*D_ROPE + d``)
   * ``mbar``       full[2] + empty[2] u64     (P6 warp-specialized pipeline: a
@@ -115,8 +115,8 @@ class SmemLayout:
     kv_fp8_buf_bytes: int  # per buf == BI * KV_SMEM_STRIDE
     kv_smem_stride: int
 
-    # kv_sc: DSV4 UE8M0 footer bytes (SCALE_BYTES_PER_TOKEN per entry).
-    # DSV4-only (has_extra_cache); 0 bytes for GLM (scales inline in kv_fp8 row).
+    # kv_sc: DSV4/DSV4.1 8-byte scale buffer (or 4-byte per-token latent scale);
+    # 0 bytes for GLM inline-scale records without per-token outer scales.
     kv_sc_off: int
     kv_sc_buf_bytes: int  # per buf == BI * SCALE_BYTES_PER_TOKEN (0 if inline)
     kv_sc_stride: int  # SCALE_BYTES_PER_TOKEN (0 if inline)
@@ -176,8 +176,9 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     region is a flat linear array at its documented stride. const_expr keys:
       * ``model_type``  -> d_nope/quant_tile/num_scales/n_v_chunks +
         q_nope_stride/kv_smem_stride (464 DSV4 / 528 GLM)
-      * ``scale_format``/``has_extra_cache`` -> the separate ``kv_sc`` footer
-        buffer (DSV4 UE8M0 footer) vs inline scales in the kv row (GLM)
+      * ``is_dsv4_layout`` / ``latent_scale_per_token`` -> the separate
+        ``kv_sc`` scale buffer (DSV4/DSV4.1 8-byte scales or NVFP4 per-token
+        latent scale) vs inline scales in the kv row (GLM)
       * ``v_has_rope`` does NOT change the layout (kv_rope is allocated for both;
         for GLM the XV-rope stage is dead-code-eliminated but K-rope still reads
         kv_rope, and Q-rope is always present)
@@ -202,7 +203,7 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     # CUTLASS typed shared storage cannot expose a zero-length MemRange. The
     # GLM_NEXT recipe has d_rope==0, so reserve one unused padded row while all
     # RoPE math and IO remain const-expr-elided by d_rope.
-    q_rope_stride = d_rope + (8 if traits.has_extra_cache else 0) if d_rope else 8
+    q_rope_stride = d_rope + (8 if traits.is_dsv4_layout else 0) if d_rope else 8
     q_rope_bytes = hpb * q_rope_stride * 2
     off = q_rope_off + q_rope_bytes  # FlashInfer packs Q regions back-to-back
 
@@ -230,10 +231,11 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     kv_fp8_buf_bytes = bi * kv_smem_stride
     off = kv_fp8_off + kv_fp8_buf_bytes * bufs
 
-    # --- Double-buffered KV footer scales (DSV4 UE8M0; inline -> 0 for GLM). ---
+    # --- Double-buffered KV footer scales (DSV4/DSV4.1; inline -> 0 for GLM). ---
     kv_sc_off = off
-    if traits.has_extra_cache:
-        # DSV4: 8 footer bytes/token (7 UE8M0 + 1 pad). Separately gathered.
+    if traits.is_dsv4_layout:
+        # DSV4/DSV4.1: 8 scale bytes/token (7 UE8M0 + 1 pad for DSV4, or 8
+        # canonical UE8M0 bytes for DSV4.1 FP8-internal). Separately gathered.
         kv_sc_stride = 8  # SCALE_BYTES_PER_TOKEN
         kv_sc_buf_bytes = bi * kv_sc_stride
         off = kv_sc_off + kv_sc_buf_bytes * bufs
@@ -299,7 +301,7 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     # --- static sm_p_full (bf16), 128B-aligned for the S6b ldmatrix.x4 read. ---
     off = _align_up(off, 128)
     sm_p_full_off = off
-    sm_p_full_stride = bi + (8 if traits.has_extra_cache else 0)
+    sm_p_full_stride = bi + (8 if traits.is_dsv4_layout else 0)
     sm_p_full_bytes = hpb * sm_p_full_stride * 2
     off = sm_p_full_off + sm_p_full_bytes
 
@@ -309,7 +311,7 @@ def make_smem_layout(traits: UnifiedMLATraits) -> SmemLayout:
     off = _align_up(off, 16)
     w_head_sc2_off = off
     w_head_sc2_bytes = (
-        n_v_chunks * hpb * 4 + 8 * sm_p_full_stride * 2 if traits.has_extra_cache else 0
+        n_v_chunks * hpb * 4 + 8 * sm_p_full_stride * 2 if traits.is_dsv4_layout else 0
     )
     off = w_head_sc2_off + w_head_sc2_bytes
 
@@ -390,7 +392,7 @@ def get_unified_shared_storage_cls(traits: UnifiedMLATraits):
                 int(layout.kv_sc_buf_bytes * layout.kv_bufs),
             ]
         }
-        if (traits.has_extra_cache or traits.latent_scale_per_token)
+        if (traits.is_dsv4_layout or traits.latent_scale_per_token)
         else {}
     )
     w_head_sc2_field = (
@@ -402,7 +404,7 @@ def get_unified_shared_storage_cls(traits: UnifiedMLATraits):
                 16,
             ]
         }
-        if traits.has_extra_cache
+        if traits.is_dsv4_layout
         else {}
     )
     SharedStorage.__annotations__ = {
@@ -476,9 +478,9 @@ def get_unified_shared_storage_cls(traits: UnifiedMLATraits):
         "token_idx": layout.token_idx_off,
         "sm_p_full": layout.sm_p_full_off,
     }
-    if traits.has_extra_cache or traits.latent_scale_per_token:
+    if traits.is_dsv4_layout or traits.latent_scale_per_token:
         expected_offsets["kv_sc"] = layout.kv_sc_off
-    if traits.has_extra_cache:
+    if traits.is_dsv4_layout:
         expected_offsets["w_head_sc2"] = layout.w_head_sc2_off
     actual_offsets = dict(storage_cls._offsets)
     if actual_offsets != expected_offsets:
@@ -500,11 +502,22 @@ def get_unified_shared_storage_cls(traits: UnifiedMLATraits):
 # import time (pure Python) and guard against a layout change blowing the SM120
 # carveout or desyncing KV_SMEM_STRIDE / Q_NOPE_STRIDE from the traits.
 # ---------------------------------------------------------------------------
-def _assert_model(model_type: int, compute_mode: int, scale_format: int) -> int:
+def _assert_model(
+    model_type: int,
+    compute_mode: int,
+    scale_format: int,
+    *,
+    has_extra_cache: bool = False,
+) -> int:
     # Imported lazily to keep this module's top-level import order simple.
     from .traits import make_unified_traits
 
-    traits = make_unified_traits(model_type, compute_mode, scale_format)
+    traits = make_unified_traits(
+        model_type,
+        compute_mode,
+        scale_format,
+        has_extra_cache=has_extra_cache,
+    )
     layout = make_smem_layout(traits)
     # This constructor validates every typed field offset and the exact total
     # that CUTLASS DSL 4.6 infers for the launch's dynamic shared memory.
@@ -517,8 +530,8 @@ def _assert_model(model_type: int, compute_mode: int, scale_format: int) -> int:
         f"Q_NOPE_STRIDE mismatch: layout={layout.q_nope_stride} "
         f"traits={traits.q_nope_stride}"
     )
-    # DSV4 has the separate UE8M0 footer buffer; GLM keeps scales inline.
-    if traits.has_extra_cache:
+    # DSV4/DSV4.1 allocate an 8-byte kv_sc buffer; GLM keeps scales inline.
+    if traits.is_dsv4_layout:
         assert layout.kv_sc_buf_bytes == traits.bi * 8, (
             f"DSV4 kv_sc footer buf must be BI*8; got {layout.kv_sc_buf_bytes}"
         )
@@ -568,8 +581,21 @@ def _run_module_asserts() -> None:
     )
     assert dsv41_cw32_1buf.total_bytes * 2 <= SM120_SMEM_CARVEOUT_BYTES
     glm = _assert_model(ModelType.GLM_NSA, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32)
+    glm_dual = _assert_model(
+        ModelType.GLM_NSA,
+        ComputeMode.FP8,
+        ScaleFormat.ARBITRARY_FP32,
+        has_extra_cache=True,
+    )
+    assert glm_dual == glm
     _assert_model(ModelType.GLM_NSA, ComputeMode.BF16, ScaleFormat.ARBITRARY_FP32)
     _assert_model(ModelType.GLM_NSA, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3)
+    _assert_model(
+        ModelType.GLM_NSA,
+        ComputeMode.BF16,
+        ScaleFormat.NVFP4_E4M3,
+        has_extra_cache=True,
+    )
     glm_next = _assert_model(
         ModelType.GLM_NEXT, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32
     )

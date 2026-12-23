@@ -52,7 +52,7 @@ from ._scratch import (
 from ._scratch import _materialize_sparse_mla_scratch
 from ._preparation import plan as _plan
 from ._preparation import state as _state
-from ._preparation import plan_cache_writer
+from ._preparation import plan_cache_writer, plan_glm_nsa_cache_writer
 from . import _ops
 from . import META
 
@@ -64,6 +64,9 @@ class Binding:
     plan: Plan
     runtime: _RuntimeBinding
     kv_cache: torch.Tensor
+    extra_kv_cache: torch.Tensor | None = None
+    extra_selected_indices: torch.Tensor | None = None
+    extra_selected_lengths: torch.Tensor | None = None
     attention_sink: torch.Tensor | None = None
 
 
@@ -86,6 +89,9 @@ def bind(
     selected_indices: torch.Tensor,
     cache_lengths: torch.Tensor,
     selected_lengths: torch.Tensor,
+    extra_kv_cache: torch.Tensor | None = None,
+    extra_selected_indices: torch.Tensor | None = None,
+    extra_selected_lengths: torch.Tensor | None = None,
     attention_sink: torch.Tensor | None = None,
 ) -> Binding:
     """Bind live tensors to an already prepared sparse-MLA plan."""
@@ -99,6 +105,31 @@ def bind(
     if kv_cache.dtype != caps.kv_dtype:
         raise TypeError(
             f"kv_cache must have dtype {caps.kv_dtype}, got {kv_cache.dtype}"
+        )
+    extra_args = (extra_kv_cache, extra_selected_indices, extra_selected_lengths)
+    if caps.has_extra_cache:
+        if any(arg is None for arg in extra_args):
+            raise ValueError(
+                "dual-bank sparse MLA bind requires extra_kv_cache, "
+                "extra_selected_indices, and extra_selected_lengths"
+            )
+        if extra_kv_cache.ndim != 3:
+            raise ValueError(
+                f"extra_kv_cache must be rank-3, got {tuple(extra_kv_cache.shape)}"
+            )
+        if extra_kv_cache.device != caps.device:
+            raise ValueError(
+                f"extra_kv_cache must be on {caps.device}, got {extra_kv_cache.device}"
+            )
+        if extra_kv_cache.dtype != caps.kv_dtype:
+            raise TypeError(
+                f"extra_kv_cache must have dtype {caps.kv_dtype}, "
+                f"got {extra_kv_cache.dtype}"
+            )
+    elif any(arg is not None for arg in extra_args):
+        raise ValueError(
+            "extra_kv_cache, extra_selected_indices, and extra_selected_lengths "
+            "require plan.caps.has_extra_cache=True"
         )
     if bool(attention_sink is not None) != bool(caps.has_attention_sink):
         raise ValueError(
@@ -126,11 +157,17 @@ def bind(
         cache_seqlens_int32=cache_lengths,
         nsa_cache_seqlens_int32=selected_lengths,
         kv_cache=kv_cache,
+        extra_kv_cache=extra_kv_cache,
+        extra_selected_indices=extra_selected_indices,
+        extra_selected_lengths=extra_selected_lengths,
     )
     return Binding(
         plan=plan,
         runtime=runtime,
         kv_cache=kv_cache,
+        extra_kv_cache=extra_kv_cache,
+        extra_selected_indices=runtime.extra_selected_indices,
+        extra_selected_lengths=runtime.extra_selected_lengths,
         attention_sink=attention_sink,
     )
 
@@ -146,16 +183,40 @@ def run(binding: Binding) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         raise TypeError("binding must be sparse_mla.Binding")
     state = _state(binding.plan, device=binding.kv_cache.device)
     runtime = binding.runtime
-    _ops.attention(
-        runtime.q,
-        binding.kv_cache,
-        runtime.selected_indices,
-        runtime.cache_seqlens_int32,
-        runtime.nsa_cache_seqlens_int32,
-        binding.attention_sink,
-        runtime.scratch.shared_scratch,
-        binding.plan.handle,
-    )
+    if state.caps.has_extra_cache:
+        if (
+            binding.extra_kv_cache is None
+            or runtime.extra_selected_indices is None
+            or runtime.extra_selected_lengths is None
+        ):
+            raise ValueError(
+                "dual-bank sparse MLA binding is missing extra_kv_cache, "
+                "extra_selected_indices, or extra_selected_lengths"
+            )
+        _ops.attention_dual(
+            runtime.q,
+            binding.kv_cache,
+            runtime.selected_indices,
+            runtime.cache_seqlens_int32,
+            runtime.nsa_cache_seqlens_int32,
+            binding.extra_kv_cache,
+            runtime.extra_selected_indices,
+            runtime.extra_selected_lengths,
+            binding.attention_sink,
+            runtime.scratch.shared_scratch,
+            binding.plan.handle,
+        )
+    else:
+        _ops.attention(
+            runtime.q,
+            binding.kv_cache,
+            runtime.selected_indices,
+            runtime.cache_seqlens_int32,
+            runtime.nsa_cache_seqlens_int32,
+            binding.attention_sink,
+            runtime.scratch.shared_scratch,
+            binding.plan.handle,
+        )
     rows, heads = runtime.q.shape[:2]
     views = _materialize_sparse_mla_scratch(
         state.caps, runtime.scratch.shared_scratch, state.layout.layout
@@ -175,6 +236,18 @@ def concat_and_cache_glm_next_mla(
 ) -> None:
     """Write GLM_NEXT cache records through a prepared native writer."""
     _ops.cache_write(kv_c, kv_cache, slot_mapping, plan.handle)
+
+
+def concat_and_cache_glm_nsa_mla(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    plan: Plan,
+) -> None:
+    """Write 656-byte FP8 + BF16 RoPE GLM_NSA cache records through a prepared writer."""
+    _ops.glm_nsa_cache_write(kv_c, k_pe, kv_cache, slot_mapping, plan.handle)
 
 
 def concat_and_cache_glm_next_mla_fp8(
@@ -215,10 +288,12 @@ __all__ = [
     "bind",
     "run",
     "plan_cache_writer",
+    "plan_glm_nsa_cache_writer",
     "plan_pooled_selection",
     "concat_and_cache_glm_next_mla",
     "concat_and_cache_glm_next_mla_fp8",
     "concat_and_cache_glm_next_mla_nvfp4",
+    "concat_and_cache_glm_nsa_mla",
     "expand_pooled_topk_to_physical_slots",
     "is_supported",
     "clear_caches",

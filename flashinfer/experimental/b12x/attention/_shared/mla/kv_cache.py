@@ -14,6 +14,17 @@ latent layout in bytes [0, 288), zeroes [288, 292), stores its per-token outer
 scale at [292, 296), and zero-pads [296, 304). Slot-to-page arithmetic stays in
 Int64, including the products by page and record stride.
 
+``concat_and_cache_glm_nsa_mla`` specializes the same writer with
+``has_rope=True`` to emit the 656-byte FP8 ``ModelType.GLM_NSA`` record
+(``ScaleFormat.ARBITRARY_FP32``):
+
+    [   0, 512)  512 x E4M3 latent values (four consecutive 128-dim groups)
+    [ 512, 528)  4 x fp32 group scales (group amax / 448.0; 1.0 when amax is 0)
+    [ 528, 656)  64 x BF16 RoPE values copied verbatim
+
+Warp 0 copies the 128-byte BF16 RoPE tail directly (32 lanes x 4 bytes) using
+no additional threads or shared memory.
+
 ``concat_and_cache_nvfp4_mla_fp8_rope`` quantizes the MLA compressed latent
 (512 16-bit dims) plus the decoupled RoPE key (64 dims) into the compact
 368 B/token ``nvfp4_ds_mla`` record that this package's fp8-RoPE sparse-MLA
@@ -173,10 +184,19 @@ _GLM_NEXT_NVFP4_RECORD_BYTES = 304
 _GLM_NEXT_E4M3_MAX_RCP = 1.0 / 448.0
 _GLM_NEXT_WRITER_LOCK = RLock()
 _GLM_NEXT_WRITER_COMPILED: dict[tuple[int, int, torch.dtype, bool], object] = {}
+# GLM_NSA FP8 latent + BF16 RoPE cache geometry (ModelType.GLM_NSA,
+# ScaleFormat.ARBITRARY_FP32): 512 E4M3 bytes, 4 inline fp32 group scales, and
+# 64 verbatim BF16 RoPE values.
+_GLM_NSA_ROPE_DIM = 64
+_GLM_NSA_ROPE_OFFSET = _GLM_NEXT_RECORD_BYTES  # 528
+_GLM_NSA_ROPE_BYTES = _GLM_NSA_ROPE_DIM * 2  # 128
+_GLM_NSA_RECORD_BYTES = _GLM_NSA_ROPE_OFFSET + _GLM_NSA_ROPE_BYTES  # 656
+_GLM_NSA_WRITER_COMPILED: dict[tuple[int, int, torch.dtype, bool], object] = {}
 _NVFP4_WRITER_COMPILED: dict[
     tuple[int, int, torch.dtype, torch.dtype, bool, bool, bool], object
 ] = {}
 register_program_cache(_GLM_NEXT_WRITER_COMPILED, lock=_GLM_NEXT_WRITER_LOCK)
+register_program_cache(_GLM_NSA_WRITER_COMPILED, lock=_GLM_NEXT_WRITER_LOCK)
 register_program_cache(_NVFP4_WRITER_COMPILED, lock=_GLM_NEXT_WRITER_LOCK)
 
 
@@ -679,19 +699,31 @@ class DeepSeekV4CacheWriter:
 
 
 class ConcatAndCacheGlmNextMlaKernel:
-    """BF16 to GLM_NEXT FP8 or V4.1 SWA E4M3-plus-UE8M0 cache writer.
+    """BF16 to GLM_NEXT FP8, GLM_NSA FP8+RoPE, or V4.1 SWA E4M3+UE8M0 cache writer.
 
     Each warp owns one consecutive 128-dim quantization group.  Its 32 lanes
     load and store four adjacent values, reduce amax within the warp, and lane
-    zero writes the group's FP32 scale. V4.1 specializes this to 8-lane,
-    32-value groups and one pow2-ceil UE8M0 byte per group. There is one CTA
-    per source token.
+    zero writes the group's FP32 scale. With ``has_rope=True`` (used by
+    ``ConcatAndCacheGlmNsaMlaKernel``), warp 0 also copies 64 BF16 RoPE values
+    verbatim into bytes [528, 656). V4.1 specializes this to 8-lane, 32-value
+    groups and one pow2-ceil UE8M0 byte per group. There is one CTA per source
+    token.
     """
 
-    def __init__(self, block_size: int, dsv41: bool = False, *, use_pdl: bool = False):
+    def __init__(
+        self,
+        block_size: int,
+        dsv41: bool = False,
+        *,
+        use_pdl: bool = False,
+        has_rope: bool = False,
+    ):
         self.block_size = int(block_size)
         self.dsv41 = bool(dsv41)
         self.use_pdl = bool(use_pdl)
+        self.has_rope = bool(has_rope)
+        if self.has_rope and self.dsv41:
+            raise ValueError("has_rope is unsupported for dsv41 SWA records")
         self.snapshot_tokens = 0
         self.group_size = 32 if dsv41 else _GLM_NEXT_GROUP_SIZE
         self.lanes_per_group = self.group_size // 4
@@ -763,6 +795,8 @@ class ConcatAndCacheGlmNextMlaKernel:
         entry_stride: Int64,
         slot_capacity: Int64,
         token: Int32,
+        k_pe: cute.Tensor | None = None,
+        k_pe_stride: Int64 | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
@@ -856,6 +890,96 @@ class ConcatAndCacheGlmNextMlaKernel:
                         + group.to(Int64) * Int64(4),
                         scale,
                     )
+            if cutlass.const_expr(self.has_rope):
+                if tid < Int32(_GLM_NSA_ROPE_DIM // 2):
+                    rope_pair = ld_global_u32(
+                        get_ptr_as_int64(
+                            k_pe,
+                            token64 * k_pe_stride + tid.to(Int64) * Int64(2),
+                        )
+                    )
+                    st_global_u32(
+                        dst + Int64(_GLM_NSA_ROPE_OFFSET) + tid.to(Int64) * Int64(4),
+                        rope_pair,
+                    )
+
+
+class ConcatAndCacheGlmNsaMlaKernel(ConcatAndCacheGlmNextMlaKernel):
+    """BF16 latent and BF16 RoPE writer for 656-byte GLM_NSA FP8 records.
+
+    Specializes ``ConcatAndCacheGlmNextMlaKernel`` with ``has_rope=True``.
+    All four warps quantize the 512-dim latent and write its four inline FP32
+    group scales into bytes [0, 528); warp 0 copies the 64 BF16 RoPE values
+    verbatim into bytes [528, 656) (32 lanes x 4 bytes, zero extra threads or
+    shared memory).
+    """
+
+    def __init__(self, block_size: int, *, use_pdl: bool = False):
+        super().__init__(block_size, dsv41=False, use_pdl=use_pdl, has_rope=True)
+
+    @cute.jit
+    def __call__(
+        self,
+        kv_c: cute.Tensor,  # (num_tokens, 512) bf16
+        k_pe: cute.Tensor,  # (num_tokens, 64) bf16
+        kv_cache: cute.Tensor,  # (num_blocks, block_size, 656) u8
+        slot_mapping: cute.Tensor,  # (num_tokens,) int32/int64
+        kv_c_stride: Int64,  # kv_c.stride(0), elements
+        k_pe_stride: Int64,  # k_pe.stride(0), elements
+        block_stride: Int64,  # kv_cache.stride(0), bytes
+        entry_stride: Int64,  # kv_cache.stride(1), bytes
+        slot_capacity: Int64,
+        num_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel_with_rope(
+            kv_c,
+            k_pe,
+            kv_cache,
+            slot_mapping,
+            kv_c_stride,
+            k_pe_stride,
+            block_stride,
+            entry_stride,
+            slot_capacity,
+        ).launch(
+            grid=(num_tokens, 1, 1),
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel_with_rope(
+        self,
+        kv_c: cute.Tensor,
+        k_pe: cute.Tensor,
+        kv_cache: cute.Tensor,
+        slot_mapping: cute.Tensor,
+        kv_c_stride: Int64,
+        k_pe_stride: Int64,
+        block_stride: Int64,
+        entry_stride: Int64,
+        slot_capacity: Int64,
+    ):
+        token_idx, _, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        self._write_record(
+            kv_c,
+            kv_cache,
+            slot_mapping,
+            kv_c_stride,
+            block_stride,
+            entry_stride,
+            slot_capacity,
+            Int32(token_idx),
+            k_pe=k_pe,
+            k_pe_stride=k_pe_stride,
+        )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class SnapshotAndCacheDsv41SwaKernel(ConcatAndCacheGlmNextMlaKernel):
@@ -1007,13 +1131,30 @@ def _build_concat_and_cache_glm_next_mla_kernel(
     return ConcatAndCacheGlmNextMlaKernel(block_size, use_pdl=use_pdl)
 
 
+@lru_cache(maxsize=None)
+def _build_concat_and_cache_glm_nsa_mla_kernel(
+    block_size: int,
+    *,
+    use_pdl: bool = False,
+) -> ConcatAndCacheGlmNsaMlaKernel:
+    return ConcatAndCacheGlmNsaMlaKernel(block_size, use_pdl=use_pdl)
+
+
+def clear_glm_nsa_mla_kv_cache_kernel_cache() -> None:
+    _build_concat_and_cache_glm_nsa_mla_kernel.cache_clear()
+    with _GLM_NEXT_WRITER_LOCK:
+        _GLM_NSA_WRITER_COMPILED.clear()
+
+
 def clear_glm_next_mla_kv_cache_kernel_cache() -> None:
     _build_concat_and_cache_glm_next_mla_kernel.cache_clear()
+    _build_concat_and_cache_glm_nsa_mla_kernel.cache_clear()
     _build_concat_and_cache_nvfp4_mla_fp8_rope_kernel.cache_clear()
     _build_compressed_cache_writer.cache_clear()
     _build_snapshot_cache_writer.cache_clear()
     with _GLM_NEXT_WRITER_LOCK:
         _GLM_NEXT_WRITER_COMPILED.clear()
+        _GLM_NSA_WRITER_COMPILED.clear()
         _NVFP4_WRITER_COMPILED.clear()
 
 
@@ -1339,6 +1480,282 @@ def concat_and_cache_glm_next_mla_nvfp4(
             f"{int(kv_cache.shape[-1])}"
         )
     concat_and_cache_glm_next_mla(kv_c, kv_cache, slot_mapping, plan=plan)
+
+
+def _glm_nsa_cache_writer_signature(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    max_tokens: int | None = None,
+) -> tuple[int, int, torch.dtype, bool]:
+    del k_pe
+    device_index = kv_c.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    return (
+        int(device_index),
+        int(kv_cache.shape[1]),
+        slot_mapping.dtype,
+        _cache_writer_pdl_enabled(kv_c.device, num_tokens=max_tokens),
+    )
+
+
+def _glm_nsa_cache_writer_args(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> tuple[object, ...]:
+    num_tokens = int(slot_mapping.shape[0])
+    block_size = int(kv_cache.shape[1])
+    slot_capacity = int(kv_cache.shape[0]) * block_size
+    return (
+        _to_kernel_tensor(kv_c, assumed_align=4, leading_dim=1),
+        _to_kernel_tensor(k_pe, assumed_align=4, leading_dim=1),
+        _to_kernel_tensor(kv_cache, assumed_align=16, leading_dim=2),
+        _to_kernel_tensor(
+            slot_mapping,
+            assumed_align=8 if slot_mapping.dtype == torch.int64 else 4,
+            leading_dim=0,
+        ),
+        Int64(int(kv_c.stride(0))),
+        Int64(int(k_pe.stride(0))),
+        Int64(int(kv_cache.stride(0))),
+        Int64(int(kv_cache.stride(1))),
+        Int64(slot_capacity),
+        Int32(num_tokens),
+        current_cuda_stream(),
+    )
+
+
+def _glm_nsa_cache_writer_launch(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    use_pdl: bool | None = None,
+) -> tuple[object, tuple[object, ...], KernelCompileSpec]:
+    num_tokens = int(slot_mapping.shape[0])
+    block_size = int(kv_cache.shape[1])
+    resolved_pdl = (
+        _cache_writer_pdl_enabled(kv_c.device, num_tokens=num_tokens)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
+    kernel = _build_concat_and_cache_glm_nsa_mla_kernel(
+        block_size, use_pdl=resolved_pdl
+    )
+    args = _glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
+    cache_key = (
+        tensor_compile_fact("kv_c", kv_c, dynamic_dims=(0,), dynamic_strides=(0,)),
+        tensor_compile_fact("k_pe", k_pe, dynamic_dims=(0,), dynamic_strides=(0,)),
+        tensor_compile_fact(
+            "kv_cache",
+            kv_cache,
+            dynamic_dims=(0,),
+            dynamic_strides=(0,),
+        ),
+        tensor_compile_fact("slot_mapping", slot_mapping, dynamic_dims=(0,)),
+        block_size,
+        int(resolved_pdl),
+    )
+    spec = KernelCompileSpec.from_key(
+        "attention.mla.glm_nsa_kv_cache",
+        1,
+        cache_key,
+        labels=(
+            "kv_c",
+            "k_pe",
+            "kv_cache",
+            "slot_mapping",
+            "block_size",
+            "use_pdl",
+        ),
+    )
+    return kernel, args, spec
+
+
+def _compile_glm_nsa_mla_cache_writer(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    max_tokens: int | None = None,
+) -> object:
+    signature = _glm_nsa_cache_writer_signature(
+        kv_c, k_pe, kv_cache, slot_mapping, max_tokens=max_tokens
+    )
+    with _GLM_NEXT_WRITER_LOCK:
+        compiled = _GLM_NSA_WRITER_COMPILED.get(signature)
+    if compiled is None:
+        kernel, args, spec = _glm_nsa_cache_writer_launch(
+            kv_c, k_pe, kv_cache, slot_mapping, use_pdl=signature[3]
+        )
+        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with _GLM_NEXT_WRITER_LOCK:
+            _GLM_NSA_WRITER_COMPILED[signature] = compiled
+    return compiled
+
+
+def _concat_and_cache_glm_nsa_mla_flat_launch(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    if int(slot_mapping.shape[0]) == 0:
+        return
+    # Keep use_pdl device-constant (max_tokens=None) on the flat op so warming up
+    # on one batch size and capturing a CUDA graph at another never misses cache.
+    signature = _glm_nsa_cache_writer_signature(
+        kv_c, k_pe, kv_cache, slot_mapping, max_tokens=None
+    )
+    with _GLM_NEXT_WRITER_LOCK:
+        compiled = _GLM_NSA_WRITER_COMPILED.get(signature)
+    if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "GLM_NSA cache-writer compile miss during CUDA graph capture; "
+                "prepare its exact writer specialization before capture"
+            )
+        compiled = _compile_glm_nsa_mla_cache_writer(
+            kv_c, k_pe, kv_cache, slot_mapping, max_tokens=None
+        )
+    args = _glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
+    run_compiled(compiled, args)
+
+
+@torch.library.custom_op(
+    "b12x::concat_and_cache_glm_nsa_mla",
+    mutates_args=("kv_cache",),
+)
+def _concat_and_cache_glm_nsa_mla_op(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    _concat_and_cache_glm_nsa_mla_flat_launch(kv_c, k_pe, kv_cache, slot_mapping)
+
+
+@_concat_and_cache_glm_nsa_mla_op.register_fake
+def _concat_and_cache_glm_nsa_mla_fake(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    return None
+
+
+def _validate_glm_nsa_mla_cache_writer_args(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Validate the fixed-buffer 656-byte GLM_NSA cache-writer contract."""
+    if kv_c.ndim != 2 or int(kv_c.shape[1]) != _GLM_NEXT_LATENT_DIM:
+        raise ValueError(
+            "kv_c must be (num_tokens, "
+            f"{_GLM_NEXT_LATENT_DIM}), got {tuple(kv_c.shape)}"
+        )
+    if kv_c.dtype != torch.bfloat16:
+        raise TypeError(f"kv_c must be BF16, got {kv_c.dtype}")
+    if k_pe.ndim != 2 or int(k_pe.shape[1]) != _GLM_NSA_ROPE_DIM:
+        raise ValueError(
+            f"k_pe must be (num_tokens, {_GLM_NSA_ROPE_DIM}), got {tuple(k_pe.shape)}"
+        )
+    if k_pe.dtype != torch.bfloat16:
+        raise TypeError(f"k_pe must be BF16, got {k_pe.dtype}")
+    if kv_cache.ndim != 3 or int(kv_cache.shape[2]) != _GLM_NSA_RECORD_BYTES:
+        raise ValueError(
+            "kv_cache must be (num_pages, page_size, "
+            f"{_GLM_NSA_RECORD_BYTES}) uint8, got {tuple(kv_cache.shape)}"
+        )
+    num_pages = int(kv_cache.shape[0])
+    page_size = int(kv_cache.shape[1])
+    if num_pages <= 0 or page_size <= 0:
+        raise ValueError("kv_cache num_pages and page_size must be positive")
+    if kv_cache.dtype != torch.uint8:
+        raise TypeError(f"kv_cache must be uint8, got {kv_cache.dtype}")
+    if slot_mapping.ndim != 1 or slot_mapping.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise TypeError(
+            "slot_mapping must be a 1-D int32 or int64 tensor, got "
+            f"{tuple(slot_mapping.shape)} {slot_mapping.dtype}"
+        )
+    if not slot_mapping.is_contiguous():
+        raise ValueError("slot_mapping must be contiguous")
+    num_tokens = int(slot_mapping.shape[0])
+    if int(kv_c.shape[0]) < num_tokens:
+        raise ValueError(
+            f"kv_c must cover slot_mapping's {num_tokens} tokens, got "
+            f"{int(kv_c.shape[0])} rows"
+        )
+    if int(k_pe.shape[0]) < num_tokens:
+        raise ValueError(
+            f"k_pe must cover slot_mapping's {num_tokens} tokens, got "
+            f"{int(k_pe.shape[0])} rows"
+        )
+    if kv_c.stride(1) != 1:
+        raise ValueError("kv_c rows must be innermost-contiguous")
+    if kv_c.stride(0) % 2 != 0 or kv_c.data_ptr() % 4 != 0:
+        raise ValueError("kv_c rows must be 4-byte aligned (even row stride)")
+    if k_pe.stride(1) != 1:
+        raise ValueError("k_pe rows must be innermost-contiguous")
+    if k_pe.stride(0) % 2 != 0 or k_pe.data_ptr() % 4 != 0:
+        raise ValueError("k_pe rows must be 4-byte aligned (even row stride)")
+    if kv_cache.stride(2) != 1 or kv_cache.stride(1) != _GLM_NSA_RECORD_BYTES:
+        raise ValueError("kv_cache must have packed semantic records")
+    semantic_page_bytes = page_size * _GLM_NSA_RECORD_BYTES
+    page_stride = int(kv_cache.stride(0))
+    if page_stride < semantic_page_bytes:
+        raise ValueError(
+            "kv_cache page stride must cover every semantic record in the page"
+        )
+    if (
+        kv_cache.data_ptr() % 16 != 0
+        or page_stride % 16 != 0
+        or kv_cache.stride(1) % 16 != 0
+    ):
+        raise ValueError("kv_cache base, pages, and records must be 16-byte aligned")
+    slot_capacity = num_pages * page_size
+    if num_tokens >= 2**31:
+        raise ValueError("slot_mapping token count must fit in int32 launch geometry")
+    if slot_capacity >= 2**63 or num_pages * page_stride >= 2**63:
+        raise ValueError("kv_cache slot capacity and byte offsets must fit in int64")
+    if not (
+        kv_c.is_cuda and k_pe.is_cuda and kv_cache.is_cuda and slot_mapping.is_cuda
+    ):
+        raise ValueError("all tensors must be on CUDA")
+    if len({kv_c.device, k_pe.device, kv_cache.device, slot_mapping.device}) != 1:
+        raise ValueError("all tensors must be on the same device")
+
+
+def concat_and_cache_glm_nsa_mla(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Write 656-byte FP8 + BF16 RoPE GLM_NSA cache records.
+
+    :param kv_c: MLA compressed latent, ``(>= num_tokens, 512)`` BF16.
+    :param k_pe: decoupled RoPE key, ``(>= num_tokens, 64)`` BF16.
+    :param kv_cache: paged cache viewed ``(num_pages, page_size, 656)`` uint8;
+        mutated in place.
+    :param slot_mapping: ``(num_tokens,)`` contiguous int32 or int64 flat slot
+        indices; entries outside ``[0, num_pages * page_size)`` are skipped.
+    """
+    _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
+    torch.ops.b12x.concat_and_cache_glm_nsa_mla(kv_c, k_pe, kv_cache, slot_mapping)
 
 
 def _nvfp4_mla_writer_signature(

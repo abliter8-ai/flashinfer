@@ -20,6 +20,15 @@ collides with DSV4 by shape. Plan with ``model_type=ModelType.GLM_NEXT`` and
 use a 528-byte cache record: 512 E4M3 latent bytes followed by four FP32
 group-128 scales, with no RoPE suffix. Its physical attention scale remains
 ``256**-0.5``.
+
+GLM NSA (``model_type=ModelType.GLM_NSA``, ``head_dim=576``) uses 656-byte
+FP8+RoPE cache records (512 E4M3 latent bytes, four FP32 group-128 scales, and
+64 BF16 RoPE values) written via ``plan_glm_nsa_cache_writer`` and
+``concat_and_cache_glm_nsa_mla``. Setting ``has_extra_cache=True``,
+``max_extra_width``, and ``extra_page_size`` on ``Caps`` enables single-softmax
+dual-bank attention across a main top-k KV bank and a secondary KV bank bound
+via ``extra_kv_cache``, ``extra_selected_indices``, and
+``extra_selected_lengths``.
 """
 
 from __future__ import annotations
@@ -45,10 +54,12 @@ META = OpMeta(
         "bind",
         "run",
         "plan_cache_writer",
+        "plan_glm_nsa_cache_writer",
         "plan_pooled_selection",
         "concat_and_cache_glm_next_mla",
         "concat_and_cache_glm_next_mla_fp8",
         "concat_and_cache_glm_next_mla_nvfp4",
+        "concat_and_cache_glm_nsa_mla",
         "expand_pooled_topk_to_physical_slots",
         "is_supported",
         "clear_caches",
@@ -104,11 +115,13 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         concat_and_cache_glm_next_mla,
         concat_and_cache_glm_next_mla_fp8,
         concat_and_cache_glm_next_mla_nvfp4,
+        concat_and_cache_glm_nsa_mla,
         expand_pooled_topk_to_physical_slots,
         is_supported,
         plan,
         plan_bitmask_union_splits,
         plan_cache_writer,
+        plan_glm_nsa_cache_writer,
         plan_pooled_selection,
         run,
         supports_bitmask_union_merge,

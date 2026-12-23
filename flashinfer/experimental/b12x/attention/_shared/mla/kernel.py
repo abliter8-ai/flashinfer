@@ -1587,7 +1587,7 @@ class UnifiedDecodeKernel:
         q_fp8_addr = shared_ptr_to_u32(st.q_fp8.data_ptr())
         q_rope_addr = shared_ptr_to_u32(st.q_rope.data_ptr())
         kv_fp8_addr = shared_ptr_to_u32(st.kv_fp8.data_ptr())
-        if cutlass.const_expr(t.has_extra_cache or t.latent_scale_per_token):
+        if cutlass.const_expr(t.is_dsv4_layout or t.latent_scale_per_token):
             kv_sc_addr = shared_ptr_to_u32(st.kv_sc.data_ptr())
         else:
             kv_sc_addr = Int32(0)
@@ -1661,7 +1661,7 @@ class UnifiedDecodeKernel:
             extra_row = cute.make_tensor(
                 extra_indices.iterator
                 + token_idx.to(Int64) * Int64(self.extra_indices_stride_row),
-                cute.make_layout(self.extra_topk),
+                cute.make_layout(self.extra_topk if self.extra_topk > 0 else 1),
             )
         else:
             extra_row = topk_row
@@ -3344,7 +3344,6 @@ def _sparse_mla_decode_grid_flat_launch(
             and int(valid_hpb) == 8
             and int(grid_h_blocks) == 1
             and int(head_block_offset) == 0
-            and not bool(has_extra)
             and int(scale_format) != int(ScaleFormat.NVFP4_E4M3)
             and _env_glm_h8_native_enabled()
         )
@@ -3558,6 +3557,7 @@ def _sparse_mla_decode_grid_flat_launch(
         int(scale_format),
         fp8_rope=bool(fp8_rope),
         latent_scale_per_token=bool(latent_scale_per_token),
+        has_extra_cache=bool(has_extra),
     )
     if native_dsv41_fp8:
         traits = replace(
@@ -4080,8 +4080,18 @@ def prepare_unified_decode_launch(
             scale_format=scale_format_override,
             fp8_rope=fp8_rope_override,
             latent_scale_per_token=bool(latent_scale_per_token),
+            has_extra_cache=bool(has_extra),
         )
     )
+    if has_extra and int(traits.model_type) not in (
+        ModelType.DSV4,
+        ModelType.DSV41,
+        ModelType.GLM_NSA,
+    ):
+        raise ValueError(
+            "prepared unified decode dual-cache supports ModelType.DSV4, "
+            f"ModelType.DSV41, and ModelType.GLM_NSA; got {traits.model_type!r}"
+        )
     if int(traits.model_type) == int(ModelType.DSV41):
         if v41_compute_mode not in ("bf16", "fp8"):
             raise ValueError("v41_compute_mode must be 'bf16' or 'fp8'")
@@ -4159,7 +4169,6 @@ def prepare_unified_decode_launch(
     glm_h8_allowed = (
         int(traits.model_type) == int(ModelType.GLM_NSA)
         and heads == 8
-        and not has_extra
         and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
     )
     if native_glm_h8_override is not None:
@@ -4168,7 +4177,7 @@ def prepare_unified_decode_launch(
         if native_glm_h8_override and not glm_h8_allowed:
             raise ValueError(
                 "native_glm_h8_override=True requires ModelType.GLM_NSA, "
-                "heads == 8, no indexed extra cache, and non-NVFP4 scale_format"
+                "heads == 8, and non-NVFP4 scale_format"
             )
         native_glm_h8 = bool(native_glm_h8_override)
     else:
@@ -4456,16 +4465,17 @@ def run_unified_decode(
     dispatch gate guarantees SM120; this entrypoint rejects unsupported features
     so an accidental route never silently mis-computes.
 
-    DSV4 DUAL-CACHE (P7c): when ``indexed_k_cache`` / ``indexed_indices`` /
-    ``indexed_topk_lengths`` are supplied (the "extra"-tokens second KV pool), the
-    decode attends over the UNION of the MAIN paged topk cache and the EXTRA cache
-    in ONE online softmax. The chunk loop processes ``num_main_chunks =
+    DUAL-CACHE: when ``indexed_k_cache`` / ``indexed_indices`` /
+    ``indexed_topk_lengths`` are supplied (the second KV bank), the decode
+    attends over the union of the main paged topk cache and the extra cache in
+    one online softmax. The chunk loop processes ``num_main_chunks =
     ceil(topk/BI)`` main chunks (gathering from the main cache) then
     ``num_extra_chunks = ceil(extra_topk/BI)`` extra chunks (gathering from
     ``indexed_k_cache`` with ``indexed_page_size`` / its own per-block stride);
-    ``num_splits`` spans both. The extra cache is DSV4-only (GLM has no extra
-    section). With no extra cache the kernel is compiled with ``has_extra=False``
-    so the extra-section code is const_expr-elided (PTX byte-identical).
+    ``num_splits`` spans both. Supported for ``ModelType.DSV4``,
+    ``ModelType.DSV41``, and ``ModelType.GLM_NSA``. With no extra cache the
+    kernel is compiled with ``has_extra=False`` so the extra-section code is
+    const_expr-elided.
     """
     has_extra = (
         indexed_k_cache is not None
@@ -4500,13 +4510,29 @@ def run_unified_decode(
                 "indexed_indices, and indexed_page_size together (partial extra "
                 "trio is unsupported, matching upstream sparse_mla_sm120.cu:171-174)"
             )
-        if int(q_all.shape[-1]) != _DSV4_HEAD_DIM or (
-            model_type_override is not None
-            and int(model_type_override) not in (ModelType.DSV4, ModelType.DSV41)
+        effective_model_type = (
+            int(prepared.traits.model_type)
+            if prepared is not None
+            else (
+                int(traits_override.model_type)
+                if traits_override is not None
+                else (
+                    int(model_type_override)
+                    if model_type_override is not None
+                    else None
+                )
+            )
+        )
+        if int(q_all.shape[-1]) not in (_DSV4_HEAD_DIM, _GLM_HEAD_DIM) or (
+            effective_model_type is not None
+            and effective_model_type
+            not in (ModelType.DSV4, ModelType.DSV41, ModelType.GLM_NSA)
         ):
             raise ValueError(
-                "SM120 sparse MLA decode dual-cache (extra tokens) is DSV4-only "
-                "(explicit ModelType.DSV4); GLM/DSV3.2 has no extra cache"
+                "SM120 sparse MLA decode dual-cache supports ModelType.DSV4, "
+                "ModelType.DSV41, and ModelType.GLM_NSA; "
+                f"got q_head_dim={int(q_all.shape[-1])}, "
+                f"model_type={effective_model_type!r}"
             )
 
     q_head_dim = int(q_all.shape[-1])
@@ -4667,6 +4693,7 @@ def run_unified_decode(
                 scale_format=scale_format_override,
                 fp8_rope=fp8_rope_override,
                 latent_scale_per_token=bool(latent_scale_per_token),
+                has_extra_cache=bool(has_extra),
             )
             model_type = int(traits.model_type)
         else:
@@ -4892,7 +4919,6 @@ def run_unified_decode(
         native_glm_h8 = bool(
             int(model_type) == int(ModelType.GLM_NSA)
             and int(heads) == 8
-            and not has_extra
             and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
             and _env_glm_h8_native_enabled()
         )
@@ -5105,7 +5131,9 @@ def run_unified_decode(
             indexed_k_cache,
             page_size=pbs_extra,
             model_type=int(model_type),
-            record_bytes=288 if model_type == ModelType.DSV41 else None,
+            record_bytes=(
+                288 if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
+            ),
         )
         extra_kv_flat = _cache_base_tensor(indexed_k_cache)
         extra_indices_t = indexed_indices.contiguous()

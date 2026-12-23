@@ -33,7 +33,8 @@ Pure-torch semantics live in ``reference.py`` and ``msa_reference.py``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import importlib
+from typing import TYPE_CHECKING, Any
 
 from ..._lib.meta import OpMeta, Provenance, install_lazy_api
 
@@ -65,6 +66,7 @@ META = OpMeta(
         "INDEX_HEAD_DIM",
         "PAGED_INDEX_PAGE_SIZE",
         "write_glm_pool",
+        "glm_unpooled",
         "is_supported",
         "clear_caches",
     ),
@@ -90,6 +92,17 @@ META = OpMeta(
 )
 
 if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
+    from . import glm_unpooled as glm_unpooled  # noqa: F401
     from .api import *  # noqa: F401,F403
 
 install_lazy_api(globals(), META)
+
+_BASE_GETATTR = __getattr__  # noqa: F821
+
+
+def __getattr__(name: str) -> Any:
+    if name == "glm_unpooled":
+        value = importlib.import_module(".glm_unpooled", __name__)
+        globals()[name] = value
+        return value
+    return _BASE_GETATTR(name)

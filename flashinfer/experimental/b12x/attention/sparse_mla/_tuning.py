@@ -54,6 +54,7 @@ class SparseMlaQuery:
     operation: str
     slot_dtype: str | None
     prefill_mg_enabled: bool
+    max_extra_width: int = 0
     max_batch: int = 0
     max_kv_rows: int = 0
     max_page_table_width: int = 0
@@ -143,11 +144,17 @@ class SparseMlaConfig:
 
 
 def _is_decode_attention(query: SparseMlaQuery) -> bool:
-    return query.operation == "attention" and query.mode == "decode"
+    return query.operation in ("attention", "dual_attention") and query.mode == "decode"
 
 
 def _num_chunks(query: SparseMlaQuery) -> int:
-    return max(1, (int(query.max_width) + MLA_CAND_WINDOW - 1) // MLA_CAND_WINDOW)
+    main_chunks = (
+        max(0, int(query.max_width)) + MLA_CAND_WINDOW - 1
+    ) // MLA_CAND_WINDOW
+    extra_chunks = (
+        max(0, int(query.max_extra_width)) + MLA_CAND_WINDOW - 1
+    ) // MLA_CAND_WINDOW
+    return max(1, main_chunks + extra_chunks)
 
 
 def _split_capacity(query: SparseMlaQuery) -> int:
@@ -262,6 +269,17 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
         raise TypeError("query must be SparseMlaQuery")
     if type(query.max_chunks_per_row) is not int or query.max_chunks_per_row < 0:
         raise ValueError("sparse MLA max_chunks_per_row must be a non-negative integer")
+    if type(query.max_extra_width) is not int or query.max_extra_width < 0:
+        raise ValueError("sparse MLA max_extra_width must be a non-negative integer")
+    if query.operation == "dual_attention":
+        if query.max_extra_width <= 0:
+            raise ValueError(
+                "sparse MLA dual_attention requires positive max_extra_width"
+            )
+    elif query.max_extra_width != 0:
+        raise ValueError(
+            "sparse MLA max_extra_width must be 0 unless operation is dual_attention"
+        )
     if query.forced_num_splits_env is not None and (
         type(query.forced_num_splits_env) is not int or query.forced_num_splits_env <= 0
     ):
@@ -440,9 +458,9 @@ def _tuning_parameters(
 
 TUNING = TuningContract(
     component_id="attention.sparse_mla",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=23,
-    candidate_contract_version=4,
+    candidate_contract_version=5,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset({"num_splits", "dsv4_heads_per_block"}),
     encode_query=_encode_query,

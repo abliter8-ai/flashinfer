@@ -44,6 +44,59 @@ def _fake_attention(
     pass
 
 
+@torch.library.custom_op("b12x::sparse_mla_bound_dual", mutates_args=("scratch",))
+def attention_dual(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    selected: torch.Tensor,
+    cache_lengths: torch.Tensor,
+    selected_lengths: torch.Tensor,
+    extra_kv_cache: torch.Tensor,
+    extra_selected: torch.Tensor,
+    extra_selected_lengths: torch.Tensor,
+    attention_sink: torch.Tensor | None,
+    scratch: torch.Tensor,
+    plan_handle: int,
+) -> None:
+    from ._preparation import state
+
+    prepared = state(plan_from_handle(plan_handle), device=q.device)
+    runtime = prepared.bind(
+        scratch=scratch,
+        q=q,
+        selected_indices=selected,
+        cache_seqlens_int32=cache_lengths,
+        nsa_cache_seqlens_int32=selected_lengths,
+        kv_cache=kv_cache,
+        extra_kv_cache=extra_kv_cache,
+        extra_selected_indices=extra_selected,
+        extra_selected_lengths=extra_selected_lengths,
+    )
+    prepared.run(
+        runtime,
+        kv_cache=kv_cache,
+        extra_kv_cache=extra_kv_cache,
+        attention_sink=attention_sink,
+    )
+
+
+@attention_dual.register_fake
+def _fake_attention_dual(
+    q,
+    kv_cache,
+    selected,
+    cache_lengths,
+    selected_lengths,
+    extra_kv_cache,
+    extra_selected,
+    extra_selected_lengths,
+    attention_sink,
+    scratch,
+    plan_handle,
+):
+    pass
+
+
 @torch.library.custom_op("b12x::glm_mla_cache_write", mutates_args=("kv_cache",))
 def cache_write(
     latent: torch.Tensor,
@@ -60,6 +113,26 @@ def cache_write(
 
 @cache_write.register_fake
 def _fake_cache_write(latent, kv_cache, slots, plan_handle):
+    pass
+
+
+@torch.library.custom_op("b12x::glm_nsa_mla_cache_write", mutates_args=("kv_cache",))
+def glm_nsa_cache_write(
+    latent: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    plan_handle: int,
+) -> None:
+    from ._preparation import glm_nsa_writer_state
+
+    glm_nsa_writer_state(plan_from_handle(plan_handle), device=kv_cache.device).run(
+        latent, k_pe, kv_cache, slots
+    )
+
+
+@glm_nsa_cache_write.register_fake
+def _fake_glm_nsa_cache_write(latent, k_pe, kv_cache, slots, plan_handle):
     pass
 
 
