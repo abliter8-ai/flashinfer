@@ -55,6 +55,10 @@ class ScaleFormat:
 DSV41_SWA_SMEM_STRIDE = 544
 DSV41_INDEXED_SMEM_STRIDE = 304
 
+# NVFP4 MLA cache record byte offset for the optional per-token fp32 outer
+# latent scale ([292, 296), the first 4 bytes of the post-scale pad).
+NVFP4_LATENT_SCALE_OFFSET = 292
+
 # Pure-Python H24 DSV4.1 prefill/decode split planning constants so CPU-only
 # scratch planning does not need to import CuTe-DSL / CUDA driver bindings.
 H24_BI = 64

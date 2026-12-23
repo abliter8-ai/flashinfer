@@ -10,7 +10,11 @@ import pytest
 import torch
 
 from b12x.attention import sparse_mla
-from b12x.attention._shared.mla.traits import ModelType, ScaleFormat
+from b12x.attention._shared.mla.traits import (
+    NVFP4_LATENT_SCALE_OFFSET,
+    ModelType,
+    ScaleFormat,
+)
 from b12x.attention.sparse_mla._preparation import (
     _sparse_mla_pdl_key,
     state as sparse_mla_state,
@@ -1196,6 +1200,387 @@ def test_pooled_selection_compile_payload_preserves_pool_dims() -> None:
     assert "max_page_table_width" not in encoded
 
 
+def test_plan_benchmark_call_request_default_and_override() -> None:
+    caps = sparse_mla.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=4,
+        max_width=512,
+        softmax_scale=512**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=512,
+        v_head_dim=512,
+        page_size=64,
+        model_type=ModelType.GLM_NEXT,
+        scale_format=ScaleFormat.ARBITRARY_FP32,
+        cache_record_bytes=528,
+        mode="decode",
+    )
+    decl = sparse_mla.plan(caps)
+    assert decl._benchmark_call is not None
+
+    noop = lambda _state: PreparedCall(run=lambda: None)
+    custom = lambda _state: PreparedCall(run=lambda: None)
+    default_req = decl.request(name="default-bench", prepare_call=noop)
+    override_req = decl.request(
+        name="custom-bench", prepare_call=noop, benchmark_call=custom
+    )
+    assert default_req.benchmark_call is decl._benchmark_call
+    assert override_req.benchmark_call is custom
+
+
+def test_plan_benchmark_call_shares_fixture_and_releases_on_close_or_gc() -> None:
+    import gc
+    import weakref
+
+    from b12x.attention.sparse_mla._scratch import plan_sparse_mla_scratch
+
+    caps = sparse_mla.Caps(
+        device="cpu",
+        num_q_heads=16,
+        max_q_rows=4,
+        max_width=130,
+        softmax_scale=256**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=512,
+        v_head_dim=512,
+        page_size=64,
+        model_type=ModelType.GLM_NEXT,
+        scale_format=ScaleFormat.ARBITRARY_FP32,
+        cache_record_bytes=528,
+        has_attention_sink=True,
+        mode="decode",
+    )
+    decl = sparse_mla.plan(caps)
+    layout = plan_sparse_mla_scratch(caps)
+    assert decl._benchmark_call is not None
+
+    seen_runs: list[tuple[object, torch.Tensor, torch.Tensor | None]] = []
+    seen_binds: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    class _FakeState:
+        def __init__(self) -> None:
+            self.caps = caps
+
+        def scratch_specs(self):
+            return layout.scratch_specs()
+
+        def bind(self, **kwargs):
+            seen_binds.append((kwargs["q"], kwargs["scratch"]))
+            return layout.bind(**kwargs)
+
+        def run(self, runtime, *, kv_cache, attention_sink=None):
+            seen_runs.append((runtime, kv_cache, attention_sink))
+            runtime.q.fill_(float("nan"))
+            return runtime.scratch.output_buffer[: caps.max_q_rows, : caps.num_q_heads]
+
+    fake_state = _FakeState()
+    calls = [decl._benchmark_call(fake_state) for _ in range(3)]
+    for call in calls:
+        assert call.owners == ()
+        assert call.produce is not None
+        assert call.close is not None
+        assert call.output is not None
+        call.produce()
+        call.invoke()
+        assert call.output is not None
+
+    rt0, kv0, sink0 = seen_runs[0]
+    q0, scratch0 = seen_binds[0]
+    assert torch.equal(
+        rt0.nsa_cache_seqlens_int32,
+        torch.full((4,), 130, dtype=torch.int32),
+    )
+    assert torch.equal(
+        rt0.cache_seqlens_int32,
+        torch.full((4,), 192, dtype=torch.int32),
+    )
+    assert torch.equal(
+        rt0.selected_indices,
+        torch.arange(130, dtype=torch.int32).unsqueeze(0).expand(4, 130),
+    )
+    assert kv0.shape == (3, 64, 528)
+    assert kv0.count_nonzero().item() > 0
+    assert sink0 is not None and sink0.shape == (16,) and torch.isfinite(sink0).all()
+
+    # Subsequent produce() restores q from q_seed after in-place NaN mutation.
+    assert rt0.q.isnan().all()
+    calls[0].produce()
+    assert torch.isfinite(rt0.q).all() and rt0.q.abs().max().item() > 0
+
+    # All concurrent trials share the exact same underlying fixture tensors.
+    for q_i, scratch_i in seen_binds[1:]:
+        assert q_i is q0
+        assert scratch_i is scratch0
+    for rt_i, kv_i, sink_i in seen_runs[1:]:
+        assert rt_i.q.untyped_storage().data_ptr() == rt0.q.untyped_storage().data_ptr()
+        assert kv_i is kv0
+        assert rt_i.selected_indices is rt0.selected_indices
+        assert rt_i.nsa_cache_seqlens_int32 is rt0.nsa_cache_seqlens_int32
+        assert (
+            rt_i.scratch.shared_scratch.untyped_storage().data_ptr()
+            == rt0.scratch.shared_scratch.untyped_storage().data_ptr()
+        )
+        assert sink_i is sink0
+
+    out_refs = [weakref.ref(c.output) for c in calls]
+    refs = [
+        weakref.ref(t)
+        for t in (
+            q0,
+            scratch0,
+            kv0,
+            rt0.selected_indices,
+            rt0.cache_seqlens_int32,
+            rt0.nsa_cache_seqlens_int32,
+            sink0,
+        )
+    ]
+    seen_runs.clear()
+    seen_binds.clear()
+    del call, q0, scratch0, q_i, scratch_i, rt0, kv0, sink0, rt_i, kv_i, sink_i
+
+    # Closing trial 0 twice is idempotent and keeps the shared fixture alive for trials 1 and 2.
+    calls[0].close()
+    calls[0].close()
+    assert calls[0].output is None
+    assert calls[1].output is not None and calls[2].output is not None
+    with pytest.raises(RuntimeError, match="closed"):
+        calls[0].run()
+    with pytest.raises(RuntimeError, match="closed"):
+        calls[0].produce()
+    gc.collect()
+    assert out_refs[0]() is None
+    assert all(ref() is not None for ref in refs)
+
+    calls[1].produce()
+    calls[1].invoke()
+    out_refs[1] = weakref.ref(calls[1].output)
+    seen_runs.clear()
+    calls[1].close()
+    assert calls[1].output is None
+    gc.collect()
+    assert out_refs[1]() is None
+    assert all(ref() is not None for ref in refs)
+
+    calls[2].close()
+    calls[2].close()
+    assert calls[2].output is None
+    # Closing the final call releases the fixture and split-K scratch output even
+    # while closed PreparedCall wrappers remain referenced (e.g. PreparationResult.benchmark_calls).
+    gc.collect()
+    assert all(ref() is None for ref in (*refs, *out_refs))
+    del calls
+
+    # Dropping an unclosed PreparedCall reclaims the fixture without a reference cycle.
+    unclosed = decl._benchmark_call(fake_state)
+    unclosed.produce()
+    unclosed.invoke()
+    q_u, scratch_u = seen_binds[-1]
+    rt_u, kv_u, sink_u = seen_runs[-1]
+    unclosed_refs = [
+        weakref.ref(q_u),
+        weakref.ref(scratch_u),
+        weakref.ref(kv_u),
+        weakref.ref(sink_u),
+        weakref.ref(unclosed.output),
+    ]
+    seen_runs.clear()
+    seen_binds.clear()
+    del q_u, scratch_u, rt_u, kv_u, sink_u, unclosed
+    assert all(ref() is None for ref in unclosed_refs)
+
+
+@pytest.mark.parametrize(
+    (
+        "model_type",
+        "scale_format",
+        "head_dim",
+        "record_bytes",
+        "fp8_rope",
+        "latent_scale_per_token",
+        "has_attention_sink",
+    ),
+    [
+        (
+            int(ModelType.DSV4),
+            int(ScaleFormat.UE8M0_BYTE),
+            512,
+            584,
+            False,
+            False,
+            False,
+        ),
+        (
+            int(ModelType.DSV41),
+            int(ScaleFormat.NVFP4_E4M3),
+            512,
+            528,
+            False,
+            False,
+            False,
+        ),
+        (
+            int(ModelType.GLM_NSA),
+            int(ScaleFormat.ARBITRARY_FP32),
+            576,
+            656,
+            False,
+            False,
+            False,
+        ),
+        (
+            int(ModelType.GLM_NSA),
+            int(ScaleFormat.NVFP4_E4M3),
+            576,
+            432,
+            False,
+            False,
+            False,
+        ),
+        (
+            int(ModelType.GLM_NSA),
+            int(ScaleFormat.NVFP4_E4M3),
+            576,
+            368,
+            True,
+            False,
+            False,
+        ),
+        (
+            int(ModelType.GLM_NSA),
+            int(ScaleFormat.NVFP4_E4M3),
+            576,
+            368,
+            True,
+            True,
+            False,
+        ),
+        (
+            int(ModelType.GLM_NEXT),
+            int(ScaleFormat.ARBITRARY_FP32),
+            512,
+            528,
+            False,
+            False,
+            True,
+        ),
+        (
+            int(ModelType.GLM_NEXT),
+            int(ScaleFormat.NVFP4_E4M3),
+            512,
+            304,
+            False,
+            True,
+            False,
+        ),
+    ],
+)
+def test_plan_benchmark_call_valid_packed_fixtures_all_formats(
+    model_type: int,
+    scale_format: int,
+    head_dim: int,
+    record_bytes: int,
+    fp8_rope: bool,
+    latent_scale_per_token: bool,
+    has_attention_sink: bool,
+) -> None:
+    from b12x.attention.sparse_mla._scratch import plan_sparse_mla_scratch
+
+    caps = sparse_mla.Caps(
+        device="cpu",
+        num_q_heads=16,
+        max_q_rows=2,
+        max_width=130,
+        softmax_scale=head_dim**-0.5,
+        kv_dtype=torch.uint8,
+        head_dim=head_dim,
+        v_head_dim=512,
+        page_size=64,
+        model_type=model_type,
+        scale_format=scale_format,
+        cache_record_bytes=record_bytes,
+        fp8_rope=fp8_rope,
+        latent_scale_per_token=latent_scale_per_token,
+        has_attention_sink=has_attention_sink,
+        mode="decode",
+    )
+    decl = sparse_mla.plan(caps)
+    layout = plan_sparse_mla_scratch(caps)
+    captured = {}
+
+    class _FakeState:
+        def __init__(self) -> None:
+            self.caps = caps
+
+        def scratch_specs(self):
+            return layout.scratch_specs()
+
+        def bind(self, **kwargs):
+            return layout.bind(**kwargs)
+
+        def run(self, runtime, *, kv_cache, attention_sink=None):
+            captured["runtime"] = runtime
+            captured["kv_cache"] = kv_cache
+            captured["attention_sink"] = attention_sink
+            return runtime.scratch.output_buffer[: caps.max_q_rows, : caps.num_q_heads]
+
+    call = decl._benchmark_call(_FakeState())
+    try:
+        call.produce()
+        call.invoke()
+        rt = captured["runtime"]
+        kv = captured["kv_cache"]
+        assert kv.shape == (3, 64, record_bytes)
+        assert kv.dtype == torch.uint8
+        assert kv.count_nonzero().item() > 0
+        assert torch.isfinite(rt.q.float()).all() and rt.q.abs().max().item() > 0
+        assert (rt.nsa_cache_seqlens_int32 == 130).all()
+        assert (rt.cache_seqlens_int32 == 192).all()
+        assert (rt.selected_indices >= 0).all() and (rt.selected_indices < 192).all()
+        assert (captured["attention_sink"] is not None) == has_attention_sink
+        if scale_format == int(ScaleFormat.NVFP4_E4M3) and model_type != int(
+            ModelType.DSV41
+        ):
+            traits = caps.cache_traits
+            assert traits is not None
+            nope_bytes = int(traits.d_nope) // 2
+            scale_end = int(traits.kv_smem_stride)
+            flat = kv.reshape(-1, record_bytes)
+            scales = (
+                flat[:, nope_bytes:scale_end]
+                .contiguous()
+                .view(torch.float8_e4m3fn)
+                .float()
+            )
+            assert torch.isfinite(scales).all() and (scales > 0).all()
+            lscale_bytes = flat[
+                :, NVFP4_LATENT_SCALE_OFFSET : NVFP4_LATENT_SCALE_OFFSET + 4
+            ]
+            if latent_scale_per_token:
+                lscale = lscale_bytes.contiguous().view(torch.float32)
+                assert torch.isfinite(lscale).all() and (lscale > 0).all()
+            else:
+                assert lscale_bytes.count_nonzero().item() == 0
+            if int(traits.rope_scale_offset) >= 0:
+                rscale_start = int(traits.rope_scale_offset)
+                rscale = (
+                    flat[:, rscale_start : rscale_start + 4]
+                    .contiguous()
+                    .view(torch.float32)
+                )
+                assert torch.isfinite(rscale).all() and (rscale > 0).all()
+            else:
+                assert flat[:, scale_end : scale_end + 4].count_nonzero().item() == 0
+            if int(traits.rope_payload_bytes) > 0:
+                rope_start = int(traits.rope_gmem_offset)
+                rope_end = rope_start + int(traits.rope_payload_bytes)
+                assert flat[:, rope_start:rope_end].count_nonzero().item() > 0
+    finally:
+        call.close()
+        assert call.output is None
+
+
 # ---------------------------------------------------------------------------
 # GPU parity, CUDAGraph replay, and live PreparationSession(autotune=True)
 # ---------------------------------------------------------------------------
@@ -1573,3 +1958,237 @@ def test_live_preparation_session_autotune_cuda(tmp_path, recipe: str) -> None:
         binding.runtime.scratch.output_buffer.fill_(float("nan"))
         out = sparse_mla.run(binding)
         _assert_close_to_reference(out, ref)
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "dsv4",
+        "dsv41",
+        "glm_next_fp8",
+        "glm_next_nvfp4",
+        "glm_nsa_fp8",
+        "glm_nsa_nvfp4_bf16_rope",
+        "glm_nsa_nvfp4_fp8_rope",
+    ],
+)
+@torch.inference_mode()
+def test_live_preparation_session_autotune_default_benchmark_call_cuda(
+    tmp_path, recipe: str
+) -> None:
+    """Omitting benchmark_call uses Plan._benchmark_call with non-zero lengths, never zeroed prepare_call."""
+    import weakref
+
+    device = require_b12x()
+    rows, width = 2, 512
+    ref_inputs = None
+    if recipe == "dsv4":
+        heads, head_dim, record_bytes = 32, 512, 584
+        ref_inputs = _make_dsv4_inputs(device, rows=rows, heads=heads, width=width)
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=512**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.DSV4,
+            scale_format=ScaleFormat.UE8M0_BYTE,
+            cache_record_bytes=record_bytes,
+            mode="decode",
+        )
+    elif recipe == "dsv41":
+        heads, head_dim, record_bytes = 16, 512, 528
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=512**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.DSV41,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            cache_record_bytes=record_bytes,
+            fp8_rope=False,
+            mode="decode",
+        )
+    elif recipe == "glm_next_fp8":
+        heads, head_dim, record_bytes = 16, 512, 528
+        ref_inputs = _make_glm_next_inputs(device, rows=rows, heads=heads, width=width)
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=256**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.GLM_NEXT,
+            scale_format=ScaleFormat.ARBITRARY_FP32,
+            cache_record_bytes=record_bytes,
+            mode="decode",
+        )
+    elif recipe == "glm_next_nvfp4":
+        heads, head_dim, record_bytes = 16, 512, 304
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=256**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.GLM_NEXT,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            cache_record_bytes=record_bytes,
+            latent_scale_per_token=True,
+            mode="decode",
+        )
+    elif recipe == "glm_nsa_nvfp4_bf16_rope":
+        heads, head_dim, record_bytes = 16, 576, 432
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            cache_record_bytes=record_bytes,
+            fp8_rope=False,
+            latent_scale_per_token=False,
+            mode="decode",
+        )
+    elif recipe == "glm_nsa_nvfp4_fp8_rope":
+        heads, head_dim, record_bytes = 16, 576, 368
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.NVFP4_E4M3,
+            cache_record_bytes=record_bytes,
+            fp8_rope=True,
+            latent_scale_per_token=True,
+            mode="decode",
+        )
+    else:
+        heads, head_dim, record_bytes = 16, 576, 656
+        caps = sparse_mla.Caps(
+            device=device,
+            num_q_heads=heads,
+            max_q_rows=rows,
+            max_width=width,
+            softmax_scale=576**-0.5,
+            kv_dtype=torch.uint8,
+            head_dim=head_dim,
+            v_head_dim=512,
+            page_size=64,
+            model_type=ModelType.GLM_NSA,
+            scale_format=ScaleFormat.ARBITRARY_FP32,
+            cache_record_bytes=record_bytes,
+            mode="decode",
+        )
+
+    decl = sparse_mla.plan(caps)
+    (spec,) = decl.scratch_specs()
+    scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+
+    # Mirror export-time zeroed scratch tensors in prepare_call.
+    zero_q = torch.zeros((rows, heads, head_dim), dtype=torch.bfloat16, device=device)
+    zero_kv = torch.zeros((1, 64, record_bytes), dtype=torch.uint8, device=device)
+    zero_selected = torch.zeros((rows, width), dtype=torch.int32, device=device)
+    zero_cache_lens = torch.zeros((rows,), dtype=torch.int32, device=device)
+    zero_active_lens = torch.zeros((rows,), dtype=torch.int32, device=device)
+
+    def zero_prepare_call(st):
+        rt = st.bind(
+            scratch=scratch,
+            q=zero_q,
+            kv_cache=zero_kv,
+            selected_indices=zero_selected,
+            cache_seqlens_int32=zero_cache_lens,
+            nsa_cache_seqlens_int32=zero_active_lens,
+        )
+        return PreparedCall(
+            run=lambda: st.run(rt, kv_cache=zero_kv),
+            owners=(),
+        )
+
+    req_name = f"default-bench-{recipe}"
+    with PreparationSession(
+        device=device,
+        autotune=True,
+        compile_workers=0,
+        cache_dir=tmp_path,
+        rounds=2,
+    ) as session:
+        result = session.prepare(
+            (
+                decl.request(
+                    name=req_name,
+                    prepare_call=zero_prepare_call,
+                    retain_benchmark_call=True,
+                ),
+            )
+        )
+        assert decl.selection.source == "tuned"
+        assert decl.prepared.owners == ()
+        assert not zero_q.count_nonzero()
+        assert not zero_kv.count_nonzero()
+        assert not zero_active_lens.count_nonzero()
+
+        # Verify retained default benchmark call executes non-zero finite
+        # attention work and clears its scratch-backed output on result.close().
+        bench = result.benchmark_calls[req_name]
+        try:
+            bench.produce()
+            bench_out = bench.invoke()
+            if isinstance(bench_out, tuple):
+                bench_out = bench_out[0]
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(bench_out.float()).all()
+            assert bench_out.abs().max().item() > 0
+            out_ref = weakref.ref(bench_out)
+            del bench_out
+        finally:
+            result.close()
+        assert bench.output is None
+        assert out_ref() is None
+        with pytest.raises(RuntimeError, match="closed"):
+            bench.run()
+
+        if ref_inputs is not None:
+            q, kv_cache, selected, cache_lens, active_lens, _, ref = ref_inputs
+            binding = sparse_mla.bind(
+                decl,
+                scratch=scratch,
+                q=q,
+                kv_cache=kv_cache,
+                selected_indices=selected,
+                cache_lengths=cache_lens,
+                selected_lengths=active_lens,
+            )
+            binding.runtime.scratch.output_buffer.fill_(float("nan"))
+            out = sparse_mla.run(binding)
+            _assert_close_to_reference(out, ref)

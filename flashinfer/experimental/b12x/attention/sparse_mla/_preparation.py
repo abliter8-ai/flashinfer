@@ -4,9 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import os
+import weakref
 
 import torch
 
+from b12x._lib.compile_plan import (
+    compile_only_launches,
+    compile_only_launches_enabled,
+    load_programs,
+    planning,
+)
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
@@ -14,13 +21,8 @@ from b12x.preparation.types import (
     FrozenMapping,
     MemoryRequirements,
     Plan,
+    PreparedCall,
     require_prepared,
-)
-from b12x._lib.compile_plan import (
-    compile_only_launches,
-    compile_only_launches_enabled,
-    load_programs,
-    planning,
 )
 
 from ._scratch import (
@@ -35,7 +37,11 @@ from .._shared.mla.decode_policy import (
     env_glm_h8_native_enabled,
     env_num_splits_override,
 )
-from .._shared.mla.traits import ModelType, ScaleFormat
+from .._shared.mla.traits import (
+    NVFP4_LATENT_SCALE_OFFSET,
+    ModelType,
+    ScaleFormat,
+)
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
 
 
@@ -453,6 +459,283 @@ class _SparseMlaState:
         )
 
 
+class _SparseMlaBenchmarkFixture:
+    """Weak-referenceable synthetic sparse-MLA fixture shared across live trials."""
+
+    __slots__ = (
+        "__weakref__",
+        "q_seed",
+        "q",
+        "kv_cache",
+        "selected_indices",
+        "cache_seqlens_int32",
+        "nsa_cache_seqlens_int32",
+        "attention_sink",
+        "scratch",
+    )
+
+    def __init__(
+        self,
+        *,
+        q_seed: torch.Tensor,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        selected_indices: torch.Tensor,
+        cache_seqlens_int32: torch.Tensor,
+        nsa_cache_seqlens_int32: torch.Tensor,
+        attention_sink: torch.Tensor | None,
+        scratch: tuple[torch.Tensor, ...],
+    ) -> None:
+        self.q_seed = q_seed
+        self.q = q
+        self.kv_cache = kv_cache
+        self.selected_indices = selected_indices
+        self.cache_seqlens_int32 = cache_seqlens_int32
+        self.nsa_cache_seqlens_int32 = nsa_cache_seqlens_int32
+        self.attention_sink = attention_sink
+        self.scratch = scratch
+
+
+def _pack_sparse_mla_benchmark_kv_cache(
+    caps: Caps,
+    *,
+    num_pages: int,
+    device: torch.device,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    page_size = int(caps.page_size)
+    record_bytes = int(caps.cache_record_bytes)
+    cache_tokens = num_pages * page_size
+    if caps.kv_dtype != torch.uint8:
+        return (
+            (
+                torch.randn(
+                    (num_pages, page_size, record_bytes),
+                    dtype=torch.float32,
+                    device=device,
+                    generator=generator,
+                )
+                * 0.25
+            )
+            .to(caps.kv_dtype)
+            .contiguous()
+        )
+
+    traits = caps.cache_traits
+    assert traits is not None
+    model_type = int(caps.model_type)
+    scale_format = int(caps.scale_format)
+    if model_type == int(ModelType.DSV4):
+        from b12x.attention._shared.mla.compressed_reference import (
+            pack_compressed_sparse_mla_kv_cache_reference,
+        )
+
+        k_nope = (
+            torch.randn(
+                (cache_tokens, int(traits.d_nope)),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=generator,
+            )
+            * 0.25
+        )
+        k_rope = (
+            torch.randn(
+                (cache_tokens, int(traits.d_rope)),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=generator,
+            )
+            * 0.25
+        )
+        flat = pack_compressed_sparse_mla_kv_cache_reference(
+            k_nope, k_rope, page_size=page_size, num_pages=num_pages
+        )
+        return (
+            flat[:, : page_size * record_bytes]
+            .reshape(num_pages, page_size, record_bytes)
+            .contiguous()
+        )
+
+    if model_type == int(ModelType.DSV41):
+        from b12x.attention._shared.mla.compressed_reference import (
+            pack_deepseek_v41_cache_reference,
+        )
+
+        values = (
+            torch.randn(
+                (cache_tokens, int(traits.d_nope)),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=generator,
+            )
+            * 0.25
+        )
+        flat = pack_deepseek_v41_cache_reference(
+            values, page_size=page_size, cache_kind="swa"
+        )
+        return flat.reshape(num_pages, page_size, record_bytes).contiguous()
+
+    if scale_format == int(ScaleFormat.ARBITRARY_FP32):
+        from b12x.attention._shared.mla.reference import pack_mla_kv_cache_reference
+
+        k_nope = (
+            torch.randn(
+                (cache_tokens, int(traits.d_nope)),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=generator,
+            )
+            * 0.25
+        )
+        k_rope = (
+            torch.randn(
+                (cache_tokens, int(traits.d_rope)),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=generator,
+            )
+            * 0.25
+            if int(traits.d_rope) > 0
+            else None
+        )
+        packed = pack_mla_kv_cache_reference(k_nope, k_rope)
+        return packed.reshape(num_pages, page_size, record_bytes).contiguous()
+
+    if scale_format == int(ScaleFormat.NVFP4_E4M3):
+        nope_bytes = int(traits.d_nope) // 2
+        scale_end = int(traits.kv_smem_stride)
+        num_group_scales = scale_end - nope_bytes
+        records = torch.zeros(
+            (cache_tokens, record_bytes), dtype=torch.uint8, device=device
+        )
+        records[:, :nope_bytes] = torch.randint(
+            0,
+            256,
+            (cache_tokens, nope_bytes),
+            dtype=torch.uint8,
+            device=device,
+            generator=generator,
+        )
+        group_scales = (
+            torch.rand(
+                (cache_tokens, num_group_scales),
+                dtype=torch.float32,
+                device=device,
+                generator=generator,
+            )
+            * 0.5
+            + 0.25
+        ).to(torch.float8_e4m3fn)
+        records[:, nope_bytes:scale_end] = group_scales.view(torch.uint8)
+        if caps.latent_scale_per_token:
+            latent_scale = torch.full(
+                (cache_tokens, 1), 0.05, dtype=torch.float32, device=device
+            )
+            records[:, NVFP4_LATENT_SCALE_OFFSET : NVFP4_LATENT_SCALE_OFFSET + 4] = (
+                latent_scale.view(torch.uint8)
+            )
+        if int(traits.rope_payload_bytes) > 0:
+            rope_start = int(traits.rope_gmem_offset)
+            rope_end = rope_start + int(traits.rope_payload_bytes)
+            if traits.fp8_rope:
+                rope_scale = 0.05
+                rope_scale_start = int(traits.rope_scale_offset)
+                records[:, rope_scale_start : rope_scale_start + 4] = torch.full(
+                    (cache_tokens, 1), rope_scale, dtype=torch.float32, device=device
+                ).view(torch.uint8)
+                rope_q = (
+                    (
+                        torch.randn(
+                            (cache_tokens, int(traits.d_rope)),
+                            dtype=torch.float32,
+                            device=device,
+                            generator=generator,
+                        )
+                        * (0.25 / rope_scale)
+                    )
+                    .clamp(-448.0, 448.0)
+                    .to(torch.float8_e4m3fn)
+                )
+                records[:, rope_start:rope_end] = rope_q.view(torch.uint8)
+            else:
+                rope_bf16 = (
+                    torch.randn(
+                        (cache_tokens, int(traits.d_rope)),
+                        dtype=torch.bfloat16,
+                        device=device,
+                        generator=generator,
+                    )
+                    * 0.25
+                )
+                records[:, rope_start:rope_end] = rope_bf16.view(torch.uint8)
+        return records.reshape(num_pages, page_size, record_bytes).contiguous()
+
+    raise ValueError(
+        "unsupported sparse MLA cache format for synthetic benchmark fixture: "
+        f"model_type={model_type}, scale_format={scale_format}"
+    )
+
+
+def _make_sparse_mla_benchmark_fixture(
+    caps: Caps,
+    *,
+    device: torch.device,
+    scratch_specs: tuple[object, ...],
+) -> _SparseMlaBenchmarkFixture:
+    rows = int(caps.max_q_rows)
+    width = int(caps.max_width)
+    page_size = int(caps.page_size)
+    num_pages = max(1, (width + page_size - 1) // page_size)
+    cache_tokens = num_pages * page_size
+
+    gen = torch.Generator(device=device).manual_seed(2026)
+    q_seed = (
+        torch.randn(
+            (rows, caps.num_q_heads, caps.head_dim),
+            dtype=caps.dtype,
+            device=device,
+            generator=gen,
+        )
+        * 0.25
+    )
+    q = q_seed.clone()
+    kv_cache = _pack_sparse_mla_benchmark_kv_cache(
+        caps, num_pages=num_pages, device=device, generator=gen
+    )
+    selected_indices = (
+        torch.arange(width, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(rows, width)
+        .contiguous()
+    )
+    cache_seqlens_int32 = torch.full(
+        (int(caps.max_batch),), cache_tokens, dtype=torch.int32, device=device
+    )
+    nsa_cache_seqlens_int32 = torch.full(
+        (rows,), width, dtype=torch.int32, device=device
+    )
+    attention_sink = (
+        torch.zeros((caps.num_q_heads,), dtype=torch.float32, device=device)
+        if caps.has_attention_sink and caps.mode == "decode"
+        else None
+    )
+    scratch = tuple(
+        torch.zeros(spec.shape, dtype=spec.dtype, device=device)
+        for spec in scratch_specs
+    )
+    return _SparseMlaBenchmarkFixture(
+        q_seed=q_seed,
+        q=q,
+        kv_cache=kv_cache,
+        selected_indices=selected_indices,
+        cache_seqlens_int32=cache_seqlens_int32,
+        nsa_cache_seqlens_int32=nsa_cache_seqlens_int32,
+        attention_sink=attention_sink,
+        scratch=scratch,
+    )
+
+
 def plan(
     caps: Caps,
     *,
@@ -518,6 +801,81 @@ def plan(
             ),
         )
 
+    shared_fixtures: weakref.WeakValueDictionary[
+        tuple[object, ...], _SparseMlaBenchmarkFixture
+    ] = weakref.WeakValueDictionary()
+
+    def benchmark_call(state: _SparseMlaState) -> PreparedCall:
+        device = torch.device(state.caps.device)
+        specs = tuple(state.scratch_specs())
+        scratch_key = tuple((tuple(spec.shape), spec.dtype) for spec in specs)
+        fixture_key = (device, scratch_key)
+        fixture: _SparseMlaBenchmarkFixture | None = shared_fixtures.get(fixture_key)
+        if fixture is None:
+            fixture = _make_sparse_mla_benchmark_fixture(
+                caps,
+                device=device,
+                scratch_specs=specs,
+            )
+            shared_fixtures[fixture_key] = fixture
+
+        scratch_arg = (
+            fixture.scratch[0] if len(fixture.scratch) == 1 else fixture.scratch
+        )
+        runtime = state.bind(
+            scratch=scratch_arg,
+            q=fixture.q,
+            kv_cache=fixture.kv_cache,
+            selected_indices=fixture.selected_indices,
+            cache_seqlens_int32=fixture.cache_seqlens_int32,
+            nsa_cache_seqlens_int32=fixture.nsa_cache_seqlens_int32,
+        )
+        scratch_views = getattr(runtime, "scratch", None)
+        out_buf = (
+            None
+            if scratch_views is None
+            else getattr(scratch_views, "output_buffer", None)
+        )
+        out = (
+            None if out_buf is None else out_buf[: caps.max_q_rows, : caps.num_q_heads]
+        )
+        call_ref: weakref.ReferenceType[PreparedCall] | None = None
+
+        def _run():
+            current_fixture = fixture
+            current_runtime = runtime
+            if current_fixture is None or current_runtime is None:
+                raise RuntimeError("sparse MLA benchmark call has been closed")
+            return state.run(
+                current_runtime,
+                kv_cache=current_fixture.kv_cache,
+                attention_sink=current_fixture.attention_sink,
+            )
+
+        def _produce() -> None:
+            current_fixture = fixture
+            if current_fixture is None:
+                raise RuntimeError("sparse MLA benchmark call has been closed")
+            current_fixture.q.copy_(current_fixture.q_seed)
+
+        def _close() -> None:
+            nonlocal fixture, runtime
+            fixture = None
+            runtime = None
+            live_call = None if call_ref is None else call_ref()
+            if live_call is not None:
+                live_call.output = None
+
+        call = PreparedCall(
+            run=_run,
+            output=out,
+            produce=_produce,
+            owners=(),
+            close=_close,
+        )
+        call_ref = weakref.ref(call)
+        return call
+
     return Plan(
         contract=TUNING,
         query=query,
@@ -528,6 +886,7 @@ def plan(
             scratch=layout.scratch_specs()
         ),
         _materialize=materialize,
+        _benchmark_call=benchmark_call,
         _device=caps.device,
     )
 
