@@ -26,8 +26,9 @@ import math
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Uint32
-from cutlass.cutlass_dsl import Int32, Int64
+from cutlass import Float32, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Int32, Int64, T, dsl_user_op
 
 from b12x._lib.compile_plan import program_keys
 from b12x._lib.compiler import (
@@ -36,6 +37,9 @@ from b12x._lib.compiler import (
     run_compiled,
 )
 from b12x._lib.intrinsics.arch import get_sm_version
+from b12x._lib.intrinsics.conversion import cvt_e8m0_to_f32
+from b12x._lib.intrinsics.dot import fp4_dot4_sum_f32acc
+from b12x._lib.intrinsics.mma import e2m1x8_unsplit_nibbles
 from b12x._lib.intrinsics.atomics import (
     cvt_bf16x2_to_f16x2,
     red_add_global_f32,
@@ -43,8 +47,9 @@ from b12x._lib.intrinsics.atomics import (
     st_shared_u32,
 )
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
-    ld_global_nc_u32,
+    ld_global_nc_noalloc_evict_first_v4_u32,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ld_shared_v2_u32,
@@ -173,6 +178,33 @@ def w4a8_tiny_decode_direct_pool_payload_nbytes(
     return w13_bytes, w2_bytes, sfb13_bytes, sfb2_bytes
 
 
+@dsl_user_op
+def _ld_global_nc_l2_hint_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 32 bits via non-coherent cache with an explicit L2 cache-hint policy.
+
+    Preserves L1 caching so the four ``cgrp`` lanes sharing each E8M0 scale row
+    broadcast out of L1 while marking the backing L2 line evict-first.
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u32 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
     """Direct-pool W4A8-MX tiny-decode kernel indexing ``device_pool`` by ``gather_src_slots``."""
 
@@ -182,6 +214,42 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
     @property
     def __cache_key__(self):
         return super().__cache_key__ + (("direct_pool", True),)
+
+    @cute.jit
+    def _row_block_dot_k32_streaming(
+        self,
+        word_addr: Int64,
+        cache_policy: Uint64,
+        sv0: Uint32,
+        sv1: Uint32,
+        sv2: Uint32,
+        sv3: Uint32,
+        k32: cutlass.Constexpr[int],
+        x0: Uint32,
+        x1: Uint32,
+        x2: Uint32,
+        x3: Uint32,
+        d0: Float32,
+        d1: Float32,
+        d2: Float32,
+        d3: Float32,
+    ):
+        """Stream one 128-bit weight quad with L1::no_allocate + L2::evict_first."""
+        words = ld_global_nc_noalloc_evict_first_v4_u32(word_addr, cache_policy)
+        svs = (sv0, sv1, sv2, sv3)
+        ds = [d0, d1, d2, d3]
+        for v in cutlass.range_constexpr(4):
+            w_word = (
+                e2m1x8_unsplit_nibbles(words[v])
+                if cutlass.const_expr(self.canonical_presplit)
+                else words[v]
+            )
+            sv_k = (
+                svs[v] if cutlass.const_expr(k32 == 0) else (svs[v] >> Uint32(k32 * 8))
+            )
+            sk = cvt_e8m0_to_f32(sv_k)
+            ds[v] = ds[v] + sk * fp4_dot4_sum_f32acc(w_word, x0, x1, x2, x3)
+        return ds[0], ds[1], ds[2], ds[3]
 
     @cute.kernel
     def kernel_phase1_dp(
@@ -254,6 +322,7 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 n8c * Int32(128) + r8 * Int32(16) + cgrp * Int32(4)
             ) * Int64(4)
 
+            w_policy = create_l2_evict_first_policy()
             acc0 = Float32(0.0)
             acc1 = Float32(0.0)
             acc2 = Float32(0.0)
@@ -263,10 +332,10 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 col_tile = nt * Int32(c["kt13"]) + kt
                 tile_word = we_base + Int64(col_tile) * Int64(4096 * 4)
                 srow = srow_base + Int64(col_tile) * Int64(1024)
-                sv0 = ld_global_nc_u32(srow)
-                sv1 = ld_global_nc_u32(srow + Int64(32))
-                sv2 = ld_global_nc_u32(srow + Int64(64))
-                sv3 = ld_global_nc_u32(srow + Int64(96))
+                sv0 = _ld_global_nc_l2_hint_u32(srow, w_policy)
+                sv1 = _ld_global_nc_l2_hint_u32(srow + Int64(32), w_policy)
+                sv2 = _ld_global_nc_l2_hint_u32(srow + Int64(64), w_policy)
+                sv3 = _ld_global_nc_l2_hint_u32(srow + Int64(96), w_policy)
                 d0 = Float32(0.0)
                 d1 = Float32(0.0)
                 d2 = Float32(0.0)
@@ -291,8 +360,9 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                         x1 = cvt_bf16x2_to_f16x2(bq[1])
                         x2 = cvt_bf16x2_to_f16x2(bq[2])
                         x3 = cvt_bf16x2_to_f16x2(bq[3])
-                    d0, d1, d2, d3 = self._row_block_dot_k32(
+                    d0, d1, d2, d3 = self._row_block_dot_k32_streaming(
                         tile_word + Int64(k32 * 4096) + word_off,
+                        w_policy,
                         sv0,
                         sv1,
                         sv2,
@@ -475,6 +545,7 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 st_shared_u32(act_smem_base + smem_off + Int32(4), p23)
             cute.arch.sync_threads()
 
+            w_policy = create_l2_evict_first_policy()
             acc0 = Float32(0.0)
             acc1 = Float32(0.0)
             acc2 = Float32(0.0)
@@ -485,10 +556,10 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                 tile_word = we_base + Int64(col_tile) * Int64(4096 * 4)
                 srow = srow_base + Int64(col_tile) * Int64(1024)
                 tile_smem_base = act_smem_base + Int32(kt_i * 256)
-                sv0 = ld_global_nc_u32(srow)
-                sv1 = ld_global_nc_u32(srow + Int64(32))
-                sv2 = ld_global_nc_u32(srow + Int64(64))
-                sv3 = ld_global_nc_u32(srow + Int64(96))
+                sv0 = _ld_global_nc_l2_hint_u32(srow, w_policy)
+                sv1 = _ld_global_nc_l2_hint_u32(srow + Int64(32), w_policy)
+                sv2 = _ld_global_nc_l2_hint_u32(srow + Int64(64), w_policy)
+                sv3 = _ld_global_nc_l2_hint_u32(srow + Int64(96), w_policy)
                 d0 = Float32(0.0)
                 d1 = Float32(0.0)
                 d2 = Float32(0.0)
@@ -502,8 +573,9 @@ class MoETinyDecodeDirectPoolBackend(MoETinyDecodeKernelBackend):
                         x0, x1, x2, x3 = ld_shared_v4_u32(
                             tile_smem_base + Int32(k32 * 64) + cgrp * Int32(16)
                         )
-                    d0, d1, d2, d3 = self._row_block_dot_k32(
+                    d0, d1, d2, d3 = self._row_block_dot_k32_streaming(
                         tile_word + Int64(k32 * 4096) + word_off,
+                        w_policy,
                         sv0,
                         sv1,
                         sv2,
@@ -817,7 +889,7 @@ def compile_w4a8_tiny_decode_direct_pool(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "integration.tp_moe.w4a8_tiny_decode_dp",
-                    1,
+                    2,
                     cache_key,
                 ),
             )

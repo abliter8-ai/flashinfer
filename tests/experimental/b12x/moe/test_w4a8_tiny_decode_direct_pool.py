@@ -639,7 +639,7 @@ def test_compile_device_scoping_alignments_version_and_tags(
         assert args[6]._assumed_align == expected_align
         assert args[8]._assumed_align == 4
         assert spec.kernel_id == "integration.tp_moe.w4a8_tiny_decode_dp"
-        assert spec.version == 1
+        assert spec.version == 2
 
     with pytest.raises(TypeError, match="ids_dtype"):
         compile_w4a8_tiny_decode_direct_pool(
