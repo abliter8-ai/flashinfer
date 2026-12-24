@@ -119,15 +119,21 @@ def test_nvfp4_tc_gemv_tuning_contracts_and_defaults(identity):
     assert not nvfp4_a16_tc_gemv_eligible(q_k96, identity)
     assert TUNING.default_config(q_k96, identity).a16_backend == "auto"
 
-    # Default effort keeps quantized + tc_gemv; audit also includes TMA A16.
+    # On SM120, default effort keeps quantized + tc_gemv; on SM121 automatic-A16
+    # shapes (1024 <= N < 24576, padded K >= 1024), default effort prunes
+    # quantized and TMA A16 to tc_gemv while audit retains all three.
     default_choices = [c for _, c in TUNING.choices(q_m8, identity)]
-    assert any(c.mode == "quantized" for c in default_choices)
+    if identity == IDENTITY_SM121:
+        assert not any(c.mode == "quantized" for c in default_choices)
+    else:
+        assert any(c.mode == "quantized" for c in default_choices)
     assert any(c.mode == "a16" and c.a16_backend == "tc_gemv" for c in default_choices)
     assert not any(c.mode == "a16" and c.a16_backend == "auto" for c in default_choices)
 
     audit_choices = [
         c for _, c in TUNING.choices(replace(q_m8, autotune_effort="audit"), identity)
     ]
+    assert any(c.mode == "quantized" for c in audit_choices)
     assert any(c.mode == "a16" and c.a16_backend == "tc_gemv" for c in audit_choices)
     assert any(c.mode == "a16" and c.a16_backend == "auto" for c in audit_choices)
     for c in audit_choices:

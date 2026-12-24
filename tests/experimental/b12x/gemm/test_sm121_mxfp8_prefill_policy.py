@@ -88,9 +88,10 @@ def _assert_dense_contract(
         (1024, 6144, 2048, 256, True, False),
         (1024, 8192, 4096, 128, True, False),
         (1024, 8192, 10240, 128, True, False),
-        # 1536 <= expected_m <= 2048: N < 1280 or wave-tail guarded shapes (M=1536 N=1536; M=2048 N=4096 K<=8192)
-        # retain (128, 128); (128, 256) unswizzled otherwise.
-        (1536, 1024, 2048, 128, True, False),
+        # 1536 <= expected_m <= 2048: N < 1024 or wave-tail guarded shapes
+        # (M=1536 N=1536; M=2048 N=1024/4096 K<=8192) retain (128, 128);
+        # (128, 256) unswizzled otherwise.
+        (1536, 1024, 2048, 256, True, False),
         (1536, 1536, 4096, 128, True, False),
         (1536, 2048, 5120, 256, True, False),
         (2048, 1024, 4096, 128, True, False),
@@ -99,7 +100,7 @@ def _assert_dense_contract(
         (2048, 4096, 8192, 128, True, False),
         (2048, 4096, 10240, 256, True, False),
         (2048, 5120, 12288, 256, True, False),
-        # 3072 <= expected_m < 4096: (128, 128) for N < 1280; (128, 256) swizzled for N >= 1280.
+        # 3072 <= expected_m < 4096: (128, 128) for N < 1024; (128, 256) swizzled for N >= 1024.
         (3072, 512, 4096, 128, False, False),
         (3072, 1536, 2560, 256, True, True),
         (3072, 2048, 4096, 256, True, True),
@@ -107,9 +108,9 @@ def _assert_dense_contract(
         (3072, 2048, 8192, 256, True, True),
         (3072, 4096, 6144, 256, True, True),
         (3072, 5120, 8192, 256, True, True),
-        # expected_m >= 4096: (128, 128) for N < 1280 or 48-SM wave-tail guard; (128, 256) swizzled otherwise.
+        # expected_m >= 4096: (128, 128) for N < 1024 or 48-SM wave-tail guard; (128, 256) swizzled otherwise.
         (4096, 512, 4096, 128, False, False),
-        (4096, 1024, 2048, 128, True, True),
+        (4096, 1024, 2048, 256, True, True),
         (4096, 1536, 4096, 256, True, True),
         (4096, 2048, 2048, 128, True, True),
         (4096, 2048, 4096, 128, False, False),
@@ -160,8 +161,8 @@ def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
         (1024, 4096, 1024, 1, None, None),
         (4096, 4096, 1536, 1, None, None),
         (4096, 4096, 1984, 1, None, None),
-        # N bounds at M=1024 (N < 2048) and M=2048 (N < 1024).
-        (1024, 1024, 4096, 1, None, 128),
+        # N bounds at M=1024 (N < 2048; N=1024 promotes to 128x256, N=1792 stays wave-tail guarded) and M=2048 (N < 1024).
+        (1024, 1024, 4096, 1, 256, 64),
         (1024, 1792, 4096, 1, None, 128),
         (2048, 512, 4096, 1, None, 128),
         # Narrow N < 512 at M >= 3072.
@@ -177,12 +178,13 @@ def test_low_sm_mxfp8_prefill_bk64_defaults_and_unroll_policy(
         (4096, 2176, 5120, 1, 256, 64),
         (8192, 2176, 5120, 1, 256, 64),
         # Deep K > 8192: excluded from (128, 128) BK64; promoted to (128, 256, 64) for
-        # M >= 2048 and N >= 1280, BK128 below those bounds.
+        # M >= 1024 and N >= 1024 outside wave-tail guards, BK128 otherwise.
         (2048, 4352, 10240, 1, 256, 64),
         (2048, 4096, 18432, 1, 256, 64),
         (4096, 3792, 10240, 1, 256, 64),
         (4096, 3280, 10240, 1, 256, 64),
-        (4096, 1024, 10240, 1, None, 128),
+        (4096, 1024, 10240, 1, 256, 64),
+        (4096, 768, 10240, 1, None, 128),
         (1024, 4096, 12288, 1, 256, 64),
         (4096, 4096, 18432, 1, 256, 64),
         # Newly broadened bands stay excluded for grouped batch > 1.

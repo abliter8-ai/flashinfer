@@ -359,7 +359,7 @@ def test_block_fp8_linear_and_blockscaled_low_sm_tile_256_reach_and_default_inva
     assert (
         BLOCK_FP8_TUNING.candidate_contract_version
         == DENSE_TUNING.candidate_contract_version
-        == 54
+        == 55
     )
 
     for dev in (SM120_LOW, SM103_LOW):

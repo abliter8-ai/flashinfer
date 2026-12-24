@@ -661,13 +661,23 @@ def test_sm121_mxfp8_mma_warps_8_and_compact_search_candidates():
     assert default_k4096.a16_backend == "tc_gemv"
     assert default_k4096.mma_warps == 8
 
+    # On SM121, default effort prunes TMA A16 and quantized DenseGemm on cold-L2
+    # decode shapes (1024 <= N < 16384, M <= 16, K >= 1280), while audit effort
+    # keeps TMA A16 K256 reachable.
     cands_m6 = [cfg for _, cfg in TUNING.eligible_plan(qkv_a_m6, GB10).candidates]
+    assert all(cfg.mode == "a16" and cfg.a16_backend == "tc_gemv" for cfg in cands_m6)
+    cands_m6_audit = [
+        cfg
+        for _, cfg in TUNING.eligible_plan(
+            replace(qkv_a_m6, autotune_effort="audit"), GB10
+        ).candidates
+    ]
     assert any(
         cfg.mode == "a16"
         and cfg.a16_backend == "auto"
         and cfg.tile_m == 16
         and cfg.tile_n == 64
-        for cfg in cands_m6
+        for cfg in cands_m6_audit
     )
 
     engram_m16 = BlockscaledQuery(
