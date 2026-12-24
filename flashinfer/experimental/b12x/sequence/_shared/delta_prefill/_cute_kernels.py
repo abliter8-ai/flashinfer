@@ -42,6 +42,7 @@ from b12x._lib.intrinsics.memory import (
     ldmatrix_m8n8x4_b16,
     ldmatrix_m8n8x4_trans_b16,
     shared_ptr_to_u32,
+    st_global_v2_f32,
     st_global_v4_u32,
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
@@ -75,6 +76,103 @@ register_program_cache(_RECURRENCE_CACHE)
 
 def _add(left: Float32, right: Float32) -> Float32:
     return left + right
+
+
+@dsl_user_op
+def _ld_global_cs_v2_f32(addr: Int64, *, loc=None, ip=None) -> tuple[Float32, Float32]:
+    """Load two contiguous FP32 state elements with cache-streaming priority."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v2_f32(addr: Int64, v0: Float32, v1: Float32, *, loc=None, ip=None):
+    """Store two contiguous FP32 state elements with cache-streaming priority."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v2.f32 [$0], {$1, $2};",
+        "l,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Scalar fallback for cache-streaming FP32 state loads on 4-byte-aligned addresses."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_v2_f32(addr: Int64, *, loc=None, ip=None) -> tuple[Float32, Float32]:
+    """Load two contiguous FP32 state elements with default L2 caching."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_f32(addr: Int64, val: Float32, *, loc=None, ip=None):
+    """Scalar fallback for cache-streaming FP32 state stores on 4-byte-aligned addresses."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -1324,15 +1422,52 @@ class _RecurrenceKernel:
         row1: Int32,
         col_base: Int32,
         tid: Int32,
+        *,
+        streaming: cutlass.Constexpr[bool] = False,
     ):
-        for nb in cutlass.range_constexpr(self.nb_blocks):
-            kcol = col_base + Int32(nb * 8) + tid * Int32(2)
-            offset0 = base + row0.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
-            offset1 = base + row1.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
-            target[offset0] = acc[nb, 0]
-            target[offset0 + Int64(1)] = acc[nb, 1]
-            target[offset1] = acc[nb, 2]
-            target[offset1 + Int64(1)] = acc[nb, 3]
+        base_elem = base + col_base.to(Int64)
+        base_addr = target.toint() + base_elem * Int64(4)
+        aligned = (base_addr & Int64(7)) == Int64(0)
+        if aligned:
+            for nb in cutlass.range_constexpr(self.nb_blocks):
+                kcol = Int32(nb * 8) + tid * Int32(2)
+                off0 = row0.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                off1 = row1.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                if cutlass.const_expr(streaming):
+                    _st_global_cs_v2_f32(
+                        base_addr + off0 * Int64(4), acc[nb, 0], acc[nb, 1]
+                    )
+                    _st_global_cs_v2_f32(
+                        base_addr + off1 * Int64(4), acc[nb, 2], acc[nb, 3]
+                    )
+                else:
+                    st_global_v2_f32(
+                        base_addr + off0 * Int64(4), acc[nb, 0], acc[nb, 1]
+                    )
+                    st_global_v2_f32(
+                        base_addr + off1 * Int64(4), acc[nb, 2], acc[nb, 3]
+                    )
+        else:
+            for nb in cutlass.range_constexpr(self.nb_blocks):
+                kcol = Int32(nb * 8) + tid * Int32(2)
+                off0 = row0.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                off1 = row1.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                if cutlass.const_expr(streaming):
+                    _st_global_cs_f32(base_addr + off0 * Int64(4), acc[nb, 0])
+                    _st_global_cs_f32(
+                        base_addr + (off0 + Int64(1)) * Int64(4), acc[nb, 1]
+                    )
+                    _st_global_cs_f32(base_addr + off1 * Int64(4), acc[nb, 2])
+                    _st_global_cs_f32(
+                        base_addr + (off1 + Int64(1)) * Int64(4), acc[nb, 3]
+                    )
+                else:
+                    offset0 = base_elem + off0
+                    offset1 = base_elem + off1
+                    target[offset0] = acc[nb, 0]
+                    target[offset0 + Int64(1)] = acc[nb, 1]
+                    target[offset1] = acc[nb, 2]
+                    target[offset1 + Int64(1)] = acc[nb, 3]
 
     @cute.jit
     def _load_state(
@@ -1344,15 +1479,48 @@ class _RecurrenceKernel:
         row1: Int32,
         col_base: Int32,
         tid: Int32,
+        *,
+        streaming: cutlass.Constexpr[bool] = False,
     ):
-        for nb in cutlass.range_constexpr(self.nb_blocks):
-            kcol = col_base + Int32(nb * 8) + tid * Int32(2)
-            offset0 = base + row0.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
-            offset1 = base + row1.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
-            acc[nb, 0] = Float32(source[offset0])
-            acc[nb, 1] = Float32(source[offset0 + Int64(1)])
-            acc[nb, 2] = Float32(source[offset1])
-            acc[nb, 3] = Float32(source[offset1 + Int64(1)])
+        base_elem = base + col_base.to(Int64)
+        base_addr = source.toint() + base_elem * Int64(4)
+        aligned = (base_addr & Int64(7)) == Int64(0)
+        if aligned:
+            for nb in cutlass.range_constexpr(self.nb_blocks):
+                kcol = Int32(nb * 8) + tid * Int32(2)
+                off0 = row0.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                off1 = row1.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                if cutlass.const_expr(streaming):
+                    v0, v1 = _ld_global_cs_v2_f32(base_addr + off0 * Int64(4))
+                    v2, v3 = _ld_global_cs_v2_f32(base_addr + off1 * Int64(4))
+                else:
+                    v0, v1 = _ld_global_v2_f32(base_addr + off0 * Int64(4))
+                    v2, v3 = _ld_global_v2_f32(base_addr + off1 * Int64(4))
+                acc[nb, 0] = v0
+                acc[nb, 1] = v1
+                acc[nb, 2] = v2
+                acc[nb, 3] = v3
+        else:
+            for nb in cutlass.range_constexpr(self.nb_blocks):
+                kcol = Int32(nb * 8) + tid * Int32(2)
+                off0 = row0.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                off1 = row1.to(Int64) * Int64(_HEAD_DIM) + kcol.to(Int64)
+                if cutlass.const_expr(streaming):
+                    acc[nb, 0] = _ld_global_cs_f32(base_addr + off0 * Int64(4))
+                    acc[nb, 1] = _ld_global_cs_f32(
+                        base_addr + (off0 + Int64(1)) * Int64(4)
+                    )
+                    acc[nb, 2] = _ld_global_cs_f32(base_addr + off1 * Int64(4))
+                    acc[nb, 3] = _ld_global_cs_f32(
+                        base_addr + (off1 + Int64(1)) * Int64(4)
+                    )
+                else:
+                    offset0 = base_elem + off0
+                    offset1 = base_elem + off1
+                    acc[nb, 0] = Float32(source[offset0])
+                    acc[nb, 1] = Float32(source[offset0 + Int64(1)])
+                    acc[nb, 2] = Float32(source[offset1])
+                    acc[nb, 3] = Float32(source[offset1 + Int64(1)])
 
     @cute.jit
     def _refresh_shadow(self, acc: cute.Tensor, shadow: cute.Tensor):
@@ -1848,6 +2016,7 @@ class _RecurrenceKernel:
                             row1,
                             col_base,
                             tid,
+                            streaming=(self.summary_mode == 0),
                         )
                 else:
                     # Resume the running state left in the final slot.
@@ -1859,6 +2028,7 @@ class _RecurrenceKernel:
                         row1,
                         col_base,
                         tid,
+                        streaming=False,
                     )
                 self._refresh_shadow(acc, shadow)
                 # The guard is load-bearing: the loop body and its zero
@@ -2313,6 +2483,7 @@ class _RecurrenceKernel:
                                             row1,
                                             col_base,
                                             tid,
+                                            streaming=False,
                                         )
                                     else:
                                         equal = cutlass.Boolean(True)
@@ -2379,6 +2550,7 @@ class _RecurrenceKernel:
                                         row1,
                                         col_base,
                                         tid,
+                                        streaming=(self.summary_mode == 0),
                                     )
                     # Final state, or the running state for the next window.
                     if cutlass.const_expr(self.summary_mode == 5):
@@ -2392,6 +2564,7 @@ class _RecurrenceKernel:
                                 row1,
                                 col_base,
                                 tid,
+                                streaming=True,
                             )
                     if not self._is_null(final):
                         self._store_state(
@@ -2402,6 +2575,10 @@ class _RecurrenceKernel:
                             row1,
                             col_base,
                             tid,
+                            streaming=(
+                                self.summary_mode == 0
+                                and self.tiles_capacity <= self.window_tiles
+                            ),
                         )
             # Empty sequences (ranks past the tiled ones) copy initial to
             # final in window 0.
@@ -2428,6 +2605,7 @@ class _RecurrenceKernel:
                                 row1,
                                 col_base,
                                 tid,
+                                streaming=(self.summary_mode == 0),
                             )
                         self._store_state(
                             recurrent_state,
@@ -2437,6 +2615,7 @@ class _RecurrenceKernel:
                             row1,
                             col_base,
                             tid,
+                            streaming=(self.summary_mode == 0),
                         )
                     empty_rank += Int32(self.rows)
 
@@ -2549,7 +2728,7 @@ def _compile_recurrence(
         Int32(0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.delta_prefill.recurrence", 4, key[:1] + key[2:]
+            "sequence.delta_prefill.recurrence", 5, key[:1] + key[2:]
         ),
     )
 
