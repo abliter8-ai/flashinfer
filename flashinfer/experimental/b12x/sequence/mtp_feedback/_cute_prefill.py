@@ -12,7 +12,9 @@ from b12x._lib import pipeline
 import cutlass.utils as cutlass_utils
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
-from cutlass import Float32, Int32, Int64, const_expr
+from cutlass import Boolean, Float32, Int32, Int64, Uint64, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.utils import LayoutEnum
 
@@ -20,6 +22,10 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
+from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
+)
 from b12x._lib.utils.device import current_cuda_stream
 
 from ._cute_prefill_config import supports_prefill, tensors_support_prefill
@@ -33,6 +39,30 @@ _BUFFER_ALIGN_BYTES = 1_024
 _CACHE_LOCK = RLock()
 _KERNEL_CACHE: Dict[Tuple[int, int, int, int, int, bool], object] = {}
 register_program_cache(_KERNEL_CACHE, lock=_CACHE_LOCK)
+
+
+@dsl_user_op
+def _selp_l2_policy(
+    pred: Boolean, if_true: Uint64, if_false: Uint64, *, loc=None, ip=None
+) -> Uint64:
+    """Select between two L2 cache-policy descriptors without branching."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Int32(pred).ir_value(loc=loc, ip=ip),
+                Uint64(if_true).ir_value(loc=loc, ip=ip),
+                Uint64(if_false).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred p; setp.ne.s32 p, $1, 0; selp.u64 $0, $2, $3, p; }",
+            "=l,r,l,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 def _cutlass_runtime_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -464,6 +494,13 @@ class MTPPrefillBf16GemmKernel:
                 pipeline.PipelineUserType.Producer,
                 self.stages,
             )
+            # When live_rows <= tile_m, only one M-tile is active so each B weight tile
+            # is read by a single CTA (while A tiles are reused across N-tiles).
+            b_l2_policy = _selp_l2_policy(
+                live_rows <= Int32(self.tile_m),
+                create_l2_evict_first_policy(),
+                create_l2_evict_normal_policy(),
+            ).to(Int64)
             for reduction_tile in cutlass.range_constexpr(self.reduction_tiles):
                 load_pipeline.producer_acquire(producer_state)
                 cute.copy(
@@ -477,6 +514,7 @@ class MTPPrefillBf16GemmKernel:
                     partition_global_b[(None, n_tile, reduction_tile)],
                     partition_shared_b[(None, producer_state.index)],
                     tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
+                    cache_policy=b_l2_policy,
                 )
                 load_pipeline.producer_commit(producer_state)
                 producer_state.advance()
@@ -611,7 +649,7 @@ def compile_mtp_prefill_bf16_gemm(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "sequence.mtp_feedback.prefill_bf16_gemm",
-                    5,
+                    6,
                     cache_key[1:],
                 ),
             )
