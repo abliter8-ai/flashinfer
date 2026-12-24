@@ -28,7 +28,7 @@ from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warp
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
-_COMPILE_VERSION = 11
+_COMPILE_VERSION = 12
 _KV_CUTE_DTYPE = {
     "bfloat16": cutlass.BFloat16,
     "float8_e4m3fn": cutlass.Uint8,

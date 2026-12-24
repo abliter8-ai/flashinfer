@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32, const_expr
+from cutlass import Int32, Int64, Uint32, Uint64, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
+    cp_async_u32_shared_global_l2hint,
     cp_async_u64_shared_global,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_shared_u8_offset,
 )
@@ -210,6 +213,36 @@ def _pv_dequant_pair_sm120(
     )
 
 
+@dsl_user_op
+def _cp_async_u64_shared_global_l2hint(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    cache_policy: Uint64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """8-byte ``cp.async.ca.shared.global.L2::cache_hint`` copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.ca.shared.global.L2::cache_hint [sm], [$1], 8, $2; }",
+        "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _cp_async_2d(
     lane: Int32,
@@ -220,6 +253,8 @@ def _cp_async_2d(
     stage_rows: cutlass.Constexpr,
     row_bytes: cutlass.Constexpr,
     vec_bytes: cutlass.Constexpr,
+    use_evict_first: cutlass.Constexpr = False,
+    cache_policy: Uint64 = Uint64(0),
 ):
     """Issue coalesced 2D ``cp.async`` copies of ``[stage_rows, row_bytes]``."""
     vecs_per_row: cutlass.Constexpr = row_bytes // vec_bytes
@@ -233,12 +268,20 @@ def _cp_async_2d(
                 gmem_base + Int64(token_offset + r) * tok_stride + Int64(c * vec_bytes)
             )
             dst = smem_base + r * Int32(row_bytes) + c * Int32(vec_bytes)
-            if const_expr(vec_bytes == 16):
-                cp_async4_shared_global(dst, src)
-            elif const_expr(vec_bytes == 8):
-                cp_async_u64_shared_global(dst, src)
+            if const_expr(use_evict_first):
+                if const_expr(vec_bytes == 16):
+                    cp_async4_shared_global_l2hint(dst, src, cache_policy)
+                elif const_expr(vec_bytes == 8):
+                    _cp_async_u64_shared_global_l2hint(dst, src, cache_policy)
+                else:
+                    cp_async_u32_shared_global_l2hint(dst, src, cache_policy)
             else:
-                cp_async_u32_shared_global(dst, src)
+                if const_expr(vec_bytes == 16):
+                    cp_async4_shared_global(dst, src)
+                elif const_expr(vec_bytes == 8):
+                    cp_async_u64_shared_global(dst, src)
+                else:
+                    cp_async_u32_shared_global(dst, src)
 
 
 @cute.jit
@@ -271,6 +314,8 @@ def run_kv_producer_loop(
     tail_pages_per_request: cutlass.Constexpr = 0,
     sMsaBlocks: cute.Tensor | None = None,
     msa_block_sparse: cutlass.Constexpr = False,
+    use_evict_first_k: cutlass.Constexpr = False,
+    use_evict_first_v: cutlass.Constexpr = False,
 ):
     """Warp-specialized producer loop streaming paged NVFP4 K/V + scales via ``cp.async``."""
     tail_start_page_i32 = Int32(tail_start_page)
@@ -343,6 +388,12 @@ def run_kv_producer_loop(
         ):
             pid_lane = mPageTable[request_idx, pt_idx]
 
+    kv_l2_policy = (
+        create_l2_evict_first_policy()
+        if const_expr(use_evict_first_k or use_evict_first_v)
+        else Uint64(0)
+    )
+
     t = Int32(0)
     while t < ntiles:
         kg_t = t % num_key_groups
@@ -393,6 +444,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     kd_row_b,
                     16,
+                    use_evict_first=use_evict_first_k,
+                    cache_policy=kv_l2_policy,
                 )
                 _cp_async_2d(
                     lane,
@@ -403,6 +456,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     ks_row_b,
                     ks_vec,
+                    use_evict_first=use_evict_first_k,
+                    cache_policy=kv_l2_policy,
                 )
                 _cp_async_2d(
                     lane,
@@ -413,6 +468,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     vd_row_b,
                     16,
+                    use_evict_first=use_evict_first_v,
+                    cache_policy=kv_l2_policy,
                 )
                 _cp_async_2d(
                     lane,
@@ -423,6 +480,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     vs_row_b,
                     vs_vec,
+                    use_evict_first=use_evict_first_v,
+                    cache_policy=kv_l2_policy,
                 )
             else:
                 _cp_async_2d(
@@ -434,6 +493,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     kd_row_b,
                     16,
+                    use_evict_first=use_evict_first_k,
+                    cache_policy=kv_l2_policy,
                 )
                 _cp_async_2d(
                     lane,
@@ -444,6 +505,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     ks_row_b,
                     ks_vec,
+                    use_evict_first=use_evict_first_k,
+                    cache_policy=kv_l2_policy,
                 )
                 _cp_async_2d(
                     lane,
@@ -454,6 +517,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     vd_row_b,
                     16,
+                    use_evict_first=use_evict_first_v,
+                    cache_policy=kv_l2_policy,
                 )
                 _cp_async_2d(
                     lane,
@@ -464,6 +529,8 @@ def run_kv_producer_loop(
                     stage_rows,
                     vs_row_b,
                     vs_vec,
+                    use_evict_first=use_evict_first_v,
+                    cache_policy=kv_l2_policy,
                 )
         else:
             _cp_async_2d(
@@ -475,6 +542,8 @@ def run_kv_producer_loop(
                 stage_rows,
                 kd_row_b,
                 16,
+                use_evict_first=use_evict_first_k,
+                cache_policy=kv_l2_policy,
             )
             _cp_async_2d(
                 lane,
@@ -485,6 +554,8 @@ def run_kv_producer_loop(
                 stage_rows,
                 ks_row_b,
                 ks_vec,
+                use_evict_first=use_evict_first_k,
+                cache_policy=kv_l2_policy,
             )
             _cp_async_2d(
                 lane,
@@ -495,6 +566,8 @@ def run_kv_producer_loop(
                 stage_rows,
                 vd_row_b,
                 16,
+                use_evict_first=use_evict_first_v,
+                cache_policy=kv_l2_policy,
             )
             _cp_async_2d(
                 lane,
@@ -505,6 +578,8 @@ def run_kv_producer_loop(
                 stage_rows,
                 vs_row_b,
                 vs_vec,
+                use_evict_first=use_evict_first_v,
+                cache_policy=kv_l2_policy,
             )
         cute.arch.cp_async_mbarrier_arrive_noinc(full_mbar + buf)
         t += Int32(1)

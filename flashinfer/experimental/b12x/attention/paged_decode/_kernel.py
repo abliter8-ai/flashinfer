@@ -1158,6 +1158,8 @@ class PagedDecodeKernel:
                     tail_pages_per_request=self.tail_pages_per_request,
                     sMsaBlocks=sMsaBlocks,
                     msa_block_sparse=self.msa_block_sparse,
+                    use_evict_first_k=self.head_splits == 1 and self.vo_tiles == 1,
+                    use_evict_first_v=self.head_splits == 1,
                 )
             else:
                 load_K0, load_K1, load_K2, load_K3 = _kv_stage_loads(
