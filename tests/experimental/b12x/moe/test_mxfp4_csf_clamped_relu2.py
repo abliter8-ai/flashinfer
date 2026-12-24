@@ -7,7 +7,9 @@ from b12x.moe import fused_moe as moe
 
 
 @pytest.mark.parametrize("intermediate_size", [2560, 2816, 3584])
-def test_plan_weights_accepts_clamped_relu2_mxfp4_csf_aligned(intermediate_size: int) -> None:
+def test_plan_weights_accepts_clamped_relu2_mxfp4_csf_aligned(
+    intermediate_size: int,
+) -> None:
     plan = moe.plan_weights(
         source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
         activation=moe.ActivationSpec(
@@ -27,7 +29,9 @@ def test_plan_weights_accepts_clamped_relu2_mxfp4_csf_aligned(intermediate_size:
 
 
 @pytest.mark.parametrize("intermediate_size", [2496, 2624, 3008])
-def test_plan_weights_rejects_clamped_relu2_mxfp4_csf_unaligned(intermediate_size: int) -> None:
+def test_plan_weights_rejects_clamped_relu2_mxfp4_csf_unaligned(
+    intermediate_size: int,
+) -> None:
     with pytest.raises(ValueError, match="128-aligned"):
         moe.plan_weights(
             source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),

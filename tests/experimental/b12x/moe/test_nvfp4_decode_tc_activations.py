@@ -909,7 +909,9 @@ def test_relu2_online_csf_plan_weights_boundaries_cpu() -> None:
                 constraints=csf,
             )
 
-    unaligned_geom = fused_moe.MoEGeometry(num_experts=8, hidden_size=512, intermediate_size=192)
+    unaligned_geom = fused_moe.MoEGeometry(
+        num_experts=8, hidden_size=512, intermediate_size=192
+    )
     with pytest.raises(ValueError, match="128-aligned"):
         fused_moe.plan_weights(
             source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),

@@ -442,7 +442,9 @@ def test_plan_weights_clamped_relu2_fails_closed_on_unsupported_backends():
     )
     assert accepted_csf.scale_compression == "csf"
 
-    unaligned_geom = fm.MoEGeometry(num_experts=16, hidden_size=768, intermediate_size=1088)
+    unaligned_geom = fm.MoEGeometry(
+        num_experts=16, hidden_size=768, intermediate_size=1088
+    )
     with pytest.raises(ValueError, match="CSF scale compression"):
         fm.plan_weights(
             source=fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32),
@@ -2415,7 +2417,9 @@ def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
             w4a16_block_size_m=None,
             fast_math=False,
             numerical_recipe=None,
-            controls=FrozenMapping({"dynamic_w4a8_materialized": True, "dynamic_w4a8_repacked": True}),
+            controls=FrozenMapping(
+                {"dynamic_w4a8_materialized": True, "dynamic_w4a8_repacked": True}
+            ),
             relu2_clamp_scale=16.0,
             csf_inline_scales=True,
         )
@@ -2607,7 +2611,9 @@ def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
     max_abs = diff.max().item()
     rel_l2 = (diff.norm() / ref.float().norm().clamp_min(1e-12)).item()
     cmp_ref = compare_to_reference(cand, ref)
-    print(f"SM121 M={num_tokens} T={tile_m}: max_abs={max_abs:.6f} rel_l2={rel_l2:.6f} cos={cmp_ref.cos:.6f}")
+    print(
+        f"SM121 M={num_tokens} T={tile_m}: max_abs={max_abs:.6f} rel_l2={rel_l2:.6f} cos={cmp_ref.cos:.6f}"
+    )
     assert max_abs == 0.0 or (rel_l2 <= 1e-2 and cmp_ref.cos >= 0.9999)
     assert compare_to_reference(rep1, cand).cos >= 0.9999
     assert compare_to_reference(rep2, eager2).cos >= 0.9999
