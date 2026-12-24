@@ -20,15 +20,12 @@ from b12x._lib.compiler import (
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.memory import (
-    ld_global_v2_u32,
     ld_global_v4_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x2_b16,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
     st_global_u32,
-    st_global_v2_f32,
-    st_global_v4_u32,
     st_shared_u16,
     st_shared_v4_u32,
     u32_as_f32,
@@ -77,6 +74,180 @@ def split_f32x2_to_bf16x2_pair(v0: Float32, v1: Float32) -> Tuple[Uint32, Uint32
     h0, h1 = bf16x2_to_f32x2(hi_u32)
     lo_u32 = pack_f32x2_to_bf16x2(v0 - h0, v1 - h1)
     return hi_u32, lo_u32
+
+
+@dsl_user_op
+def _ld_global_cs_v4_u32(
+    addr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Coherent 128-bit streaming global load (ld.global.cs.v4.u32)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v4_u32(
+    addr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Coherent 128-bit streaming global store (st.global.cs.v4.u32)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_v2_u32(addr: Int64, *, loc=None, ip=None) -> Tuple[Uint32, Uint32]:
+    """Coherent 64-bit streaming global load (ld.global.cs.v2.u32)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v2_u32(
+    addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=None
+) -> None:
+    """Coherent 64-bit streaming global store (st.global.cs.v2.u32)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v2.u32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v2_f32(
+    addr: Int64, v0: Float32, v1: Float32, *, loc=None, ip=None
+) -> None:
+    """Coherent 64-bit streaming global store (st.global.cs.v2.f32)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v2.f32 [$0], {$1, $2};",
+        "l,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_v4_f32(
+    addr: Int64, *, loc=None, ip=None
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Coherent 128-bit streaming global load (ld.global.cs.v4.f32)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v4_f32(
+    addr: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Coherent 128-bit streaming global store (st.global.cs.v4.f32)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+            Float32(v2).ir_value(loc=loc, ip=ip),
+            Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class _Scan:
@@ -331,7 +502,7 @@ class _Scan:
                                 vidx = tid + Int32(i * self.threads)
                                 sr = vidx // Int32(self.n // 8)
                                 sc0 = (vidx % Int32(self.n // 8)) * Int32(8)
-                                w0, w1, w2, w3 = ld_global_v4_u32(
+                                w0, w1, w2, w3 = _ld_global_cs_v4_u32(
                                     src_head_bytes + Int64(vidx) * Int64(16)
                                 )
                                 st_shared_v4_u32(
@@ -380,11 +551,11 @@ class _Scan:
                             ) * Int64(4)
                             for j in cutlass.range_constexpr(self.n // 8):
                                 cc = col + Int32(j * 8)
-                                u0, u1 = ld_global_v2_u32(
+                                u0, u1 = _ld_global_cs_v2_u32(
                                     src_head_bytes
                                     + (Int64(r) * Int64(self.n) + Int64(cc)) * Int64(4)
                                 )
-                                u2, u3 = ld_global_v2_u32(
+                                u2, u3 = _ld_global_cs_v2_u32(
                                     src_head_bytes
                                     + (Int64(r + Int32(8)) * Int64(self.n) + Int64(cc))
                                     * Int64(4)
@@ -808,7 +979,7 @@ class _Scan:
                             w0, w1, w2, w3 = ld_shared_v4_u32(
                                 shadow_addr + self.offset(sr, sc0, self.n) * Int32(2)
                             )
-                            st_global_v4_u32(
+                            _st_global_cs_v4_u32(
                                 dst_head_bytes + Int64(vidx) * Int64(16),
                                 w0,
                                 w1,
@@ -832,13 +1003,13 @@ class _Scan:
                         ) * Int64(4)
                         for j in cutlass.range_constexpr(self.n // 8):
                             cc = col + Int32(j * 8)
-                            st_global_v2_f32(
+                            _st_global_cs_v2_f32(
                                 dst_head_bytes
                                 + (Int64(r) * Int64(self.n) + Int64(cc)) * Int64(4),
                                 acc[j, 0],
                                 acc[j, 1],
                             )
-                            st_global_v2_f32(
+                            _st_global_cs_v2_f32(
                                 dst_head_bytes
                                 + (Int64(r + Int32(8)) * Int64(self.n) + Int64(cc))
                                 * Int64(4),
@@ -901,7 +1072,7 @@ def compile_scan(geometry, ordinal):
             Int64(1),
             *[Int64(1) for _ in range(5)],
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("sequence.mamba_ssd", 2, key),
+            compile_spec=KernelCompileSpec.from_key("sequence.mamba_ssd", 3, key),
         )
     return attach_programs(Program(raw, types), raw)
 
