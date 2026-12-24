@@ -200,9 +200,11 @@ def csf_group_bounds_nc(
     offsets_off: cutlass.Constexpr,
     pages: cutlass.Constexpr,
     prefixes: cutlass.Constexpr,
+    cache_policy: Uint64 | None = None,
 ) -> tuple[Uint32, Uint32]:
     """Load half-open ``[first, end)`` exception record bounds for one CSF group."""
-    cache_policy = _l2_evict_first_policy()
+    if cutlass.const_expr(cache_policy is None):
+        cache_policy = _l2_evict_first_policy()
     page = group >> Int32(5)
     origin = _ld_global_nc_l2_evict_first_u32(
         csf_base

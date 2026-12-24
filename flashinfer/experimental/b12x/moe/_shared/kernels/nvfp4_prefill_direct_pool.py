@@ -803,6 +803,7 @@ class _CompactInputPhase1(Nvfp4MaterializedPhase1Kernel):
         w_base_off,
         sfb_base_off,
         slab_bytes,
+        weight_l2_policy,
     ):
         # These dimensions are already in the compile key. Keep the stride
         # math constant rather than retaining launch parameters across K.
@@ -848,6 +849,7 @@ class _CompactInputPhase1(Nvfp4MaterializedPhase1Kernel):
             w_base_off,
             sfb_base_off,
             slab_bytes,
+            weight_l2_policy,
         )
 
     @cute.jit
@@ -871,6 +873,7 @@ class _CompactInputPhase1(Nvfp4MaterializedPhase1Kernel):
         w_base_off,
         sfb_base_off,
         slab_bytes,
+        weight_l2_policy,
     ):
         # Only A has already been rebased. Keep the original tile indices in
         # _run_task for the padded intermediate plane consumed by FC2.
@@ -894,6 +897,7 @@ class _CompactInputPhase1(Nvfp4MaterializedPhase1Kernel):
             w_base_off,
             sfb_base_off,
             slab_bytes,
+            weight_l2_policy,
         )
 
 
@@ -1516,7 +1520,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase1",
-                3,
+                4,
                 spec_key,
             ),
         )
@@ -1550,7 +1554,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase2",
-                2,
+                3,
                 (
                     int(m),
                     int(k),

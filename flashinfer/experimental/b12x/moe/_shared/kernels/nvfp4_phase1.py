@@ -35,15 +35,15 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 
-from cutlass.cutlass_dsl import Int32, Int64, Uint32
+from cutlass.cutlass_dsl import Int32, Int64, Uint32, Uint64
 
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async4_shared_global_pred,
     cp_async_u32_shared_global,
+    cp_async_u32_shared_global_l2hint,
     get_ptr_as_int64,
-    ld_global_nc_u8,
-    ld_global_nc_u16,
     ld_global_nc_u64,
     ld_shared_u8,
     ld_shared_u16_zx,
@@ -79,6 +79,9 @@ from b12x.moe._shared.kernels._nrv2_helpers import (
     nrv_w2s_build_table,
     nrv_w2s_map_word,
     nrv_w2s_sfb,
+    ld_global_nc_l2_hint_u8,
+    ld_global_nc_l2_hint_u16,
+    select_weight_l2_policy,
     stage_nrv2_seed_block,
 )
 
@@ -372,6 +375,7 @@ class Nvfp4MaterializedPhase1Kernel:
         w_base_off: Int64,
         sfb_base_off: Int64,
         slab_bytes: Int64,
+        weight_l2_policy: Uint64,
         a_rows: Int32 = Int32(0),
         ring: cutlass.Constexpr[int] = 0,
         ring_rows: cutlass.Constexpr[int] = 0,
@@ -493,9 +497,10 @@ class Nvfp4MaterializedPhase1Kernel:
                             + Int64(k64_slice * Int32(8))
                             + Int64(vec * Int32(4))
                         )
-                        cp_async4_shared_global(
+                        cp_async4_shared_global_l2hint(
                             b_base + row * Int32(32) + (vec << Int32(4)),
                             get_ptr_as_int64(w13_b_u32, src_word),
+                            weight_l2_policy,
                         )
 
             # One packed K64 scale word per weight row, either decoded inline from
@@ -517,14 +522,16 @@ class Nvfp4MaterializedPhase1Kernel:
                     + Int64(expert_idx) * Int64(self.csf13_code_bytes)
                 )
                 up_group = up_tile * Int32(self.csf13_col_groups) + k64_slice
-                up_base_u32 = ld_global_nc_u8(
+                up_base_u32 = ld_global_nc_l2_hint_u8(
                     eid_bases
-                    + Int64(up_tile * Int32(128) + lane32 * Int32(4) + quarter)
+                    + Int64(up_tile * Int32(128) + lane32 * Int32(4) + quarter),
+                    weight_l2_policy,
                 ).to(Uint32) * Uint32(0x01010101)
-                up_code16 = ld_global_nc_u16(
+                up_code16 = ld_global_nc_l2_hint_u16(
                     eid_codes
                     + Int64(up_group) * Int64(256)
-                    + Int64(lane32 * Int32(8) + quarter * Int32(2))
+                    + Int64(lane32 * Int32(8) + quarter * Int32(2)),
+                    weight_l2_policy,
                 ).to(Uint32)
                 up_sfa = up_base_u32 + (
                     byte_perm(up_code16, up_code16 >> Uint32(4), Int32(0x5140))
@@ -539,17 +546,20 @@ class Nvfp4MaterializedPhase1Kernel:
                     offsets_off=self.csf13_offsets,
                     pages=self.csf13_pages,
                     prefixes=self.csf13_prefixes,
+                    cache_policy=weight_l2_policy,
                 )
                 if cutlass.const_expr(self.is_gated):
                     gt_group = gate_tile * Int32(self.csf13_col_groups) + k64_slice
-                    gt_base_u32 = ld_global_nc_u8(
+                    gt_base_u32 = ld_global_nc_l2_hint_u8(
                         eid_bases
-                        + Int64(gate_tile * Int32(128) + lane32 * Int32(4) + quarter)
+                        + Int64(gate_tile * Int32(128) + lane32 * Int32(4) + quarter),
+                        weight_l2_policy,
                     ).to(Uint32) * Uint32(0x01010101)
-                    gt_code16 = ld_global_nc_u16(
+                    gt_code16 = ld_global_nc_l2_hint_u16(
                         eid_codes
                         + Int64(gt_group) * Int64(256)
-                        + Int64(lane32 * Int32(8) + quarter * Int32(2))
+                        + Int64(lane32 * Int32(8) + quarter * Int32(2)),
+                        weight_l2_policy,
                     ).to(Uint32)
                     gt_sfa = gt_base_u32 + (
                         byte_perm(gt_code16, gt_code16 >> Uint32(4), Int32(0x5140))
@@ -564,6 +574,7 @@ class Nvfp4MaterializedPhase1Kernel:
                         offsets_off=self.csf13_offsets,
                         pages=self.csf13_pages,
                         prefixes=self.csf13_prefixes,
+                        cache_policy=weight_l2_policy,
                     )
                 else:
                     gt_first = Uint32(0)
@@ -575,20 +586,26 @@ class Nvfp4MaterializedPhase1Kernel:
                     entry = up_first.to(Int64) + Int64(tid)
                     end_i64 = up_end.to(Int64)
                     while entry < end_i64:
-                        p_u32 = ld_global_nc_u16(pos_base + entry * Int64(2)).to(Uint32)
+                        p_u32 = ld_global_nc_l2_hint_u16(
+                            pos_base + entry * Int64(2), weight_l2_policy
+                        ).to(Uint32)
                         if p_u32 < Uint32(self.sfb_bytes):
-                            v_u8 = ld_global_nc_u8(val_base + entry)
+                            v_u8 = ld_global_nc_l2_hint_u8(
+                                val_base + entry, weight_l2_policy
+                            )
                             st_shared_u8(up_sfb_base + p_u32.to(Int32), v_u8)
                         entry = entry + Int64(self.threads_per_cta)
                     if cutlass.const_expr(self.is_gated):
                         entry = gt_first.to(Int64) + Int64(tid)
                         end_i64 = gt_end.to(Int64)
                         while entry < end_i64:
-                            p_u32 = ld_global_nc_u16(pos_base + entry * Int64(2)).to(
-                                Uint32
-                            )
+                            p_u32 = ld_global_nc_l2_hint_u16(
+                                pos_base + entry * Int64(2), weight_l2_policy
+                            ).to(Uint32)
                             if p_u32 < Uint32(self.sfb_bytes):
-                                v_u8 = ld_global_nc_u8(val_base + entry)
+                                v_u8 = ld_global_nc_l2_hint_u8(
+                                    val_base + entry, weight_l2_policy
+                                )
                                 st_shared_u8(gate_sfb_base + p_u32.to(Int32), v_u8)
                             entry = entry + Int64(self.threads_per_cta)
             else:
@@ -616,9 +633,10 @@ class Nvfp4MaterializedPhase1Kernel:
                             + Int64(((n_local & Int32(127)) % Int32(32)) * Int32(16))
                             + Int64(((n_local & Int32(127)) >> Int32(5)) * Int32(4))
                         )
-                        cp_async_u32_shared_global(
+                        cp_async_u32_shared_global_l2hint(
                             sfb_base + (tid << Int32(2)),
                             get_ptr_as_int64(sfb_w13, sf_src),
+                            weight_l2_policy,
                         )
 
     @cute.jit
@@ -633,6 +651,7 @@ class Nvfp4MaterializedPhase1Kernel:
         block: Int32,
         input_k128_tiles: Int32,
         w13_n128_tiles: Int32,
+        weight_l2_policy: Uint64,
     ):
         row_base = (
             Int64(expert_idx) * Int64(w13_n128_tiles) + Int64(output_tile)
@@ -647,6 +666,7 @@ class Nvfp4MaterializedPhase1Kernel:
             block,
             self.nrv2_chunks,
             tid,
+            weight_l2_policy,
         )
 
     @cute.jit
@@ -674,6 +694,7 @@ class Nvfp4MaterializedPhase1Kernel:
         w13_n128_tiles: Int32,
         up_acc,
         prefill_global: cutlass.Float32,
+        weight_l2_policy: Uint64,
     ):
         """NRV2 K sweep with 3-slot 64 B seed windows and optional W2-s SMEM LUT."""
         if cutlass.const_expr(self.nrv2_rescale_scales):
@@ -697,6 +718,7 @@ class Nvfp4MaterializedPhase1Kernel:
                     Int32(b),
                     input_k128_tiles,
                     w13_n128_tiles,
+                    weight_l2_policy,
                 )
         for s in cutlass.range_constexpr(ring - 1):
             if Int32(s) < input_k64_tiles:
@@ -719,6 +741,7 @@ class Nvfp4MaterializedPhase1Kernel:
                     Int64(0),
                     Int64(0),
                     Int64(0),
+                    weight_l2_policy,
                     a_rows,
                     ring,
                     ring_rows,
@@ -744,6 +767,7 @@ class Nvfp4MaterializedPhase1Kernel:
                         next_block,
                         input_k128_tiles,
                         w13_n128_tiles,
+                        weight_l2_policy,
                     )
             next_slice = k64_slice + Int32(ring - 1)
             if next_slice < input_k64_tiles:
@@ -766,6 +790,7 @@ class Nvfp4MaterializedPhase1Kernel:
                     Int64(0),
                     Int64(0),
                     Int64(0),
+                    weight_l2_policy,
                     a_rows,
                     ring,
                     ring_rows,
@@ -899,6 +924,7 @@ class Nvfp4MaterializedPhase1Kernel:
         w_base_off: Int64,
         sfb_base_off: Int64,
         slab_bytes: Int64,
+        weight_l2_policy: Uint64,
         prefill_global: cutlass.Float32 = cutlass.Float32(1.0),
     ):
         lane = tid & Int32(31)
@@ -925,6 +951,7 @@ class Nvfp4MaterializedPhase1Kernel:
                 w_base_off,
                 sfb_base_off,
                 slab_bytes,
+                weight_l2_policy,
             )
             cute.arch.cp_async_commit_group()
 
@@ -970,6 +997,7 @@ class Nvfp4MaterializedPhase1Kernel:
                 w13_n128_tiles,
                 up_acc,
                 prefill_global,
+                weight_l2_policy,
             )
         else:
             input_k64_tiles = input_k128_tiles * Int32(2)
@@ -1005,6 +1033,7 @@ class Nvfp4MaterializedPhase1Kernel:
                         w_base_off,
                         sfb_base_off,
                         slab_bytes,
+                        weight_l2_policy,
                     )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
@@ -1268,12 +1297,20 @@ class Nvfp4MaterializedPhase1Kernel:
                 source_m_tile = source_half
             phase1_meta = source_m_tile * intermediate_tiles
             expert_idx = task_expert[phase1_meta].to(Int32)
-            valid_rows = task_valid_rows[phase1_meta].to(Int32) - m_half * Int32(
-                self.tile_m
-            )
+            tile_valid_rows = task_valid_rows[phase1_meta].to(Int32)
+            valid_rows = tile_valid_rows - m_half * Int32(self.tile_m)
             if valid_rows > Int32(self.tile_m):
                 valid_rows = Int32(self.tile_m)
             if valid_rows > Int32(0):
+                exp_tiles = expert_tile_base[expert_idx + Int32(1)].to(
+                    Int32
+                ) - expert_tile_base[expert_idx].to(Int32)
+                weight_l2_policy = select_weight_l2_policy(
+                    (
+                        (exp_tiles == Int32(1))
+                        & (tile_valid_rows <= Int32(self.tile_m))
+                    ).to(Int32)
+                )
                 expert_prefill_global = (
                     w13_prefill_global[expert_idx].to(cutlass.Float32)
                     if cutlass.const_expr(self.nrv2_rescale_scales)
@@ -1303,6 +1340,7 @@ class Nvfp4MaterializedPhase1Kernel:
                     Int64(0),
                     Int64(0),
                     Int64(0),
+                    weight_l2_policy,
                     expert_prefill_global,
                 )
             task_slot += Int32(gdimz)
@@ -1418,12 +1456,20 @@ class Nvfp4MaterializedPhase1Kernel:
                 phase1_meta = source_m_tile * intermediate_tiles
                 expert_idx = task_expert[phase1_meta].to(Int32)
                 slot_idx = slot_map[expert_idx].to(Int32)
-                valid_rows = task_valid_rows[phase1_meta].to(Int32) - m_half * Int32(
-                    self.tile_m
-                )
+                tile_valid_rows = task_valid_rows[phase1_meta].to(Int32)
+                valid_rows = tile_valid_rows - m_half * Int32(self.tile_m)
                 if valid_rows > Int32(self.tile_m):
                     valid_rows = Int32(self.tile_m)
                 if valid_rows > Int32(0) and slot_idx >= Int32(0):
+                    exp_tiles = expert_tile_base[expert_idx + Int32(1)].to(
+                        Int32
+                    ) - expert_tile_base[expert_idx].to(Int32)
+                    weight_l2_policy = select_weight_l2_policy(
+                        (
+                            (exp_tiles == Int32(1))
+                            & (tile_valid_rows <= Int32(self.tile_m))
+                        ).to(Int32)
+                    )
                     self._run_task(
                         packed_a_u32,
                         scale_storage,
@@ -1448,6 +1494,7 @@ class Nvfp4MaterializedPhase1Kernel:
                         w_base_off,
                         sfb_base_off,
                         slab_bytes,
+                        weight_l2_policy,
                     )
                 task_slot += Int32(gdimz)
 
