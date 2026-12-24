@@ -391,7 +391,7 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
     )
     load_programs(runner)
     pks = program_keys(runner)
-    assert len(pks) == 1
+    assert len(pks) == 2
 
     cache_dir = (
         str(_b12x_compiler._cute_compile_cache_dir())
@@ -436,17 +436,17 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
                     sass_out = subprocess.check_output(
                         [cuobjdump, "--dump-sass", fb_file.name], text=True
                     )
-                ldg_before_acq = 0
+                prefetched_bytes_before_acq = 0
                 saw_acqbulk = False
                 for line in sass_out.splitlines():
                     if "ACQBULK" in line:
                         saw_acqbulk = True
                         break
                     if "LDG.E.NA" in line:
-                        ldg_before_acq += 1
+                        prefetched_bytes_before_acq += 32 if ".256" in line else 16
                 assert saw_acqbulk, "Expected ACQBULK (griddepcontrol.wait) in SASS"
-                assert ldg_before_acq >= 8, (
-                    f"Expected >=8 prefetched weight LDGs before ACQBULK, got {ldg_before_acq}"
+                assert prefetched_bytes_before_acq >= 128, (
+                    f"Expected >=128 prefetched weight bytes before ACQBULK, got {prefetched_bytes_before_acq}"
                 )
                 assert "MEMBAR" in sass_out, (
                     "Expected GPU-scope memory fence (MEMBAR) in SASS for cross-CTA arrival barriers"

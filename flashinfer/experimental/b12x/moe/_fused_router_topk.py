@@ -9,7 +9,9 @@ For decode, verify, and draft batches (``M <= 32``, ``H % 64 == 0``,
 
 1. Launches with SM120 PDL (``use_pdl=True``) and prefetches up to 2 K-chunks
    per warp of the immutable BF16 router weights directly into registers via
-   streaming ``ld.global.nc`` before ``griddepcontrol.wait``. On SM120 with
+   streaming ``ld.global.L1::no_allocate.L2::evict_first`` (256-bit on
+   32-byte-aligned weights, 128-bit fallback on 16-byte-aligned views) before
+   ``griddepcontrol.wait``. On SM120 with
    DSMEM clusters (``H=5120, E=384, split_k=4`` -> 96 CTAs in 24 4-CTA
    clusters, 10 warps/CTA, ``chunks_per_warp=2``), 100% of the 3.93 MB router
    weight matrix prefetches into registers over idle GDDR7 during the preceding
@@ -107,12 +109,38 @@ from ._fused_router_topk_tuning import (
 
 
 @dsl_user_op
-def _ld_global_nc_prefetch_v4_u32(addr: Int64, *, loc=None, ip=None):
-    """Side-effecting 128-bit streaming global load pinned ahead of griddepcontrol.wait."""
+def _ld_global_noalloc_evict_first_v8_b32_pinned(addr: Int64, *, loc=None, ip=None):
+    """Side-effecting 256-bit streaming global load with L1::no_allocate and L2::evict_first.
+
+    ``has_side_effects=True`` preserves instruction ordering across ``griddepcontrol.wait``
+    so Stage 1 prologue loads remain ahead of PDL synchronization and Stage 2 loads stay
+    after it.
+    """
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::no_allocate.L2::evict_first.v8.b32 "
+        "{$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_noalloc_evict_first_v4_u32_pinned(addr: Int64, *, loc=None, ip=None):
+    """Side-effecting 128-bit streaming global load with L1::no_allocate and L2::evict_first."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.L1::no_allocate.L2::256B.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; "
+        "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], p; }",
         "=r,=r,=r,=r,l",
         has_side_effects=True,
         is_align_stack=False,
@@ -516,6 +544,7 @@ class FusedRouterTopKKernel:
         bias_is_bf16: bool = False,
         use_pdl: bool = True,
         use_dsmem: bool = False,
+        w_aligned32: bool = True,
     ):
         self.hidden = int(hidden)
         self.experts = int(experts)
@@ -546,6 +575,7 @@ class FusedRouterTopKKernel:
                 f"split_k={self.split_k} must divide hidden//64={total_chunks}"
             )
         self.use_dsmem = bool(use_dsmem)
+        self.w_aligned32 = bool(w_aligned32)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -694,6 +724,14 @@ class FusedRouterTopKKernel:
                     )
                 acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
 
+    @cute.jit
+    def _load_w8(self, addr: Int64):
+        if cutlass.const_expr(self.w_aligned32):
+            return _ld_global_noalloc_evict_first_v8_b32_pinned(addr)
+        w0, w1, w2, w3 = _ld_global_noalloc_evict_first_v4_u32_pinned(addr)
+        w4, w5, w6, w7 = _ld_global_noalloc_evict_first_v4_u32_pinned(addr + Int64(16))
+        return (w0, w1, w2, w3, w4, w5, w6, w7)
+
     @cute.kernel
     def kernel(
         self,
@@ -732,30 +770,22 @@ class FusedRouterTopKKernel:
         w_row_bytes = Int64(self.hidden * 2)
         split_chunk_base = Int32(k_split) * Int32(self.chunks_per_split)
 
-        # Stage 1 (PDL overlap prologue): prefetch immutable BF16 router weights directly
-        # into registers over idle GDDR7 while preceding ClusterMhcAllReducePostYNorm runs.
+        # Stage 1 (PDL overlap prologue): stream immutable BF16 router weights directly
+        # into registers with L1::no_allocate + L2::evict_first while preceding producer runs.
         chunk0 = split_chunk_base + warp * Int32(self.chunks_per_warp)
         off0 = Int64(chunk0) * Int64(128) + Int64(quad * 32)
         pa0 = weight_base + Int64(row_a) * w_row_bytes + off0
         pb0 = weight_base + Int64(row_b) * w_row_bytes + off0
-        w0a0, w0a1, w0a2, w0a3 = _ld_global_nc_prefetch_v4_u32(pa0)
-        w0a4, w0a5, w0a6, w0a7 = _ld_global_nc_prefetch_v4_u32(pa0 + Int64(16))
-        w0b0, w0b1, w0b2, w0b3 = _ld_global_nc_prefetch_v4_u32(pb0)
-        w0b4, w0b5, w0b6, w0b7 = _ld_global_nc_prefetch_v4_u32(pb0 + Int64(16))
-        wa_p0 = (w0a0, w0a1, w0a2, w0a3, w0a4, w0a5, w0a6, w0a7)
-        wb_p0 = (w0b0, w0b1, w0b2, w0b3, w0b4, w0b5, w0b6, w0b7)
+        wa_p0 = self._load_w8(pa0)
+        wb_p0 = self._load_w8(pb0)
 
         if cutlass.const_expr(self.prefetch_chunks >= 2):
             chunk1 = chunk0 + Int32(1)
             off1 = Int64(chunk1) * Int64(128) + Int64(quad * 32)
             pa1 = weight_base + Int64(row_a) * w_row_bytes + off1
             pb1 = weight_base + Int64(row_b) * w_row_bytes + off1
-            w1a0, w1a1, w1a2, w1a3 = _ld_global_nc_prefetch_v4_u32(pa1)
-            w1a4, w1a5, w1a6, w1a7 = _ld_global_nc_prefetch_v4_u32(pa1 + Int64(16))
-            w1b0, w1b1, w1b2, w1b3 = _ld_global_nc_prefetch_v4_u32(pb1)
-            w1b4, w1b5, w1b6, w1b7 = _ld_global_nc_prefetch_v4_u32(pb1 + Int64(16))
-            wa_p1 = (w1a0, w1a1, w1a2, w1a3, w1a4, w1a5, w1a6, w1a7)
-            wb_p1 = (w1b0, w1b1, w1b2, w1b3, w1b4, w1b5, w1b6, w1b7)
+            wa_p1 = self._load_w8(pa1)
+            wb_p1 = self._load_w8(pb1)
 
         # Prefetch correction_bias / image_bias into L2 during PDL prologue (eliminates cold DRAM miss in final CTA).
         if cutlass.const_expr(self.has_correction_bias):
@@ -792,14 +822,12 @@ class FusedRouterTopKKernel:
                 off = Int64(chunk) * Int64(128) + Int64(quad * 32)
                 pa = weight_base + Int64(row_a) * w_row_bytes + off
                 pb = weight_base + Int64(row_b) * w_row_bytes + off
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+                wa = self._load_w8(pa)
+                wb = self._load_w8(pb)
                 self._mma_chunk_64(
                     acc,
-                    (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7),
-                    (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7),
+                    wa,
+                    wb,
                     x_base,
                     off,
                     group,
@@ -1350,10 +1378,7 @@ def _compile_fused_router_topk_cached(
 ):
     bias_is_bf16 = bias_dtype == torch.bfloat16
     bias_cute_dt = BFloat16 if bias_is_bf16 else Float32
-    kernel = FusedRouterTopKKernel(
-        hidden,
-        experts,
-        top_k,
+    kernel_kwargs = dict(
         max_rows=max_rows,
         split_k=eff_split_k,
         warps=eff_warps,
@@ -1366,23 +1391,37 @@ def _compile_fused_router_topk_cached(
         use_pdl=use_pdl,
         use_dsmem=eff_use_dsmem,
     )
-    logits_align = 16 if (experts % 4 == 0 and kernel.experts_per_lane % 4 == 0) else 4
-    fake = (
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=logits_align),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1),
-        make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        Float32(1.0),
-        Int32(1),
+    kernel = FusedRouterTopKKernel(
+        hidden, experts, top_k, w_aligned32=True, **kernel_kwargs
     )
+    kernel_a16 = FusedRouterTopKKernel(
+        hidden, experts, top_k, w_aligned32=False, **kernel_kwargs
+    )
+    logits_align = 16 if (experts % 4 == 0 and kernel.experts_per_lane % 4 == 0) else 4
+
+    def _fake_args(weight_align: int):
+        return (
+            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                BFloat16,
+                weight_align,
+                cute.AddressSpace.gmem,
+                assumed_align=weight_align,
+            ),
+            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=logits_align),
+            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(bias_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=1),
+            make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            Float32(1.0),
+            Int32(1),
+        )
+
     key = _fused_router_topk_compile_key(
         hidden=hidden,
         experts=experts,
@@ -1400,11 +1439,21 @@ def _compile_fused_router_topk_cached(
         use_dsmem=eff_use_dsmem,
     )
     with torch.cuda.device(ordinal):
-        raw = b12x_compile(
+        raw_a32 = b12x_compile(
             kernel,
-            *fake,
+            *_fake_args(32),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 9, key),
+            compile_spec=KernelCompileSpec.from_key(
+                "moe.fused_router_topk", 10, (key, "a32")
+            ),
+        )
+        raw_a16 = b12x_compile(
+            kernel_a16,
+            *_fake_args(16),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "moe.fused_router_topk", 10, (key, "a16")
+            ),
         )
 
     def _validate_tensor(
@@ -1568,17 +1617,19 @@ def _compile_fused_router_topk_cached(
         rl_t = router_logits
         stream_int = cuda_stream_to_int(stream)
         cs = cuda_stream_from_int_or_current(stream_int)
+        w_ptr_int = weight.data_ptr()
+        use_a32 = (w_ptr_int & 31) == 0
         run_compiled(
-            raw,
+            raw_a32 if use_a32 else raw_a16,
             (
                 make_ptr(
                     BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
                 ),
                 make_ptr(
                     BFloat16,
-                    weight.data_ptr(),
+                    w_ptr_int,
                     cute.AddressSpace.gmem,
-                    assumed_align=16,
+                    assumed_align=32 if use_a32 else 16,
                 ),
                 make_ptr(
                     Float32,
@@ -1642,7 +1693,7 @@ def _compile_fused_router_topk_cached(
     run.n_blocks = kernel.n_blocks
     run.total_ctas = kernel.total_ctas
     run.use_dsmem = eff_use_dsmem
-    return attach_programs(run, raw)
+    return attach_programs(run, raw_a32, raw_a16)
 
 
 def _resolve_eff_warps(
