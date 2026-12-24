@@ -29,6 +29,8 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
+    create_l2_evict_first_policy,
     cp_async_u32_shared_global,
     get_ptr_as_int64,
     ld_shared_v2_u32,
@@ -238,6 +240,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         owned_chunks = (self.owned_n // 16) * (2 * bits)
         transfers = k16_rows * owned_chunks
         limit = Int64(tr_u32.shape[0]) - Int64(4)
+        evict_first = create_l2_evict_first_policy()
         for i in cutlass.range_constexpr((transfers + tcnt - 1) // tcnt):
             idx = tidx + Int32(i * tcnt)
             if idx < Int32(transfers):
@@ -252,16 +255,18 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 if cutlass.const_expr(self.p8_exact_staging):
                     # Opt-in only after host validation of the complete
                     # E288/H4096/I512 TP4 stream extent and N128 ownership.
-                    cp_async4_shared_global(
+                    cp_async4_shared_global_l2hint(
                         smem_base
                         + (k16_local * Int32(full_chunks) + chunk) * Int32(16),
                         get_ptr_as_int64(tr_u32, src),
+                        evict_first,
                     )
                 elif src >= Int64(0) and src <= limit:
-                    cp_async4_shared_global(
+                    cp_async4_shared_global_l2hint(
                         smem_base
                         + (k16_local * Int32(full_chunks) + chunk) * Int32(16),
                         get_ptr_as_int64(tr_u32, src),
+                        evict_first,
                     )
 
     @cute.jit
@@ -277,6 +282,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         # Each owned N8 needs eight u32 scale words. The K128 word remains
         # intact: the consumer still selects its original K32 byte.
         owned_vectors = self.owned_n // 4
+        evict_first = create_l2_evict_first_policy()
         for i in cutlass.range_constexpr(
             (owned_vectors + self.threads_per_cta - 1) // self.threads_per_cta
         ):
@@ -288,9 +294,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     + Int64(packed_half * Int32(128))
                     + Int64(vector * Int32(4))
                 )
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     dst_base + vector * Int32(16),
                     get_ptr_as_int64(scales, src_word),
+                    evict_first,
                 )
 
     @cute.jit

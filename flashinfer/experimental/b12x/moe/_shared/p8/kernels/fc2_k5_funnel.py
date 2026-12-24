@@ -22,6 +22,7 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
     create_l2_evict_first_policy,
     get_ptr_as_int64,
@@ -777,9 +778,10 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
                         src_word = sfb_word_base + Int64(
                             (packed_half << Int32(7)) + (tid << Int32(2))
                         )
-                        cp_async4_shared_global(
+                        cp_async4_shared_global_l2hint(
                             sfb_base + (tid << Int32(4)),
                             get_ptr_as_int64(down_sfb_rp, src_word),
+                            create_l2_evict_first_policy(),
                         )
 
     @cute.jit
