@@ -40,7 +40,7 @@ from ._tuning import (
 _PREFILL_ID = "attention.paged_nvfp4.prefill"
 _MERGE_ID = "attention.paged_nvfp4.split_merge"
 _MSA_UNION_ID = "attention.paged_nvfp4.msa_union"
-_COMPILE_VERSION = 12
+_COMPILE_VERSION = 13
 
 _MSA_UNION_OPERANDS = (
     ("q2k_indices", 3, cutlass.Int32, 4),

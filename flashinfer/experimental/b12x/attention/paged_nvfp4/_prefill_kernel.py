@@ -23,7 +23,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32, const_expr
+from cutlass import Boolean, Uint64, Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -32,6 +32,8 @@ from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u32,
+    create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
     ldmatrix_m8n8x4_b16,
@@ -196,6 +198,57 @@ def _bf16x2_dot_f32(a: Uint32, b: Uint32) -> Float32:
     return a0 * b0 + a1 * b1
 
 
+@dsl_user_op
+def _selp_l2_policy(
+    pred: Boolean, if_true: Uint64, if_false: Uint64, *, loc=None, ip=None
+) -> Uint64:
+    """Select between two L2 cache-policy descriptors without branching."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Int32(pred).ir_value(loc=loc, ip=ip),
+                Uint64(if_true).ir_value(loc=loc, ip=ip),
+                Uint64(if_false).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred p; setp.ne.s32 p, $1, 0; selp.u64 $0, $2, $3, p; }",
+            "=l,r,l,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_hint_v4_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits read-only with dynamic L2::cache_hint."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
 @cute.jit
 def _run_e4m3_dequant_producer_half(
     lane: Int32,
@@ -221,6 +274,8 @@ def _run_e4m3_dequant_producer_half(
     mUnionBlocks: cute.Tensor | None = None,
     q_tile_idx: Int32 = Int32(0),
     msa_block_sparse: cutlass.Constexpr = False,
+    allow_stream_kv: cutlass.Constexpr = False,
+    stream_kv: Boolean = Boolean(False),
 ):
     """Load 16x128 NVFP4 elements across 1 warp (2 lanes/row = 64 cols/lane), dequant to E4M3 SMEM."""
     mCacheFlat = cute.flatten(mCache)
@@ -262,6 +317,13 @@ def _run_e4m3_dequant_producer_half(
     chunk_base = half * Int32(4)
 
     pt_width = mPageTable.shape[1]
+    kv_policy = Uint64(0)
+    if cutlass.const_expr(allow_stream_kv):
+        kv_policy = _selp_l2_policy(
+            stream_kv,
+            create_l2_evict_first_policy(),
+            create_l2_evict_normal_policy(),
+        )
     t = Int32(0)
     while t < ntiles:
         buf = t % Int32(num_stages)
@@ -302,8 +364,16 @@ def _run_e4m3_dequant_producer_half(
             d_off = page_idx * d_s0 + slot * d_s1 + d_h_off + d_col_off
             s_off = page_idx * s_s0 + slot * s_s1 + s_h_off + s_col_off
             sf = ld_global_nc_u32(s_base_ptr + s_off)
-            w0, w1, w2, w3 = ld_global_nc_v4_u32(d_base_ptr + d_off)
-            w4, w5, w6, w7 = ld_global_nc_v4_u32(d_base_ptr + d_off + Int64(16))
+            if cutlass.const_expr(allow_stream_kv):
+                w0, w1, w2, w3 = _ld_global_nc_l2_hint_v4_u32(
+                    d_base_ptr + d_off, kv_policy
+                )
+                w4, w5, w6, w7 = _ld_global_nc_l2_hint_v4_u32(
+                    d_base_ptr + d_off + Int64(16), kv_policy
+                )
+            else:
+                w0, w1, w2, w3 = ld_global_nc_v4_u32(d_base_ptr + d_off)
+                w4, w5, w6, w7 = ld_global_nc_v4_u32(d_base_ptr + d_off + Int64(16))
             words = (w0, w1, w2, w3, w4, w5, w6, w7)
             for c in cutlass.range_constexpr(4):
                 sf_h2 = _extract_e4m3_broadcast(sf, c, "f16x2")
@@ -1192,6 +1262,15 @@ class PagedNVFP4PrefillKernel:
         payload_base_addr = shared_ptr_to_u32(payload_u8.iterator)
         chunk_start = tile_begin * Int32(STAGE)
 
+        allow_stream_kv = const_expr(
+            self.head_groups_per_kv == 1 and self.vo_tiles == 1
+        )
+        stream_kv = (
+            qo_len <= Int32(self.q_tokens_per_cta)
+            if const_expr(allow_stream_kv)
+            else Boolean(False)
+        )
+
         if warp >= Int32(NQW) and warp < Int32(NQW + self.k_warps):
             _run_e4m3_dequant_producer_half(
                 lane,
@@ -1217,6 +1296,8 @@ class PagedNVFP4PrefillKernel:
                 mUnionBlocks,
                 q_tile_idx,
                 self.msa_block_sparse,
+                allow_stream_kv,
+                stream_kv,
             )
         elif warp >= Int32(NQW + self.k_warps):
             _run_e4m3_dequant_producer_half(
@@ -1243,6 +1324,8 @@ class PagedNVFP4PrefillKernel:
                 mUnionBlocks,
                 q_tile_idx,
                 self.msa_block_sparse,
+                allow_stream_kv,
+                stream_kv,
             )
         else:
             lane_group = lane // Int32(4)
