@@ -1548,7 +1548,7 @@ def _validate_config(query, config, device):
                 or config.split_k not in (1, 2, 4, 8, 16)
                 or config.split_k > kb_total
                 or type(config.mma_warps) is not int
-                or config.mma_warps not in (1, 2, 3, 4, 7, 8, 16)
+                or not (1 <= config.mma_warps <= 16)
                 or (config.tile_n // 16)
                 * effective_prq_warps(
                     query.padded_in_features, config.split_k, config.mma_warps
@@ -2040,6 +2040,7 @@ def _tuning_parameters(query, device):
         tc_active_k = query.padded_in_features
     q8_tc_splits = q8_0_a16_tc_gemv_splits(query, device=device) if q8_tc_gemv else ()
     prq_tc_choices = set()
+    prq_default_tc_choices = set()
     prq_warp_values = [None]
     if prq_tc_gemv:
         if nrv2_tc_gemv:
@@ -2056,35 +2057,49 @@ def _tuning_parameters(query, device):
             prq_splits_fn = nrv3_a16_tc_gemv_splits
 
         kb_total = query.padded_in_features // 256
-        if query.num_tokens <= 8:
-            for sk in prq_splits_fn(query, 16, device=device):
-                warps_cands = [4, 8]
-                if (
-                    query.num_tokens == 1
-                    and sk == 1
-                    and kb_total == 16
-                    and query.out_features >= 4096
-                ):
-                    warps_cands.append(16)
-                for w in warps_cands:
-                    ew = effective_prq_warps(query.padded_in_features, sk, w)
-                    prq_tc_choices.add((16, sk, ew))
-        else:
-            if query.out_features % 32 == 0:
-                for sk in prq_splits_fn(query, 32, device=device):
-                    w_list = (3,) if (kb_total % 3 == 0 and kb_total % 4 != 0) else (4,)
-                    for w in w_list:
-                        ew = effective_prq_warps(query.padded_in_features, sk, w)
-                        prq_tc_choices.add((32, sk, ew))
-                if query.out_features % 64 == 0:
-                    for sk in prq_splits_fn(query, 64, device=device):
-                        ew = effective_prq_warps(query.padded_in_features, sk, 2)
-                        prq_tc_choices.add((64, sk, ew))
+        for sk in prq_splits_fn(query, 16, device=device):
+            max_chunks = (kb_total + sk - 1) // sk
+            audit_w16 = [2, 4, 8]
+            if max_chunks >= 16:
+                audit_w16.append(16)
+            for w in audit_w16:
+                ew = effective_prq_warps(query.padded_in_features, sk, w)
+                prq_tc_choices.add((16, sk, ew))
+            if query.num_tokens <= 8:
+                def_w16 = [4, 8]
+                if sk == 1 and kb_total >= 16 and query.out_features >= 4096:
+                    def_w16.append(16)
+            elif query.out_features % 32 != 0:
+                def_w16 = [2, 4, 8]
             else:
-                for sk in prq_splits_fn(query, 16, device=device):
+                def_w16 = [4, 8]
+            for w in def_w16:
+                ew = effective_prq_warps(query.padded_in_features, sk, w)
+                prq_default_tc_choices.add((16, sk, ew))
+        if query.out_features % 32 == 0:
+            for sk in prq_splits_fn(query, 32, device=device):
+                for w in (2, 3, 4, 8):
+                    ew = effective_prq_warps(query.padded_in_features, sk, w)
+                    if 2 * ew <= 16:
+                        prq_tc_choices.add((32, sk, ew))
+                if query.num_tokens > 8:
+                    def_w32 = (
+                        (3, 4, 8)
+                        if (kb_total % 3 == 0 and kb_total % 4 != 0)
+                        else (4, 8)
+                    )
+                    for w in def_w32:
+                        ew = effective_prq_warps(query.padded_in_features, sk, w)
+                        if 2 * ew <= 16:
+                            prq_default_tc_choices.add((32, sk, ew))
+            if query.out_features % 64 == 0:
+                for sk in prq_splits_fn(query, 64, device=device):
                     for w in (2, 4):
                         ew = effective_prq_warps(query.padded_in_features, sk, w)
-                        prq_tc_choices.add((16, sk, ew))
+                        if 4 * ew <= 16:
+                            prq_tc_choices.add((64, sk, ew))
+                            if query.num_tokens > 8:
+                                prq_default_tc_choices.add((64, sk, ew))
         for _, _, ew in sorted(prq_tc_choices):
             if ew not in prq_warp_values:
                 prq_warp_values.append(ew)
@@ -2700,6 +2715,19 @@ def _tuning_parameters(query, device):
     def compact_tc_gemv_evict_ck128(parameters):
         return parameters["tc_gemv_evict_ck128"] is None
 
+    def compact_prq_tc_gemv(parameters):
+        if not (
+            prq_tc_gemv
+            and parameters["mode"] == "a16"
+            and parameters["a16_backend"] == "tc_gemv"
+        ):
+            return True
+        return (
+            parameters["tile_n"],
+            parameters["split_k"],
+            parameters["mma_warps"],
+        ) in prq_default_tc_choices
+
     dsmem_knob_eligible = (
         (mxfp8_tc_gemv or nvfp4_tc_gemv)
         and sm120_plus
@@ -2767,6 +2795,7 @@ def _tuning_parameters(query, device):
         compact_tc_gemv_schedule,
         compact_tc_gemv_dsmem,
         compact_tc_gemv_evict_ck128,
+        compact_prq_tc_gemv,
     )
     from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
 
@@ -3103,7 +3132,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=88,
+    candidate_contract_version=89,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

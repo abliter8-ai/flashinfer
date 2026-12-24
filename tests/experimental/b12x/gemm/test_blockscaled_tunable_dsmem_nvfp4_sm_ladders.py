@@ -89,7 +89,7 @@ def _hashable(value):
 
 def test_schema_and_contract_versions_and_backward_compat_decode() -> None:
     assert TUNING.config_schema_version == 30
-    assert TUNING.candidate_contract_version == 88
+    assert TUNING.candidate_contract_version == 89
 
     legacy_payload = {
         "mode": "a16",
