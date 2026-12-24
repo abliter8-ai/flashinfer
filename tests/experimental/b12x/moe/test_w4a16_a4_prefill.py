@@ -4051,3 +4051,177 @@ def test_a4_prefill_discard_input_multi_replay_cuda_graph(
         assert rel < 4e-3, rel
     finally:
         graph.reset()
+
+
+def test_a4_prefill_situ_validation_guards():
+    """CPU-only validation checks for SiTU support, rejection guards, and FC2 cache sharing."""
+    from b12x.moe._shared.kernels.activations import (
+        SITU_DEFAULT_BETA,
+        SITU_DEFAULT_LINEAR_BETA,
+    )
+    from b12x.moe._shared.kernels.w4a16.prefill_a4_config import a4_prefill_supported
+
+    assert SITU_DEFAULT_BETA == 4.0
+    assert SITU_DEFAULT_LINEAR_BETA == 25.0
+
+    common = dict(
+        prepared_layout="packed",
+        scale_format="e4m3_k16",
+        dtype=torch.bfloat16,
+        hidden_size=4608,
+        intermediate_size=576,
+    )
+    assert a4_prefill_supported(activation="silu", swiglu_limit=None, **common) is True
+    assert a4_prefill_supported(activation="silu", swiglu_limit=7.0, **common) is True
+    assert a4_prefill_supported(activation="situ", swiglu_limit=None, **common) is True
+    assert a4_prefill_supported(activation="situ", swiglu_limit=7.0, **common) is False
+    assert (
+        a4_prefill_supported(activation="geglu", swiglu_limit=None, **common) is False
+    )
+    assert (
+        a4_prefill_supported(activation="relu2", swiglu_limit=None, **common) is False
+    )
+
+    pytest.importorskip("cutlass")
+    pytest.importorskip("cuda.bindings.driver")
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import A4PackedPrefillGemm
+
+    gemm_kw = dict(hidden_size=512, intermediate_size=256, top_k=2)
+    fc1_silu = A4PackedPrefillGemm(phase="fc1", activation="silu", **gemm_kw)
+    fc1_situ = A4PackedPrefillGemm(phase="fc1", activation="situ", **gemm_kw)
+    fc2_silu = A4PackedPrefillGemm(phase="fc2", activation="silu", **gemm_kw)
+    fc2_situ = A4PackedPrefillGemm(phase="fc2", activation="situ", **gemm_kw)
+    assert fc1_silu.__cache_key__ != fc1_situ.__cache_key__
+    assert fc2_silu.__cache_key__ == fc2_situ.__cache_key__
+
+    with pytest.raises(ValueError, match="supports 'silu' or 'situ'"):
+        A4PackedPrefillGemm(phase="fc1", activation="geglu", **gemm_kw)
+    with pytest.raises(ValueError, match="supports 'silu' or 'situ'"):
+        A4PackedPrefillGemm(phase="fc2", activation="geglu", **gemm_kw)
+    with pytest.raises(ValueError, match="invalid for situ"):
+        A4PackedPrefillGemm(phase="fc1", activation="situ", swiglu_limit=7.0, **gemm_kw)
+    with pytest.raises(ValueError, match="invalid for situ"):
+        A4PackedPrefillGemm(
+            phase="fc1",
+            activation="situ",
+            swiglu_clamp_after_silu=True,
+            **gemm_kw,
+        )
+
+
+def _emulate_situ(case, x, ids, wts, a1g, a2g, terms=1):
+    beta = 4.0
+    linear_beta = 25.0
+    H_dim = x.shape[-1]
+    TOPK_dim = ids.shape[-1]
+    I_dim = case["plan"].geometry.intermediate_size
+    tokens = x.shape[0]
+    flat = ids.flatten().long()
+    xq = _qdq(x.float(), a1g.amin().reshape(1), terms).double()
+    y = torch.zeros(tokens * TOPK_dim, H_dim, device=x.device, dtype=torch.float64)
+    for e in torch.unique(flat).tolist():
+        r = (flat == e).nonzero().flatten()
+        w13 = _dequant_weight(case["w13"][e], case["s13_log"][e], case["g13"][e])
+        gate = (xq[r // TOPK_dim] @ w13[I_dim:].T).float().to(torch.bfloat16).float()
+        up = (xq[r // TOPK_dim] @ w13[:I_dim].T).float().to(torch.bfloat16).float()
+        situ_gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+        situ_up = linear_beta * torch.tanh(up / linear_beta)
+        act = (situ_gate * situ_up).to(torch.bfloat16).float()
+        act = _qdq(act, a2g[e].reshape(1), terms).double()
+        w2 = _dequant_weight(case["w2"][e], case["s2_log"][e], case["g2"][e])
+        y[r] = (act @ w2.T).float().to(torch.bfloat16).double()
+    return (
+        y.view(tokens, TOPK_dim, H_dim) * wts.double().view(tokens, TOPK_dim, 1)
+    ).sum(dim=1)
+
+
+@pytest.mark.parametrize("intermediate_size", (256, 576))
+@pytest.mark.parametrize("csf", (False, True))
+@pytest.mark.parametrize("fast_math", (False, True))
+def test_situ_a4_prefill_matches_emulation_and_replays(
+    intermediate_size, csf, fast_math, monkeypatch
+):
+    device = require_b12x()
+    from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
+    from b12x.moe import fused_moe as moe
+
+    case = _make_case(
+        73 + intermediate_size,
+        hidden_size=512,
+        intermediate_size=intermediate_size,
+        num_experts=8,
+        top_k=2,
+    )
+    case["plan"] = moe.plan_weights(
+        source=case["plan"].source,
+        activation=moe.ActivationSpec(
+            mode="a16",
+            nonlinearity="situ",
+            io_dtype=torch.bfloat16,
+            a4_prefill=True,
+        ),
+        geometry=case["plan"].geometry,
+    )
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g, csf=csf)
+    tokens = 256
+    x, ids, wts = _inputs(tokens, 81, hidden_size=512, num_experts=8, top_k=2)
+
+    plan_a4 = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=2),
+        invocation={"a4_prefill": True, "fast_math": fast_math},
+    )
+    plan_a16 = moe.plan_execution(
+        experts=experts,
+        capacity=moe.ExecutionCapacity(max_tokens=tokens, top_k=2),
+        invocation={"a4_prefill": False, "fast_math": fast_math},
+    )
+    sc_a4 = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=device)
+        for s in plan_a4.scratch_specs()
+    )
+    sc_a16 = tuple(
+        torch.empty(s.shape, dtype=s.dtype, device=device)
+        for s in plan_a16.scratch_specs()
+    )
+    out_a4 = torch.empty_like(x)
+    out_a16 = torch.empty_like(x)
+    b_a4 = _bind(plan_a4, x, ids, wts, out_a4, sc_a4, a4_prefill=True)
+    b_a16 = _bind(plan_a16, x, ids, wts, out_a16, sc_a16, a4_prefill=False)
+    assert b_a4.a4_prefill_launches is not None
+    assert b_a4.a4_prefill_launches.csf_inline_scales is csf
+    assert b_a16.a4_prefill_launches is None
+
+    if csf:
+
+        def _reject_decode(*args, **kwargs):
+            raise AssertionError(
+                "Inline CSF SiTU A4 prefill must not invoke CSF scale expansion"
+            )
+
+        monkeypatch.setattr(Nvfp4CsfDecoder, "decode", _reject_decode)
+
+    moe.run(binding=b_a4)
+    torch.cuda.synchronize()
+    expected = _emulate_situ(case, x, ids, wts, a1g, a2g, 1)
+    rel_l2 = ((out_a4.double() - expected).norm() / expected.norm()).item()
+    assert rel_l2 < 6e-3, f"situ A4 prefill rel_l2={rel_l2}"
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            moe.run(binding=b_a4)
+        out_a4.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        rel_l2_g = ((out_a4.double() - expected).norm() / expected.norm()).item()
+        assert rel_l2_g < 6e-3, f"situ A4 graph replay rel_l2={rel_l2_g}"
+    finally:
+        graph.reset()
+
+    if csf:
+        monkeypatch.undo()
+    moe.run(binding=b_a16)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_a16).all() and torch.count_nonzero(out_a16)

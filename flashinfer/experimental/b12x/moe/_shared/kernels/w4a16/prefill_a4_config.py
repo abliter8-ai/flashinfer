@@ -9,6 +9,8 @@ from __future__ import annotations
 import math
 import os
 
+from b12x.moe._shared.kernels.activations import SITU
+
 DEFAULT_MAX_SHARED_MEM = 101_376
 BLOCK_M = 128
 TILE_K = 64
@@ -140,7 +142,6 @@ def a4_prefill_supported(
     prepared_layout: str,
     scale_format: str,
     activation: str,
-    is_gated: bool,
     swiglu_limit: float | None,
     dtype,
     hidden_size: int,
@@ -150,13 +151,14 @@ def a4_prefill_supported(
     return (
         prepared_layout == "packed"
         and scale_format == "e4m3_k16"
-        and activation == "silu"
-        and bool(is_gated)
+        and activation in ("silu", SITU)
         and dtype_name == "bfloat16"
         and (
             swiglu_limit is None
             or (
-                isinstance(swiglu_limit, (int, float))
+                activation != SITU
+                and isinstance(swiglu_limit, (int, float))
+                and not isinstance(swiglu_limit, bool)
                 and math.isfinite(swiglu_limit)
                 and swiglu_limit > 0
             )

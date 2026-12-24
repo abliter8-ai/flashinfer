@@ -656,7 +656,6 @@ def _declared_query_supports_prequant_a4(query, tokens: int) -> bool:
         prepared_layout=query.w4a16_weight_layout,
         scale_format=query.w4a16_scale_format,
         activation=query.activation,
-        is_gated=query.activation == "silu",
         swiglu_limit=_decode_scalar(query.swiglu_limit),
         dtype=query.io_dtype,
         hidden_size=int(query.hidden_size),

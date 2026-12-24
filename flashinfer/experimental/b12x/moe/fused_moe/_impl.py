@@ -6247,7 +6247,6 @@ def _plan_core_workspace(
                 prepared_layout=weight_layout,
                 scale_format=scale_format,
                 activation=activation,
-                is_gated=activation == "silu",
                 swiglu_limit=swiglu_limit,
                 dtype=dtype,
                 hidden_size=int(k),

@@ -25,10 +25,10 @@ is the minimum across experts. Intermediate scales remain per expert. Ordinary
 A4 weight preparation retains its per-expert scales.
 
 Supported weights use packed ModelOpt NVFP4 with ordinary or compressed
-NVFP4-CSF block scales, BF16 input/output, SiLU gating, hidden size divisible
+NVFP4-CSF block scales, BF16 input/output, SiLU or SiTU gating, hidden size divisible
 by 256, and intermediate size divisible by 64. FC1 masks the unused half of
 a final 128-channel intermediate tile and reads gate/up scale halves from
-native packed scale storage. A positive `swiglu_limit` uses
+native packed scale storage. For SiLU, a positive `swiglu_limit` uses
 the W4A16 activation contract: clamp the BF16 GEMM gate above the limit and the
 up input to the symmetric interval, round SiLU and up to BF16, multiply, then
 round the intermediate to BF16 before quantization. Expert maps, input router

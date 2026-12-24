@@ -768,13 +768,19 @@ def _w4a16_a4_prefill_active(query) -> bool:
         "w4a16_a4_prefill_enabled", False
     ):
         return False
-    return (
-        query.w4a16_weight_layout == "packed"
-        and query.w4a16_scale_format == "e4m3_k16"
-        and query.activation == "silu"
-        and query.io_dtype == "bfloat16"
-        and query.hidden_size % 256 == 0
-        and query.intermediate_size % 64 == 0
+    from b12x.moe._shared.kernels.w4a16.prefill_a4_config import a4_prefill_supported
+
+    swiglu_limit = {"+inf": float("inf"), "-inf": float("-inf")}.get(
+        query.swiglu_limit, query.swiglu_limit
+    )
+    return a4_prefill_supported(
+        prepared_layout=query.w4a16_weight_layout,
+        scale_format=query.w4a16_scale_format,
+        activation=query.activation,
+        swiglu_limit=swiglu_limit,
+        dtype=query.io_dtype,
+        hidden_size=int(query.hidden_size),
+        intermediate_size=int(query.intermediate_size),
     )
 
 

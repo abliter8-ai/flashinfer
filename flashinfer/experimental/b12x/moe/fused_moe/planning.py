@@ -619,7 +619,6 @@ def plan_weights(
                 prepared_layout=raw_plan.w4a16_weight_layout,
                 scale_format=raw_plan.w4a16_scale_format,
                 activation=activation.nonlinearity,
-                is_gated=activation.nonlinearity == "silu",
                 swiglu_limit=activation.swiglu_limit,
                 dtype=activation.io_dtype,
                 hidden_size=geometry.hidden_size,
@@ -627,7 +626,7 @@ def plan_weights(
             )
         ):
             raise ValueError(
-                "A4 prefill requires compatible packed NVFP4 BF16 SwiGLU weights"
+                "A4 prefill requires compatible packed NVFP4 BF16 SiLU or SiTU weights"
             )
 
     return WeightPlan(
@@ -847,7 +846,6 @@ def _prepare_weights(
                 prepared_layout=plan._impl.w4a16_weight_layout or "packed",
                 scale_format=plan._impl.w4a16_scale_format or "e4m3_k16",
                 activation=plan.activation.nonlinearity,
-                is_gated=plan.activation.nonlinearity == "silu",
                 swiglu_limit=plan.activation.swiglu_limit,
                 dtype=plan.activation.io_dtype,
                 hidden_size=plan.geometry.hidden_size,
