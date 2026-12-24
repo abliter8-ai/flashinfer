@@ -70,6 +70,24 @@ def env_glm_h8_native_enabled() -> bool:
     return raw is None or raw.strip().lower() not in {"0", "false", "off", "no"}
 
 
+def _max_one_wave_num_splits(
+    *, num_chunks: int, per_token_head: int, sm_count: int
+) -> int:
+    """Return the largest achievable split count whose CTAs fit in one SM wave."""
+    num_chunks = max(int(num_chunks), 1)
+    per_token_head = max(int(per_token_head), 1)
+    sm_count = max(int(sm_count), 1)
+    max_splits = sm_count // per_token_head
+    if max_splits <= 1:
+        return 1
+    best = 1
+    for cpb in range(1, num_chunks + 1):
+        eff = (num_chunks + cpb - 1) // cpb
+        if eff <= max_splits and eff > best:
+            best = eff
+    return best
+
+
 def dsv4_h16_auto(
     *,
     rows: int,
@@ -79,15 +97,21 @@ def dsv4_h16_auto(
     sm_count: int | None = None,
 ) -> bool:
     h8_ctas = rows * (heads // 8) * max(1, int(h8_num_splits))
-    if sm_count is not None and sm_count <= 64:
+    if sm_count is not None and 0 < sm_count <= 64:
         if num_chunks >= 128:
             return True
         if rows >= 8 and num_chunks > 2:
             return True
-        if heads == 32 and sm_count == 48:
-            if num_chunks == 2 and 13 <= rows <= 15:
+        if heads == 32:
+            h8_one_wave_ctas = rows * (heads // 8)
+            h16_one_wave_ctas = rows * (heads // 16)
+            if (
+                num_chunks == 2
+                and h8_one_wave_ctas > sm_count
+                and h16_one_wave_ctas <= sm_count
+            ):
                 return True
-            if num_chunks == 10 and h8_ctas > 2 * sm_count:
+            if 8 <= num_chunks <= 12 and h8_ctas > 2 * sm_count:
                 return True
     if num_chunks >= DSV4_H16_MIN_BW_CHUNKS and rows >= DSV4_H16_MIN_BW_ROWS:
         return True
@@ -108,13 +132,25 @@ def dsv4_spark_short_gather_num_splits(
     sm_count: int | None,
     native_dsv4_h16: bool,
 ) -> int | None:
-    """Return measured 48-SM Spark split overrides for DSV4 TP2 short gathers."""
-    if not native_dsv4_h16 or heads != 32 or sm_count is None or sm_count != 48:
+    """Return single-wave split counts for DSV4 TP2 short gathers on <=64-SM GPUs."""
+    if (
+        not native_dsv4_h16
+        or heads != 32
+        or sm_count is None
+        or not (0 < sm_count <= 64)
+    ):
         return None
-    if num_chunks == 2 and 13 <= rows <= 15:
+    h16_per_token_head = rows * (heads // 16)
+    if h16_per_token_head <= 0 or h16_per_token_head > sm_count:
+        return None
+    if num_chunks == 2 and rows * (heads // 8) > sm_count:
         return 1
-    if num_chunks == 10:
-        return {7: 2, 13: 4, 14: 3}.get(rows)
+    if 4 <= num_chunks <= 12:
+        return _max_one_wave_num_splits(
+            num_chunks=num_chunks,
+            per_token_head=h16_per_token_head,
+            sm_count=sm_count,
+        )
     return None
 
 
