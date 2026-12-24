@@ -3804,7 +3804,7 @@ def _w4a8_asym_csf_phase2_core_eligible(
     if (
         quant_mode != "w4a8_mx"
         or source_format != "fp4_e8m0_k32"
-        or activation not in ("silu", SITU)
+        or activation not in ("silu", SITU, "clamped_relu2")
         or tile_m is None
         or int(tile_m) not in {16, 32, 64, 128}
     ):
@@ -4992,7 +4992,11 @@ def _heuristic_moe_decode_config(
         and query.output_layout == "token"
         and (
             query.num_tokens < 4096
-            or (capability == (12, 0) and query.csf_inline_scales)
+            or (
+                capability == (12, 0)
+                and query.csf_inline_scales
+                and query.activation != CLAMPED_RELU2
+            )
         )
         and _dynamic_external_route_plan_supported(
             quant_mode=query.quant_mode,

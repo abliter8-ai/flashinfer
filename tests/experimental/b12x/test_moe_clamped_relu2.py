@@ -434,11 +434,20 @@ def test_plan_weights_clamped_relu2_fails_closed_on_unsupported_backends():
                 geometry=geom,
             )
 
+    accepted_csf = fm.plan_weights(
+        source=fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32),
+        activation=a8_act,
+        geometry=geom,
+        constraints=fm.WeightPlanConstraints(scale_compression="csf"),
+    )
+    assert accepted_csf.scale_compression == "csf"
+
+    unaligned_geom = fm.MoEGeometry(num_experts=16, hidden_size=768, intermediate_size=1088)
     with pytest.raises(ValueError, match="CSF scale compression"):
         fm.plan_weights(
             source=fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32),
             activation=a8_act,
-            geometry=geom,
+            geometry=unaligned_geom,
             constraints=fm.WeightPlanConstraints(scale_compression="csf"),
         )
 
@@ -2327,3 +2336,279 @@ def test_cpu_dynamic_packed_input_shapes_ungated_n64():
     )
     assert gated_packed[1] == token_capacity
     assert gated_scale[0] == token_capacity
+
+
+def test_cpu_clamped_relu2_csf_inline_phase2_eligibility_and_sm121_threshold():
+    """Verify clamped_relu2 Phase-2 inline CSF eligibility, SM121 M>=24 threshold, and ungated sections=1."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from b12x.moe.fused_moe._impl import _w4a8_asym_csf_phase2_core_eligible
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        MoeDecodeQuery,
+        _csf_default_config,
+    )
+    from b12x.preparation import FrozenMapping
+
+    for tile_m in (16, 32, 64, 128):
+        assert _w4a8_asym_csf_phase2_core_eligible(
+            quant_mode="w4a8_mx",
+            source_format="fp4_e8m0_k32",
+            activation=CLAMPED_RELU2,
+            tile_m=tile_m,
+            hidden_size=1536,
+            intermediate_size=2816,
+        )
+    assert not _w4a8_asym_csf_phase2_core_eligible(
+        quant_mode="w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        activation=CLAMPED_RELU2,
+        tile_m=16,
+        hidden_size=1408,  # not divisible by 256
+        intermediate_size=2816,
+    )
+    assert not _w4a8_asym_csf_phase2_core_eligible(
+        quant_mode="w4a8_mx",
+        source_format="fp4_e8m0_k32",
+        activation=CLAMPED_RELU2,
+        tile_m=16,
+        hidden_size=1536,
+        intermediate_size=2848,  # not divisible by 64
+    )
+
+    sm120 = SimpleNamespace(compute_capability=(12, 0), sm_count=188)
+    sm121 = SimpleNamespace(compute_capability=(12, 1))
+    base_cfg = MoeDecodeConfig(
+        backend="dynamic",
+        dynamic_tile_m=16,
+        dynamic_route_mode="grouped",
+        route_planner="internal",
+        max_active_clusters=None,
+    )
+
+    def _make_query(num_tokens: int) -> MoeDecodeQuery:
+        return MoeDecodeQuery(
+            quant_mode="w4a8_mx",
+            quant_modes=("w4a8_mx",),
+            source_format="fp4_e8m0_k32",
+            activation=CLAMPED_RELU2,
+            io_dtype="bfloat16",
+            num_experts=512,
+            hidden_size=1536,
+            intermediate_size=2816,
+            top_k=10,
+            num_tokens=num_tokens,
+            routed_rows=num_tokens * 10,
+            route_num_experts=None,
+            route_logits_dtype=None,
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            deterministic_output=False,
+            swiglu_limit=None,
+            swiglu_alpha=1.0,
+            swiglu_beta=0.0,
+            w13_layout="w13",
+            weight_layouts=("qmma_repacked",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            w4a16_block_size_m=None,
+            fast_math=False,
+            numerical_recipe=None,
+            controls=FrozenMapping({"dynamic_w4a8_materialized": True, "dynamic_w4a8_repacked": True}),
+            relu2_clamp_scale=16.0,
+            csf_inline_scales=True,
+        )
+
+    assert not _csf_default_config(_make_query(16), base_cfg, sm121).csf_inline_phase2
+    assert _csf_default_config(_make_query(24), base_cfg, sm121).csf_inline_phase2
+    assert _csf_default_config(_make_query(1024), base_cfg, sm121).csf_inline_phase2
+
+    # SM120 non-compact clamped_relu2 defaults stay on csf_inline_phase2=False
+    # so wide-prefill autotune pruning never locks out False.
+    for sm120_tokens in (1024, 3072, 4096):
+        sm120_cfg = _csf_default_config(_make_query(sm120_tokens), base_cfg, sm120)
+        assert not sm120_cfg.csf_inline_scales
+        assert not sm120_cfg.csf_inline_phase2
+
+    # Confirm ungated MoEDynamicKernelBackend computes sections = 1 rather than hardcoded 2.
+    kernel_src = (
+        Path(__file__).resolve().parents[3]
+        / "flashinfer/experimental/b12x/moe/_shared/kernels/dynamic/kernel.py"
+    ).read_text(encoding="utf-8")
+    assert "sections = 2 if self.is_gated else 1" in kernel_src
+    assert "n = w1_rows // 2 if self.is_gated else w1_rows" in kernel_src
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "tile_m"),
+    [
+        (24, 16),
+        (1024, 128),
+    ],
+)
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1),
+    reason="SM121-only clamped_relu2 Phase-2 inline CSF parity test",
+)
+def test_gpu_sm121_clamped_relu2_csf_inline_phase2_parity_and_cudagraph(
+    num_tokens: int,
+    tile_m: int,
+):
+    """Compare clamped_relu2 CSF csf_inline_phase2=True vs False + CUDA-graph replay on SM121."""
+    device = require_b12x()
+    e, k, n, top_k = 32, 1536, 1024, 4
+    torch.manual_seed(703 + num_tokens + tile_m)
+    w1_fp4 = torch.randint(0, 256, (e, n, k // 2), dtype=torch.uint8, device=device)
+    w1_sf = torch.randint(115, 123, (e, n, k // 32), dtype=torch.uint8, device=device)
+    w2_fp4 = torch.randint(0, 256, (e, k, n // 2), dtype=torch.uint8, device=device)
+    w2_sf = torch.randint(115, 123, (e, k, n // 32), dtype=torch.uint8, device=device)
+    ones = torch.ones(e, dtype=torch.float32, device=device)
+    scale_scratch = (torch.empty_like(w1_sf), torch.empty_like(w2_sf))
+
+    weight_plan = fm.plan_weights(
+        source=fm.PackedSource(format=fm.PackedSourceFormat.MXFP4_E8M0_K32),
+        activation=fm.ActivationSpec(
+            mode=fm.ActivationMode.A8,
+            nonlinearity=CLAMPED_RELU2,
+            io_dtype=torch.bfloat16,
+            relu2_clamp_scale=_NEMOCHONK_CLAMP_SCALE,
+        ),
+        geometry=fm.MoEGeometry(num_experts=e, hidden_size=k, intermediate_size=n),
+        constraints=fm.WeightPlanConstraints(scale_compression="csf"),
+    )
+    experts = fm.prepare_weights(
+        plan=weight_plan,
+        weights=fm.PackedWeights(
+            w13=w1_fp4.clone(),
+            w13_block_scales=w1_sf.clone(),
+            w13_global_scales=ones.clone(),
+            w2=w2_fp4.clone(),
+            w2_block_scales=w2_sf.clone(),
+            w2_global_scales=ones.clone(),
+        ),
+        scale_scratch=scale_scratch,
+    )
+
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device=device)
+    logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
+    vals, topk_ids = torch.topk(logits, top_k, dim=-1)
+    topk_weights = torch.softmax(vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+    topk_ids = topk_ids.to(torch.int32)
+
+    def _run_mode(phase2: bool):
+        out = torch.empty(num_tokens, k, dtype=torch.bfloat16, device=device)
+        cfg = fm.MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_tile_m=tile_m,
+            dynamic_route_mode="grouped",
+            csf_inline_scales=False,
+            csf_inline_phase2=phase2,
+        )
+        plan = fm.plan_execution(
+            experts=experts,
+            capacity=fm.ExecutionCapacity(max_tokens=num_tokens, top_k=top_k),
+            routing=fm.RoutingSpec(deterministic_output=False),
+            override=cfg,
+        )
+
+        def primer(state):
+            sc = tuple(
+                torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+                for spec in state.scratch.scratch_specs()
+            )
+            bd = state.bind(
+                a=x,
+                experts=experts,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                output=out,
+                scratch=sc,
+                input_scales_static=True,
+            )
+            return PreparedCall(run=lambda: state.run(bd), owners=(sc, bd))
+
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=0
+        ) as session:
+            session.prepare(
+                (
+                    plan.request(
+                        name=f"csf-p2-m{num_tokens}-tm{tile_m}-p2{int(phase2)}",
+                        prepare_call=primer,
+                    ),
+                )
+            )
+            scratch = tuple(
+                torch.empty(spec.shape, dtype=spec.dtype, device=device)
+                for spec in plan.scratch_specs()
+            )
+            session.freeze()
+            binding = fm.bind(
+                plan,
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                output=out,
+                scratch=scratch,
+                input_scales_static=True,
+            )
+            assert binding.implementation == "dynamic"
+            assert binding.execution_plan.decode_config.csf_inline_phase2 is phase2
+            fm.run(binding=binding)
+            torch.cuda.synchronize()
+            eager = out.clone()
+            if not phase2:
+                return eager
+
+            alloc_before = torch.cuda.memory_allocated(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fm.run(binding=binding)
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated(device) == alloc_before
+
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated(device) == alloc_before
+            replayed_first = out.clone()
+
+            x_saved = x.clone()
+            ids_saved = topk_ids.clone()
+            w_saved = topk_weights.clone()
+            x.copy_(torch.randn_like(x))
+            new_logits = torch.randn(num_tokens, e, dtype=torch.float32, device=device)
+            new_vals, new_ids = torch.topk(new_logits, top_k, dim=-1)
+            topk_ids.copy_(new_ids.to(torch.int32))
+            topk_weights.copy_(
+                torch.softmax(new_vals, dim=-1).float() * _NEMOCHONK_ROUTED_SCALE
+            )
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            replayed_second = out.clone()
+            fm.run(binding=binding)
+            torch.cuda.synchronize()
+            eager_second = out.clone()
+            x.copy_(x_saved)
+            topk_ids.copy_(ids_saved)
+            topk_weights.copy_(w_saved)
+            return eager, replayed_first, replayed_second, eager_second
+
+    ref = _run_mode(False)
+    cand, rep1, rep2, eager2 = _run_mode(True)
+
+    assert torch.isfinite(ref).all() and torch.isfinite(cand).all()
+    assert ref.abs().max().item() > 0
+    diff = (cand.float() - ref.float()).abs()
+    max_abs = diff.max().item()
+    rel_l2 = (diff.norm() / ref.float().norm().clamp_min(1e-12)).item()
+    cmp_ref = compare_to_reference(cand, ref)
+    print(f"SM121 M={num_tokens} T={tile_m}: max_abs={max_abs:.6f} rel_l2={rel_l2:.6f} cos={cmp_ref.cos:.6f}")
+    assert max_abs == 0.0 or (rel_l2 <= 1e-2 and cmp_ref.cos >= 0.9999)
+    assert compare_to_reference(rep1, cand).cos >= 0.9999
+    assert compare_to_reference(rep2, eager2).cos >= 0.9999
+    assert compare_to_reference(rep2, cand).cos < 0.5

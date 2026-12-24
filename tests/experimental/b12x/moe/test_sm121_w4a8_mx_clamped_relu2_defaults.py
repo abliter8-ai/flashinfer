@@ -301,9 +301,9 @@ def test_sm121_h768_gated_activations_remain_unchanged(activation: str) -> None:
 @pytest.mark.parametrize(
     ("kwargs", "want_tile_m"),
     [
-        # Inline CSF excluded on both _impl.py (M=2048 -> M64) and _tuning.py (M=1024 -> M32).
-        (dict(csf_inline_scales=True, num_tokens=1024), 32),
-        (dict(csf_inline_scales=True, num_tokens=2048), 64),
+        # On SM121, 128-aligned clamped_relu2 with CSF scales promotes to M128 at num_tokens >= 1024 (Phase-2 inline CSF).
+        (dict(csf_inline_scales=True, num_tokens=1024), 128),
+        (dict(csf_inline_scales=True, num_tokens=2048), 128),
         # Hidden size below 768 excluded on both paths.
         (dict(hidden_size=512, num_tokens=1024), 32),
         (dict(hidden_size=512, num_tokens=2048), 64),

@@ -2223,10 +2223,15 @@ def _csf_default_config(query, config, device):
         return result
     if device.compute_capability == (12, 1):
         result = _sm121_csf_default_config(query, config)
+        p2_min_tokens = (
+            24
+            if query.activation == CLAMPED_RELU2
+            else _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        )
         if (
             not result.csf_inline_scales
             and query.quant_mode == "w4a8_mx"
-            and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+            and query.num_tokens >= p2_min_tokens
             and _csf_inline_phase2_eligible(query, result)
         ):
             result = replace(result, csf_inline_phase2=True)
@@ -2316,6 +2321,7 @@ def _csf_default_config(query, config, device):
     if (
         not result.csf_inline_scales
         and query.quant_mode == "w4a8_mx"
+        and query.activation != CLAMPED_RELU2
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
         and _csf_inline_phase2_eligible(query, result)
     ):
@@ -2419,7 +2425,7 @@ def _sm121_w4a8_mx_default_config(
         or device.compute_capability != (12, 1)
         or query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
-        or (query.csf_inline_scales and (is_clamped_relu2 or query.num_tokens < 1024))
+        or (query.csf_inline_scales and query.num_tokens < 1024)
         or query.activation not in {"silu", "situ", CLAMPED_RELU2}
         or query.io_dtype != "bfloat16"
         or query.output_layout != "token"

@@ -2927,11 +2927,13 @@ class MoEDynamicKernelBackend:
         if cutlass.const_expr(
             (self.csf_inline_scales or self.csf_inline_phase2) and self.is_w4a8
         ):
-            h, n, e = b_w13.shape[1], b_w13.shape[0] // 2, b_w13.shape[2]
+            h, w1_rows, e = b_w13.shape[1], b_w13.shape[0], b_w13.shape[2]
+            n = w1_rows // 2 if self.is_gated else w1_rows
+            sections = 2 if self.is_gated else 1
             destination = 3 if self.w4a8_n64_repacked else 2
             if cutlass.const_expr(self.csf_inline_scales):
                 self.csf_w13_reader = CsfInlineReader(
-                    (2 * n, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, 2)
+                    (w1_rows, h // 32, 1, 9, n, h // 32, e, 8, 1, destination, sections)
                 )
             self.csf_down_reader = CsfInlineReader(
                 (h, n // 32, 1, 9, h, n // 32, e, 8, 1, destination, 1)

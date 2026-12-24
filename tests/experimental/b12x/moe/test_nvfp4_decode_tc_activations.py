@@ -852,6 +852,16 @@ def test_relu2_online_csf_plan_weights_boundaries_cpu() -> None:
     )
     assert accepted.scale_compression == "csf"
 
+    accepted_mx = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=fused_moe.ActivationSpec(
+            mode="a8", nonlinearity="relu2", io_dtype=torch.bfloat16
+        ),
+        geometry=geom,
+        constraints=csf,
+    )
+    assert accepted_mx.scale_compression == "csf"
+
     rejected_cases = [
         (
             fused_moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
@@ -871,7 +881,10 @@ def test_relu2_online_csf_plan_weights_boundaries_cpu() -> None:
         (
             fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
             fused_moe.ActivationSpec(
-                mode="a8", nonlinearity="relu2", io_dtype=torch.bfloat16
+                mode="a8",
+                nonlinearity="relu2",
+                io_dtype=torch.bfloat16,
+                a16_max_tokens=16,
             ),
         ),
         (
@@ -895,6 +908,17 @@ def test_relu2_online_csf_plan_weights_boundaries_cpu() -> None:
                 geometry=geom,
                 constraints=csf,
             )
+
+    unaligned_geom = fused_moe.MoEGeometry(num_experts=8, hidden_size=512, intermediate_size=192)
+    with pytest.raises(ValueError, match="128-aligned"):
+        fused_moe.plan_weights(
+            source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+            activation=fused_moe.ActivationSpec(
+                mode="a8", nonlinearity="relu2", io_dtype=torch.bfloat16
+            ),
+            geometry=unaligned_geom,
+            constraints=csf,
+        )
 
 
 def test_get_weight_views_respects_w13_normalized_and_swap_helper_cpu() -> None:

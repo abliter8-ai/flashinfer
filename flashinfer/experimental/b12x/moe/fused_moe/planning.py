@@ -439,6 +439,13 @@ def plan_weights(
                 and activation.mode is ActivationMode.A4
                 and not activation.a16_max_tokens
             )
+            or (
+                activation.nonlinearity in {"relu2", "clamped_relu2"}
+                and source.format.value == "fp4_e8m0_k32"
+                and activation.mode is ActivationMode.A8
+                and not activation.a16_max_tokens
+                and geometry.intermediate_size % 128 == 0
+            )
         )
         and (
             (
@@ -461,7 +468,7 @@ def plan_weights(
     ):
         raise ValueError(
             "CSF scale compression requires gated native MXFP4 A8/A16, gated NVFP4 A4/A16, "
-            "or ungated ReLU2 NVFP4 A4"
+            "ungated ReLU2 NVFP4 A4, or 128-aligned ungated ReLU2/clamped_relu2 MXFP4 A8"
         )
 
     if isinstance(source, PackedSource):
