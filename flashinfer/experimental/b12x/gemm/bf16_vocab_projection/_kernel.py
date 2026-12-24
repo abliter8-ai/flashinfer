@@ -29,6 +29,7 @@ def _row_kernel(
         weight + vocab_row * K + offsets,
         mask=mask,
         other=0.0,
+        eviction_policy="evict_first",
     ).to(tl.float32)
     tl.store(output + token_row * N + vocab_row, tl.sum(values * weights, axis=0))
 
@@ -56,6 +57,7 @@ def _row_loop_kernel(
             weight + vocab_row * K + positions,
             mask=mask,
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.float32)
         accumulator += tl.sum(values * weights, axis=0)
     tl.store(output + token_row * N + vocab_row, accumulator)
