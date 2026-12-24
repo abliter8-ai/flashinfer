@@ -56,14 +56,17 @@ import cutlass.cute as cute
 import torch
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
-from cutlass import Float32, Int32, Int64, Uint16, Uint32
+from cutlass import Float32, Int32, Int64, Uint16, Uint32, Uint64
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.packed import bfloat2_mul
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
+    cp_async_u32_shared_global_l2hint,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_b16,
     ld_shared_u16_zx,
@@ -102,9 +105,9 @@ from ._mxfp8_bmm_policy import (
 # Qualified tile configuration: tiny-M tiles and a 3-stage cp.async pipeline.
 # ---------------------------------------------------------------------------
 _KERNEL_ID = "gemm.bmm.mxfp8"
-_KERNEL_VERSION = 3
+_KERNEL_VERSION = 4
 _MLA_QUERY_KERNEL_ID = "gemm.mla_query_projection.mxfp8"
-_MLA_QUERY_KERNEL_VERSION = 2
+_MLA_QUERY_KERNEL_VERSION = 3
 _MLA_QUERY_ROPE_DIM = 64
 
 
@@ -716,6 +719,7 @@ class _Mxfp8Kernel:
 
         self.tile_m = 16 if self.m <= 16 else 32
         self.m_blocks = self.tile_m // 16
+        self.use_evict_first_b = self.m <= self.tile_m
         self.n_warps = self.cta_threads // 32  # 4: each owns 32 N columns
         if self.n_warps * 32 != self.tile_n:
             raise ValueError("tile_n must equal 32 * n_warps")
@@ -887,6 +891,11 @@ class _Mxfp8Kernel:
         a_regs = cute.make_rmem_tensor((self.m_blocks, 4), Uint32)
 
         # Pipeline prologue: fill stages-1 buffers (one commit per stage).
+        b_policy = (
+            create_l2_evict_first_policy()
+            if cutlass.const_expr(self.use_evict_first_b)
+            else Uint64(0)
+        )
         for s in cutlass.range_constexpr(self.stages - 1):
             self._stage_tile(
                 a_flat,
@@ -904,6 +913,7 @@ class _Mxfp8Kernel:
                 b_stride_row,
                 s_stride_g,
                 s_stride_row,
+                b_policy,
             )
 
         # Main loop: [wait][sync][consume][stage next or empty commit].
@@ -934,6 +944,7 @@ class _Mxfp8Kernel:
                     b_stride_row,
                     s_stride_g,
                     s_stride_row,
+                    b_policy,
                 )
             else:
                 cute.arch.cp_async_commit_group()
@@ -959,6 +970,7 @@ class _Mxfp8Kernel:
         b_stride_row: Int64,
         s_stride_g: Int64,
         s_stride_row: Int64,
+        b_policy: Uint64,
     ):
         """Async-copy one K tile of the native RHS layout, A, and scales.
 
@@ -1003,7 +1015,12 @@ class _Mxfp8Kernel:
                     + jt64 * Int64(self.tile_n)
                     + Int64(col) * Int64(16)
                 )
-            cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
+            if cutlass.const_expr(self.use_evict_first_b):
+                cp_async4_shared_global_l2hint(
+                    dst, get_ptr_as_int64(b_flat, src), b_policy
+                )
+            else:
+                cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
 
         # ---- A tile: tile_m rows x tile_k bf16 = a_units int4 units. ----
         for i in cutlass.range_constexpr(self.a_units // self.cta_threads):
@@ -1061,10 +1078,17 @@ class _Mxfp8Kernel:
                     + scale_row * s_stride_row
                     + jt64 * Int64(self.tile_n // 32)
                 )
-                cp_async_u32_shared_global(
-                    st_base + Int32(self.s_off) + tid * Int32(4),
-                    get_ptr_as_int64(s_flat, src),
-                )
+                if cutlass.const_expr(self.use_evict_first_b):
+                    cp_async_u32_shared_global_l2hint(
+                        st_base + Int32(self.s_off) + tid * Int32(4),
+                        get_ptr_as_int64(s_flat, src),
+                        b_policy,
+                    )
+                else:
+                    cp_async_u32_shared_global(
+                        st_base + Int32(self.s_off) + tid * Int32(4),
+                        get_ptr_as_int64(s_flat, src),
+                    )
 
         cute.arch.cp_async_commit_group()
 
@@ -1280,6 +1304,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
             raise ValueError(
                 "fused MXFP8 MLA query projection supports at most 32 rows"
             )
+        assert self.use_evict_first_b
         self.output_fp8 = bool(output_fp8)
 
     @property
@@ -1416,6 +1441,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
         acc.fill(0.0)
         a_regs = cute.make_rmem_tensor((self.m_blocks, 4), Uint32)
 
+        b_policy = create_l2_evict_first_policy()
         for stage in cutlass.range_constexpr(self.stages - 1):
             self._stage_tile(
                 a_flat,
@@ -1433,6 +1459,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
                 b_stride_row,
                 s_stride_g,
                 s_stride_row,
+                b_policy,
             )
 
         kt = Int32(0)
@@ -1459,6 +1486,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
                     b_stride_row,
                     s_stride_g,
                     s_stride_row,
+                    b_policy,
                 )
             else:
                 cute.arch.cp_async_commit_group()
@@ -1636,6 +1664,7 @@ class _Mxfp8PrefillKernel:
         self.k_steps = self.tile_k // 16
         self.grid_x = self.groups * self.n_tiles
         self.grid_m = (self.m + self.tile_m - 1) // self.tile_m
+        self.use_evict_first_b = self.grid_m == 1
 
         self.b_rows = self.tile_k if self.b_major_n else self.tile_n
         self.b_row_bytes = self.tile_n if self.b_major_n else self.tile_k
@@ -1805,6 +1834,12 @@ class _Mxfp8PrefillKernel:
         group64 = Int64(group)
         jt64 = Int64(jt)
 
+        b_policy = (
+            create_l2_evict_first_policy()
+            if cutlass.const_expr(self.use_evict_first_b)
+            else Uint64(0)
+        )
+
         # Preload full-K scales once into SMEM; committed with stage 0.
         for i in cutlass.range_constexpr(
             (self.s_u32_count + self.cta_threads - 1) // self.cta_threads
@@ -1828,10 +1863,17 @@ class _Mxfp8PrefillKernel:
                         + jt64 * Int64(self.tile_n // 32)
                         + Int64(sc) * Int64(4)
                     )
-                cp_async_u32_shared_global(
-                    smem_base + Int32(self.s_off) + u * Int32(4),
-                    get_ptr_as_int64(s_flat, g_off),
-                )
+                if cutlass.const_expr(self.use_evict_first_b):
+                    cp_async_u32_shared_global_l2hint(
+                        smem_base + Int32(self.s_off) + u * Int32(4),
+                        get_ptr_as_int64(s_flat, g_off),
+                        b_policy,
+                    )
+                else:
+                    cp_async_u32_shared_global(
+                        smem_base + Int32(self.s_off) + u * Int32(4),
+                        get_ptr_as_int64(s_flat, g_off),
+                    )
 
         acc = cute.make_rmem_tensor((self.m_blocks, 4, 4), cutlass.Float32)
         acc.fill(0.0)
@@ -1852,6 +1894,7 @@ class _Mxfp8PrefillKernel:
             a_stride_m,
             b_stride_g,
             b_stride_row,
+            b_policy,
         )
 
         # Overlapped 2-stage K loop: issue next cp.async before consuming current slot.
@@ -1873,6 +1916,7 @@ class _Mxfp8PrefillKernel:
                     a_stride_m,
                     b_stride_g,
                     b_stride_row,
+                    b_policy,
                 )
             self._consume_tile(
                 smem_base, tid, Int32(kt_c % 2), Int32(kt_c), acc, a_regs
@@ -1899,6 +1943,7 @@ class _Mxfp8PrefillKernel:
         a_stride_m: Int64,
         b_stride_g: Int64,
         b_stride_row: Int64,
+        b_policy: Uint64,
     ):
         st_base = smem_base + slot * Int32(self.stage_bytes)
         kt64 = Int64(kt)
@@ -1932,7 +1977,12 @@ class _Mxfp8PrefillKernel:
                         + jt64 * Int64(self.tile_n)
                         + Int64(col) * Int64(16)
                     )
-                cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
+                if cutlass.const_expr(self.use_evict_first_b):
+                    cp_async4_shared_global_l2hint(
+                        dst, get_ptr_as_int64(b_flat, src), b_policy
+                    )
+                else:
+                    cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
 
         for i in cutlass.range_constexpr(
             (self.a_units + self.cta_threads - 1) // self.cta_threads
