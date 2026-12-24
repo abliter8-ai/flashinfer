@@ -10,7 +10,7 @@ concurrent calls must use distinct scratch and counters.
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
@@ -19,6 +19,7 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as compile_kernel
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
@@ -68,6 +69,54 @@ def _bits(value: Float32, *, loc=None, ip=None):
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_noalloc_evict_first_v4_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits read-only with L1::no_allocate and L2::cache_hint."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_noalloc_evict_first_v8_b32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
+    """Load 256 bits read-only with L1::no_allocate and L2::evict_first."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
     )
 
 
@@ -331,60 +380,156 @@ class TensorCoreRouterKernel(TensorCoreGemvKernel):
         acc1 = Float32(0.0)
         acc2 = Float32(0.0)
         acc3 = Float32(0.0)
-        chunk = warp
-        while chunk < Int32(self.chunks_per_split):
-            if cutlass.const_expr(self.chunk_k == 64):
-                offset = Int64(chunk * 128 + quad * 32)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                px = x_base + Int64(token) * x_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
-                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
-                xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                for s in cutlass.range_constexpr(4):
-                    acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
-                        acc0,
-                        acc1,
-                        acc2,
-                        acc3,
-                        wa[2 * s],
-                        wb[2 * s],
-                        wa[2 * s + 1],
-                        wb[2 * s + 1],
-                        xs[2 * s],
-                        xs[2 * s + 1],
+        single_row_tile = rows <= Int32(self.rows_per_tile)
+        weight_aligned_32 = (
+            (weight_base | (weight_stride * Int64(2))) & Int64(31)
+        ) == Int64(0)
+        if cutlass.const_expr(self.chunk_k == 64):
+            if single_row_tile & weight_aligned_32:
+                chunk = warp
+                while chunk < Int32(self.chunks_per_split):
+                    offset = Int64(chunk * 128 + quad * 32)
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    wa = _ld_global_nc_noalloc_evict_first_v8_b32(pa)
+                    wb = _ld_global_nc_noalloc_evict_first_v8_b32(pb)
+                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                    for s in cutlass.range_constexpr(4):
+                        acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                            acc0,
+                            acc1,
+                            acc2,
+                            acc3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                        )
+                    chunk += Int32(self.warps)
+            elif single_row_tile:
+                evict_policy = create_l2_evict_first_policy()
+                chunk = warp
+                while chunk < Int32(self.chunks_per_split):
+                    offset = Int64(chunk * 128 + quad * 32)
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    wa0, wa1, wa2, wa3 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                        pa, evict_policy
                     )
+                    wa4, wa5, wa6, wa7 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                        pa + Int64(16), evict_policy
+                    )
+                    wb0, wb1, wb2, wb3 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                        pb, evict_policy
+                    )
+                    wb4, wb5, wb6, wb7 = _ld_global_nc_noalloc_evict_first_v4_u32(
+                        pb + Int64(16), evict_policy
+                    )
+                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                    for s in cutlass.range_constexpr(4):
+                        acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                            acc0,
+                            acc1,
+                            acc2,
+                            acc3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                        )
+                    chunk += Int32(self.warps)
             else:
-                offset = Int64(chunk * 64 + quad * 16)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                px = x_base + Int64(token) * x_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                wa = (wa0, wa1, wa2, wa3)
-                wb = (wb0, wb1, wb2, wb3)
-                xs = (x0, x1, x2, x3)
-                for s in cutlass.range_constexpr(2):
-                    acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
-                        acc0,
-                        acc1,
-                        acc2,
-                        acc3,
-                        wa[2 * s],
-                        wb[2 * s],
-                        wa[2 * s + 1],
-                        wb[2 * s + 1],
-                        xs[2 * s],
-                        xs[2 * s + 1],
-                    )
-            chunk += Int32(self.warps)
+                chunk = warp
+                while chunk < Int32(self.chunks_per_split):
+                    offset = Int64(chunk * 128 + quad * 32)
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
+                    wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
+                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                    wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                    for s in cutlass.range_constexpr(4):
+                        acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                            acc0,
+                            acc1,
+                            acc2,
+                            acc3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                        )
+                    chunk += Int32(self.warps)
+        else:
+            if single_row_tile:
+                evict_policy = create_l2_evict_first_policy()
+                chunk = warp
+                while chunk < Int32(self.chunks_per_split):
+                    offset = Int64(chunk * 64 + quad * 16)
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    wa = _ld_global_nc_noalloc_evict_first_v4_u32(pa, evict_policy)
+                    wb = _ld_global_nc_noalloc_evict_first_v4_u32(pb, evict_policy)
+                    xs = ld_global_nc_v4_u32(px)
+                    for s in cutlass.range_constexpr(2):
+                        acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                            acc0,
+                            acc1,
+                            acc2,
+                            acc3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                        )
+                    chunk += Int32(self.warps)
+            else:
+                chunk = warp
+                while chunk < Int32(self.chunks_per_split):
+                    offset = Int64(chunk * 64 + quad * 16)
+                    pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
+                    pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
+                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    wa = ld_global_nc_v4_u32(pa)
+                    wb = ld_global_nc_v4_u32(pb)
+                    xs = ld_global_nc_v4_u32(px)
+                    for s in cutlass.range_constexpr(2):
+                        acc0, acc1, acc2, acc3 = bf16_mma_m16n8k16_f32(
+                            acc0,
+                            acc1,
+                            acc2,
+                            acc3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                        )
+                    chunk += Int32(self.warps)
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(cute.make_layout((self.warps * 32 * 4,)))
@@ -643,7 +788,7 @@ def compile_router(
 
     spec = KernelCompileSpec.from_key(
         "moe.router_projection",
-        2,
+        3,
         (
             hidden,
             experts,
