@@ -30,7 +30,7 @@ from ._tuning import TUNING, RelativeDecodeConfig, RelativeDecodeQuery
 
 _FORWARD_ID = "attention.relative_decode.forward"
 _MERGE_ID = "attention.relative_decode.merge"
-_COMPILE_VERSION = 5
+_COMPILE_VERSION = 6
 
 _FORWARD_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),

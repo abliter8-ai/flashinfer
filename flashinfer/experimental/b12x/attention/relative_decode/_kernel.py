@@ -32,6 +32,7 @@ from cutlass.cutlass_dsl import Int64
 from cutlass.cute.nvgpu import cpasync
 
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
@@ -723,6 +724,10 @@ class RelativeDecodeKernel:
             )
             cpasync.prefetch_descriptor(tma_atom_K)
             cpasync.prefetch_descriptor(tma_atom_V)
+            # Historical K/V tiles are streamed once per CTA across disjoint
+            # (request, kv_head, split) ranges; mark TMA loads evict-first so
+            # long-context scans do not displace resident weights from L2.
+            kv_l2_policy = create_l2_evict_first_policy().to(Int64)
 
             page_table_width = mPageTable.shape[1]
             pt_base = (my_tile_lo * Int32(STAGE)) // Int32(self.page_or_window)
@@ -773,12 +778,14 @@ class RelativeDecodeKernel:
                     gK_part[None, tile_in_block, block_id],
                     sK_part[None, buf],
                     tma_bar_ptr=full_K + buf,
+                    cache_policy=kv_l2_policy,
                 )
                 cute.copy(
                     tma_atom_V,
                     gV_part[None, tile_in_block, block_id],
                     sV_part[None, buf],
                     tma_bar_ptr=full_V + buf,
+                    cache_policy=kv_l2_policy,
                 )
                 t += Int32(1)
         elif is_consumer:
