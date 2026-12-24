@@ -426,6 +426,31 @@ def _cta_any(predicate: Boolean, threads: int, *, loc=None, ip=None) -> Boolean:
     return result != Int32(0)
 
 
+_MODE2_BALLOT_MIN_CTAS = 1536
+
+
+def _mode2_ballot_grid_y(experts: int, route_count: int | None = None) -> int:
+    """Select the strided CTA grid_y dimension for ballot-compacted CSF mode=2.
+
+    Returns ``experts`` when ``route_count`` is omitted or exceeds the
+    sparse-activation breakeven, allowing ``_Pair.__call__`` to bypass ballot
+    compaction and launch the direct 1D full-expert grid.
+    """
+    if route_count is None or experts <= 1:
+        return max(1, experts)
+    if experts <= 128:
+        if route_count <= experts // 2:
+            return max(1, experts // 8)
+        if route_count <= experts:
+            return max(1, experts // 4)
+        return experts
+    if route_count <= experts // 6:
+        return max(1, experts // 24)
+    if route_count <= experts // 4:
+        return max(1, experts // 12)
+    return experts
+
+
 class _Pair:
     def __init__(
         self,
@@ -496,6 +521,31 @@ class _Pair:
         self.threads = max(
             getattr(self.first, "threads", 256), getattr(self.second, "threads", 256)
         )
+        self.tasks_per_expert = self.first.tasks + self.second.tasks
+        self.ballot_experts = int(first[6]) if self.compact_pair else 0
+        self.ballot_min_grid_y = (
+            (
+                (_MODE2_BALLOT_MIN_CTAS + self.tasks_per_expert - 1)
+                // self.tasks_per_expert
+            )
+            if self.compact_pair and self.tasks_per_expert > 0
+            else 1
+        )
+        self.ballot_mode2 = (
+            self.compact_pair
+            and self.plane_select == 0
+            and not self.fuse_tasks
+            and not self.mapped
+            and self.packed_routes is None
+            and int(first[6]) == int(second[6])
+            and 2 <= self.ballot_experts <= 1024
+            and max(self.first.groups_per_task, self.second.groups_per_task) <= 16
+            and self.ballot_min_grid_y < self.ballot_experts
+        )
+        self.ballot_words = (self.ballot_experts + 31) // 32 if self.ballot_mode2 else 0
+        self.ballot_default_grid_y = (
+            _mode2_ballot_grid_y(self.ballot_experts) if self.ballot_mode2 else 1
+        )
         if (
             self.packed_routes is not None
             and self.packed_routes.rounded > 2 * self.threads
@@ -537,6 +587,7 @@ class _Pair:
         packed_experts_ptr: cute.Pointer,
         packed_count_ptr: cute.Pointer,
         cta_cap: Int32,
+        mode2_grid_y: Int32,
         stream: cuda.CUstream,
     ):
         first = self.first.tensors(f13, e13, p13, o13, lut13, experts, bytes13)
@@ -552,8 +603,19 @@ class _Pair:
             self.packed_routes is not None
         )
         grid_x = total_blocks
+        grid_y = Int32(1)
         if cta_cap > Int32(0) and total_blocks > cta_cap:
             grid_x = cta_cap
+        if cutlass.const_expr(self.ballot_mode2):
+            if mode == Int32(2) and cta_cap == Int32(0):
+                requested_gy = Int32(self.ballot_default_grid_y)
+                if mode2_grid_y > Int32(0):
+                    requested_gy = mode2_grid_y
+                requested_gy = cutlass.max(requested_gy, Int32(self.ballot_min_grid_y))
+                if requested_gy < experts:
+                    grid_x = Int32(self.tasks_per_slot)
+                    grid_y = requested_gy
+                    total_blocks = Int32(0)
         self.kernel(
             first,
             second,
@@ -575,7 +637,11 @@ class _Pair:
             packed_count_ptr,
             total_blocks,
         ).launch(
-            grid=(grid_x, 1, 1),
+            grid=(
+                grid_x,
+                grid_y,
+                1,
+            ),
             block=(self.threads, 1, 1),
             stream=stream,
         )
@@ -604,147 +670,223 @@ class _Pair:
         total_blocks: Int32,
     ):
         tid, _, _ = cute.arch.thread_idx()
-        block_id, _, _ = cute.arch.block_idx()
-        grid_dim_x, _, _ = cute.arch.grid_dim()
+        block_id, by, _ = cute.arch.block_idx()
+        grid_dim_x, grid_y, _ = cute.arch.grid_dim()
         shared = None
-        if cutlass.const_expr(self.shared_words > 0):
+        ballot_smem = None
+        if cutlass.const_expr(self.shared_words > 0 or self.ballot_mode2):
             smem = cutlass.utils.SmemAllocator()
-            shared = smem.allocate_tensor(
-                Uint32, cute.make_layout(self.shared_words), byte_alignment=16
-            )
-        block = Int32(block_id)
-        stride = Int32(grid_dim_x)
-        while block < total_blocks:
-            scale_block = block
-            if cutlass.const_expr(self.packed_routes is not None):
-                scale_block -= Int32(1)
-                if block == Int32(0):
-                    if capacity == Int32(0):
-                        slot_to_reset = Int32(tid)
-                        while slot_to_reset < barrier_slots:
-                            barrier_count[slot_to_reset] = Int32(0)
-                            barrier_epoch[slot_to_reset] = Int32(0)
-                            slot_to_reset += Int32(self.threads)
-                    self.packed_routes.run(
-                        ids,
-                        cute.make_tensor(
-                            packed_indices_ptr,
-                            cute.make_layout(self.packed_routes.slots),
-                        ),
-                        cute.make_tensor(
-                            packed_experts_ptr,
-                            cute.make_layout(self.packed_routes.blocks),
-                        ),
-                        cute.make_tensor(packed_count_ptr, cute.make_layout(1)),
-                        capacity,
-                        experts,
-                        Int32(tid),
-                        self.threads,
-                        shared,
-                    )
-            if scale_block >= Int32(0):
-                # The following MoE launch observes both resets through stream order.
-                # This folds its two fill launches into the scale expansion.
-                if scale_block == Int32(0):
+            if cutlass.const_expr(self.shared_words > 0):
+                shared = smem.allocate_tensor(
+                    Uint32, cute.make_layout(self.shared_words), byte_alignment=16
+                )
+            if cutlass.const_expr(self.ballot_mode2):
+                ballot_smem = smem.allocate_tensor(
+                    Int32,
+                    cute.make_layout(self.ballot_experts + 1),
+                    byte_alignment=16,
+                )
+        if cutlass.const_expr(self.ballot_mode2):
+            is_ballot = Boolean(False)
+            if mode == Int32(2) and total_blocks == Int32(0):
+                is_ballot = Boolean(True)
+        else:
+            is_ballot = False
+        if cutlass.const_expr(self.ballot_mode2):
+            if is_ballot:
+                # Ballot-compacted mode=2: grid = (tasks_per_slot, grid_y, 1).
+                # Block (0, 0) folds the MoE barrier resets even when zero experts
+                # are active.
+                if Int32(block_id) == Int32(0) and Int32(by) == Int32(0):
                     slot_to_reset = Int32(tid)
                     while slot_to_reset < barrier_slots:
                         barrier_count[slot_to_reset] = Int32(0)
                         barrier_epoch[slot_to_reset] = Int32(0)
                         slot_to_reset += Int32(self.threads)
-                slot = scale_block // Int32(self.tasks_per_slot)
-                task = scale_block % Int32(self.tasks_per_slot)
-                expert = slot
-                # mode 0: potentially repeated routes; mode 1: unique IDs;
-                # mode 2: expert counts; mode 3: every expert, no route read.
-                if mode != Int32(3):
-                    raw = ids[slot].to(Int64)
-                    if mode == Int32(2):
-                        if raw <= Int64(0):
-                            expert = Int32(-1)
-                    else:
-                        if cutlass.const_expr(self.mapped):
-                            raw = mapped_expert_id(raw, mapping, route_experts, experts)
-                        expert = Int32(-1)
-                        if raw >= Int64(0) and raw < Int64(experts):
-                            expert = raw.to(Int32)
-                        if expert >= Int32(0) and (mode == Int32(0) or self.mapped):
-                            duplicate = Boolean(False)
-                            if cutlass.const_expr(self.packed_routes is not None):
-                                # Fused route capacity fits in <= 2 passes of the CTA threads.
-                                prior = Int32(tid)
-                                while prior < slot:
-                                    duplicate = duplicate | (
-                                        ids[prior].to(Int64) == raw
-                                    )
-                                    prior += Int32(self.threads)
+                # Warp 0 compacts active expert indices from ids[0..experts-1]
+                # into shared memory without serial host/device prefix scans.
+                if Int32(tid) < Int32(32):
+                    lane = Int32(tid)
+                    n_act = Int32(0)
+                    for word in cutlass.range_constexpr(self.ballot_words):
+                        e_id = Int32(word * 32) + lane
+                        is_on = Boolean(False)
+                        if e_id < experts:
+                            if cutlass.const_expr(ids.element_type == cutlass.Int64):
+                                is_on = ids[e_id] > Int64(0)
                             else:
-                                prior = Int32(tid)
-                                while prior < slot:
-                                    previous = ids[prior].to(Int64)
-                                    if cutlass.const_expr(self.mapped):
-                                        previous = mapped_expert_id(
-                                            previous, mapping, route_experts, experts
-                                        )
-                                    duplicate = duplicate | (previous == raw)
-                                    prior += Int32(self.threads)
-                            # Every thread participates when this slot maps to a local expert.
-                            if _cta_any(duplicate, self.threads):
-                                expert = Int32(-1)
-                if expert >= Int32(0) and expert < experts:
-                    if cutlass.const_expr(self.fuse_tasks):
-                        if task == Int32(0) and Int32(tid) < Int32(32):
-                            previous = Int32(tid)
-                            prefix = Int32(0)
-                            while previous < expert:
-                                count = counts[previous]
-                                prefix += (
-                                    count + task_block_m - Int32(1)
-                                ) // task_block_m
-                                previous += Int32(32)
-                            prefix = cute.arch.warp_reduction_sum(prefix)
-                            tiles = (
-                                counts[expert] + task_block_m - Int32(1)
-                            ) // task_block_m
-                            tile = Int32(tid)
-                            while tile < tiles:
-                                task_expert[prefix + tile] = expert
-                                task_begin[prefix + tile] = tile * task_block_m
-                                tile += Int32(32)
-                    if cutlass.const_expr(self.plane_select == 1):
-                        if cutlass.const_expr(self.compact_pair):
-                            self.first.decode(first, expert, task, Int32(tid), shared)
-                        else:
-                            self.first.decode(first, expert, task, Int32(tid))
-                    elif cutlass.const_expr(self.plane_select == 2):
-                        if cutlass.const_expr(self.compact_pair):
-                            self.second.decode(second, expert, task, Int32(tid), shared)
-                        else:
-                            self.second.decode(second, expert, task, Int32(tid))
-                    elif cutlass.const_expr(self.compact_pair):
-                        # Each CTA executes exactly one plane or route-metadata branch.
-                        if task < Int32(self.first.tasks):
-                            self.first.decode(first, expert, task, Int32(tid), shared)
-                        else:
-                            self.second.decode(
-                                second,
-                                expert,
-                                task - Int32(self.first.tasks),
-                                Int32(tid),
-                                shared,
-                            )
-                    else:
-                        if task < Int32(self.first.tasks):
-                            self.first.decode(first, expert, task, Int32(tid))
-                        else:
-                            self.second.decode(
-                                second,
-                                expert,
-                                task - Int32(self.first.tasks),
-                                Int32(tid),
-                            )
-            block += stride
-            if block < total_blocks:
+                                is_on = ids[e_id] > Int32(0)
+                        mask = cute.arch.vote_ballot_sync(is_on)
+                        below = mask & ((Uint32(1) << lane.to(Uint32)) - Uint32(1))
+                        if is_on:
+                            pos = n_act + cute.arch.popc(below).to(Int32)
+                            ballot_smem[pos] = e_id
+                        n_act += cute.arch.popc(mask).to(Int32)
+                    if lane == Int32(0):
+                        ballot_smem[Int32(self.ballot_experts)] = n_act
                 cute.arch.sync_threads()
+                total_active = ballot_smem[Int32(self.ballot_experts)]
+                gy = Int32(grid_y)
+                cur_slot = Int32(by)
+                task = Int32(block_id)
+                if task < Int32(self.first.tasks):
+                    while cur_slot < total_active:
+                        expert = ballot_smem[cur_slot]
+                        self.first.decode(first, expert, task, Int32(tid), shared)
+                        cur_slot += gy
+                else:
+                    second_task = task - Int32(self.first.tasks)
+                    while cur_slot < total_active:
+                        expert = ballot_smem[cur_slot]
+                        self.second.decode(
+                            second, expert, second_task, Int32(tid), shared
+                        )
+                        cur_slot += gy
+        if not is_ballot:
+            block = Int32(block_id)
+            stride = Int32(grid_dim_x)
+            while block < total_blocks:
+                scale_block = block
+                if cutlass.const_expr(self.packed_routes is not None):
+                    scale_block -= Int32(1)
+                    if block == Int32(0):
+                        if capacity == Int32(0):
+                            slot_to_reset = Int32(tid)
+                            while slot_to_reset < barrier_slots:
+                                barrier_count[slot_to_reset] = Int32(0)
+                                barrier_epoch[slot_to_reset] = Int32(0)
+                                slot_to_reset += Int32(self.threads)
+                        self.packed_routes.run(
+                            ids,
+                            cute.make_tensor(
+                                packed_indices_ptr,
+                                cute.make_layout(self.packed_routes.slots),
+                            ),
+                            cute.make_tensor(
+                                packed_experts_ptr,
+                                cute.make_layout(self.packed_routes.blocks),
+                            ),
+                            cute.make_tensor(packed_count_ptr, cute.make_layout(1)),
+                            capacity,
+                            experts,
+                            Int32(tid),
+                            self.threads,
+                            shared,
+                        )
+                if scale_block >= Int32(0):
+                    # The following MoE launch observes both resets through stream order.
+                    # This folds its two fill launches into the scale expansion.
+                    if scale_block == Int32(0):
+                        slot_to_reset = Int32(tid)
+                        while slot_to_reset < barrier_slots:
+                            barrier_count[slot_to_reset] = Int32(0)
+                            barrier_epoch[slot_to_reset] = Int32(0)
+                            slot_to_reset += Int32(self.threads)
+                    slot = scale_block // Int32(self.tasks_per_slot)
+                    task = scale_block % Int32(self.tasks_per_slot)
+                    expert = slot
+                    # mode 0: potentially repeated routes; mode 1: unique IDs;
+                    # mode 2: expert counts; mode 3: every expert, no route read.
+                    if mode != Int32(3):
+                        raw = ids[slot].to(Int64)
+                        if mode == Int32(2):
+                            if raw <= Int64(0):
+                                expert = Int32(-1)
+                        else:
+                            if cutlass.const_expr(self.mapped):
+                                raw = mapped_expert_id(
+                                    raw, mapping, route_experts, experts
+                                )
+                            expert = Int32(-1)
+                            if raw >= Int64(0) and raw < Int64(experts):
+                                expert = raw.to(Int32)
+                            if expert >= Int32(0) and (mode == Int32(0) or self.mapped):
+                                duplicate = Boolean(False)
+                                if cutlass.const_expr(self.packed_routes is not None):
+                                    # Fused route capacity fits in <= 2 passes of the CTA threads.
+                                    prior = Int32(tid)
+                                    while prior < slot:
+                                        duplicate = duplicate | (
+                                            ids[prior].to(Int64) == raw
+                                        )
+                                        prior += Int32(self.threads)
+                                else:
+                                    prior = Int32(tid)
+                                    while prior < slot:
+                                        previous = ids[prior].to(Int64)
+                                        if cutlass.const_expr(self.mapped):
+                                            previous = mapped_expert_id(
+                                                previous,
+                                                mapping,
+                                                route_experts,
+                                                experts,
+                                            )
+                                        duplicate = duplicate | (previous == raw)
+                                        prior += Int32(self.threads)
+                                # Every thread participates when this slot maps to a local expert.
+                                if _cta_any(duplicate, self.threads):
+                                    expert = Int32(-1)
+                    if expert >= Int32(0) and expert < experts:
+                        if cutlass.const_expr(self.fuse_tasks):
+                            if task == Int32(0) and Int32(tid) < Int32(32):
+                                previous = Int32(tid)
+                                prefix = Int32(0)
+                                while previous < expert:
+                                    count = counts[previous]
+                                    prefix += (
+                                        count + task_block_m - Int32(1)
+                                    ) // task_block_m
+                                    previous += Int32(32)
+                                prefix = cute.arch.warp_reduction_sum(prefix)
+                                tiles = (
+                                    counts[expert] + task_block_m - Int32(1)
+                                ) // task_block_m
+                                tile = Int32(tid)
+                                while tile < tiles:
+                                    task_expert[prefix + tile] = expert
+                                    task_begin[prefix + tile] = tile * task_block_m
+                                    tile += Int32(32)
+                        if cutlass.const_expr(self.plane_select == 1):
+                            if cutlass.const_expr(self.compact_pair):
+                                self.first.decode(
+                                    first, expert, task, Int32(tid), shared
+                                )
+                            else:
+                                self.first.decode(first, expert, task, Int32(tid))
+                        elif cutlass.const_expr(self.plane_select == 2):
+                            if cutlass.const_expr(self.compact_pair):
+                                self.second.decode(
+                                    second, expert, task, Int32(tid), shared
+                                )
+                            else:
+                                self.second.decode(second, expert, task, Int32(tid))
+                        elif cutlass.const_expr(self.compact_pair):
+                            # Each CTA executes exactly one plane or route-metadata branch.
+                            if task < Int32(self.first.tasks):
+                                self.first.decode(
+                                    first, expert, task, Int32(tid), shared
+                                )
+                            else:
+                                self.second.decode(
+                                    second,
+                                    expert,
+                                    task - Int32(self.first.tasks),
+                                    Int32(tid),
+                                    shared,
+                                )
+                        else:
+                            if task < Int32(self.first.tasks):
+                                self.first.decode(first, expert, task, Int32(tid))
+                            else:
+                                self.second.decode(
+                                    second,
+                                    expert,
+                                    task - Int32(self.first.tasks),
+                                    Int32(tid),
+                                )
+                block += stride
+                if block < total_blocks:
+                    cute.arch.sync_threads()
 
 
 @program_cache
@@ -814,8 +956,9 @@ def compile_nvfp4_csf_pair(
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
         0,
+        0,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 15, key),
+        compile_spec=KernelCompileSpec.from_key("quant.nvfp4_csf_pair", 16, key),
     )
 
 
@@ -857,6 +1000,7 @@ def decode_nvfp4_csf_pair(
     expert_map=None,
     plane_select=0,
     cta_cap: int | None = None,
+    mode2_grid_y=0,
 ):
     """Launch the precompiled pair into caller-owned native NVFP4 scale grids.
 
@@ -1003,6 +1147,7 @@ def decode_nvfp4_csf_pair(
         mode,
         handle,
         resolved_cta_cap,
+        int(mode2_grid_y),
     )
 
 
@@ -1040,6 +1185,7 @@ def _decode_pair_op(
     routing_mode: int,
     program_handle: int,
     cta_cap: int = 0,
+    mode2_grid_y: int = 0,
 ) -> None:
     program = _LAUNCH_PROGRAMS[program_handle]
 
@@ -1108,6 +1254,7 @@ def _decode_pair_op(
             sources[2] if packed_count is None else packed_count, cutlass.Int32, 4
         ),
         int(cta_cap),
+        int(mode2_grid_y),
         current_cuda_stream(),
     )
 
@@ -1133,6 +1280,7 @@ def _decode_pair_fake(
     routing_mode,
     program_handle,
     cta_cap: int = 0,
+    mode2_grid_y: int = 0,
 ) -> None:
     pass
 
@@ -1327,10 +1475,12 @@ class Nvfp4CsfDecoder:
         # imply that every expert is active. Long prefills bound the scan work
         # by expanding the complete, statically sized expert set instead.
         mode = 0
+        mode2_grid_y = 0
         if ids.numel() >= 16 * self.first.num_experts:
             mode = 3
             expert_map = None
         elif ids.numel() >= 64 and not self.direct_routes:
+            route_count = ids.numel()
             if not reuse_active:
                 routing = (
                     self.routing_programs
@@ -1341,6 +1491,7 @@ class Nvfp4CsfDecoder:
                     ids, self.active, routing[int(ids.dtype == torch.int64)], expert_map
                 )
             ids, mode = self.active, 2
+            mode2_grid_y = _mode2_ballot_grid_y(self.first.num_experts, route_count)
             expert_map = None
         # Short route lists retain direct duplicate checks. Equal-size spans
         # avoid assigning a large gate/up slab and a small down slab the same
@@ -1387,4 +1538,5 @@ class Nvfp4CsfDecoder:
             indexed_scales=self.indexed_scales if indexed else None,
             expert_map=expert_map,
             plane_select=plane_select,
+            mode2_grid_y=mode2_grid_y,
         )

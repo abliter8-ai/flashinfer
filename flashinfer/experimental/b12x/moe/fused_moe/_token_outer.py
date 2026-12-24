@@ -12,7 +12,7 @@ from triton.runtime.jit import MockTensor
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.quant.nvfp4_csf import decode_nvfp4_csf_pair
+from b12x._lib.quant.nvfp4_csf import _mode2_ballot_grid_y, decode_nvfp4_csf_pair
 from b12x._lib.scratch import scratch_buffer_spec, scratch_tensor
 from b12x.preparation import (
     FrozenMapping,
@@ -816,6 +816,7 @@ class TokenOuterBinding:
                     w.w2_blockscale,
                     mode=2,
                     program=decoder.programs[0],
+                    mode2_grid_y=_mode2_ballot_grid_y(q.experts, m * q.top_k),
                 )
             else:
                 decoder.decode(self.topk_ids, w.w1_blockscale, w.w2_blockscale)
