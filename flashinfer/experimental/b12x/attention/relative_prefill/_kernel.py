@@ -30,11 +30,14 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Uint32, const_expr
-from cutlass.cutlass_dsl import BaseDSL, Int64
+from cutlass import Boolean, Float32, Int32, Uint32, Uint64, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import BaseDSL, Int64, T, dsl_user_op
 from cutlass.cute.nvgpu import cpasync
 
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     get_ptr_as_int64,
     ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
@@ -77,6 +80,30 @@ LN_2 = 0.6931471805599453
 @cute.jit
 def _sigmoid_f32(x: Float32) -> Float32:
     return Float32(1.0) / (Float32(1.0) + _exp2_approx_ftz_f32(-x * Float32(LOG2_E)))
+
+
+@dsl_user_op
+def _selp_l2_policy(
+    pred: Boolean, if_true: Uint64, if_false: Uint64, *, loc=None, ip=None
+) -> Uint64:
+    """Select between two L2 cache-policy descriptors without branching."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Int32(pred).ir_value(loc=loc, ip=ip),
+                Uint64(if_true).ir_value(loc=loc, ip=ip),
+                Uint64(if_false).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred p; setp.ne.s32 p, $1, 0; selp.u64 $0, $2, $3, p; }",
+            "=l,r,l,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 def _make_4d_kv_tma_source(t: cute.Tensor):
@@ -1161,6 +1188,14 @@ class RelativePrefillKernel:
         stages_per_page = Int32(self.page_size // STAGE)
         pt_base = my_tile_lo // stages_per_page
         pid_lane = Int32(0)
+        allow_stream_kv = const_expr(self.grouped or self.group_size == 1)
+        kv_l2_policy = Int64(0)
+        if const_expr(allow_stream_kv):
+            kv_l2_policy = _selp_l2_policy(
+                qo_len <= Int32(self.q_tile_tokens),
+                create_l2_evict_first_policy(),
+                create_l2_evict_normal_policy(),
+            ).to(Int64)
 
         # Pre-issue the first min(S, ntiles) TMA stages from warp 0 before Q loading
         # so initial global->shared KV transfers overlap with Q register loads.
@@ -1189,18 +1224,34 @@ class RelativePrefillKernel:
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         full_V + tp, self.kv_plane_stage_bytes
                     )
-                cute.copy(
-                    tma_atom_K,
-                    gK_part[None, tile_in_block, block_id],
-                    sK_part[None, tp],
-                    tma_bar_ptr=full_K + tp,
-                )
-                cute.copy(
-                    tma_atom_V,
-                    gV_part[None, tile_in_block, block_id],
-                    sV_part[None, tp],
-                    tma_bar_ptr=full_V + tp,
-                )
+                if const_expr(allow_stream_kv):
+                    cute.copy(
+                        tma_atom_K,
+                        gK_part[None, tile_in_block, block_id],
+                        sK_part[None, tp],
+                        tma_bar_ptr=full_K + tp,
+                        cache_policy=kv_l2_policy,
+                    )
+                    cute.copy(
+                        tma_atom_V,
+                        gV_part[None, tile_in_block, block_id],
+                        sV_part[None, tp],
+                        tma_bar_ptr=full_V + tp,
+                        cache_policy=kv_l2_policy,
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_K,
+                        gK_part[None, tile_in_block, block_id],
+                        sK_part[None, tp],
+                        tma_bar_ptr=full_K + tp,
+                    )
+                    cute.copy(
+                        tma_atom_V,
+                        gV_part[None, tile_in_block, block_id],
+                        sV_part[None, tp],
+                        tma_bar_ptr=full_V + tp,
+                    )
                 tp += Int32(1)
 
         head_local = (
@@ -1369,18 +1420,34 @@ class RelativePrefillKernel:
                             cute.arch.mbarrier_arrive_and_expect_tx(
                                 full_V + buf, self.kv_plane_stage_bytes
                             )
-                        cute.copy(
-                            tma_atom_K,
-                            gK_part[None, tile_in_block, block_id],
-                            sK_part[None, buf],
-                            tma_bar_ptr=full_K + buf,
-                        )
-                        cute.copy(
-                            tma_atom_V,
-                            gV_part[None, tile_in_block, block_id],
-                            sV_part[None, buf],
-                            tma_bar_ptr=full_V + buf,
-                        )
+                        if const_expr(allow_stream_kv):
+                            cute.copy(
+                                tma_atom_K,
+                                gK_part[None, tile_in_block, block_id],
+                                sK_part[None, buf],
+                                tma_bar_ptr=full_K + buf,
+                                cache_policy=kv_l2_policy,
+                            )
+                            cute.copy(
+                                tma_atom_V,
+                                gV_part[None, tile_in_block, block_id],
+                                sV_part[None, buf],
+                                tma_bar_ptr=full_V + buf,
+                                cache_policy=kv_l2_policy,
+                            )
+                        else:
+                            cute.copy(
+                                tma_atom_K,
+                                gK_part[None, tile_in_block, block_id],
+                                sK_part[None, buf],
+                                tma_bar_ptr=full_K + buf,
+                            )
+                            cute.copy(
+                                tma_atom_V,
+                                gV_part[None, tile_in_block, block_id],
+                                sV_part[None, buf],
+                                tma_bar_ptr=full_V + buf,
+                            )
                 t += Int32(1)
 
         # ---- Region 1: Biased / causal / windowed tail (bias pointers live only here) ----
@@ -1606,18 +1673,34 @@ class RelativePrefillKernel:
                         cute.arch.mbarrier_arrive_and_expect_tx(
                             full_V + buf, self.kv_plane_stage_bytes
                         )
-                    cute.copy(
-                        tma_atom_K,
-                        gK_part[None, tile_in_block, block_id],
-                        sK_part[None, buf],
-                        tma_bar_ptr=full_K + buf,
-                    )
-                    cute.copy(
-                        tma_atom_V,
-                        gV_part[None, tile_in_block, block_id],
-                        sV_part[None, buf],
-                        tma_bar_ptr=full_V + buf,
-                    )
+                    if const_expr(allow_stream_kv):
+                        cute.copy(
+                            tma_atom_K,
+                            gK_part[None, tile_in_block, block_id],
+                            sK_part[None, buf],
+                            tma_bar_ptr=full_K + buf,
+                            cache_policy=kv_l2_policy,
+                        )
+                        cute.copy(
+                            tma_atom_V,
+                            gV_part[None, tile_in_block, block_id],
+                            sV_part[None, buf],
+                            tma_bar_ptr=full_V + buf,
+                            cache_policy=kv_l2_policy,
+                        )
+                    else:
+                        cute.copy(
+                            tma_atom_K,
+                            gK_part[None, tile_in_block, block_id],
+                            sK_part[None, buf],
+                            tma_bar_ptr=full_K + buf,
+                        )
+                        cute.copy(
+                            tma_atom_V,
+                            gV_part[None, tile_in_block, block_id],
+                            sV_part[None, buf],
+                            tma_bar_ptr=full_V + buf,
+                        )
             t += Int32(1)
 
         # ---- Epilogue: split partials or fused gate+sink BF16 output ----

@@ -29,7 +29,7 @@ from ._tuning import TUNING, RelativePrefillConfig, RelativePrefillQuery
 
 _FORWARD_ID = "attention.relative_prefill.forward"
 _MERGE_ID = "attention.relative_prefill.merge"
-_COMPILE_VERSION = 7
+_COMPILE_VERSION = 8
 
 _FORWARD_OPERANDS = (
     ("q", 3, cutlass.BFloat16, 16),
