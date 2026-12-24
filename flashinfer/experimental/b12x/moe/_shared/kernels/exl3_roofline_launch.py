@@ -419,7 +419,7 @@ def compile_exl3_roofline_launches(
                 sms,
                 st,
                 compile_spec=KernelCompileSpec.from_fields(
-                    tag, 5, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
+                    tag, 6, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
                 ),
             )
 
@@ -440,7 +440,7 @@ def compile_exl3_roofline_launches(
                 sms,
                 st,
                 compile_spec=KernelCompileSpec.from_fields(
-                    tag, 5, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
+                    tag, 6, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
                 ),
             )
 
