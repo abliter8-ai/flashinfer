@@ -50,7 +50,6 @@ from collections.abc import Iterable
 from typing import Optional, Tuple
 
 import cuda.bindings.driver as cuda
-import cuda.bindings.runtime as cudart
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -3234,6 +3233,36 @@ def _stream_to_int(stream: Optional[object]) -> Optional[int]:
     return int(stream)
 
 
+def _raw_stream_device(stream_int: int) -> int:
+    """Resolve the CUDA device ordinal of a raw stream handle without invalidating capture."""
+    try:
+        handle = cuda.CUstream(stream_int)
+    except OverflowError as exc:
+        raise ValueError(f"invalid CUDA stream handle: {stream_int}") from exc
+    # Query the owning context through the driver API instead of cudaStreamGetDevice,
+    # which returns cudaErrorStreamCaptureUnsupported and invalidates active stream
+    # capture on drivers such as 580.x.
+    get_ctx_v2 = getattr(cuda, "cuStreamGetCtx_v2", None)
+    if get_ctx_v2 is not None:
+        error, ctx, _green_ctx = get_ctx_v2(handle)
+    else:
+        error, ctx = cuda.cuStreamGetCtx(handle)
+    if error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid CUDA stream handle: {error.name}")
+    if ctx is None or int(ctx) == 0:
+        raise ValueError("invalid CUDA stream handle: null CUDA context")
+    (push_error,) = cuda.cuCtxPushCurrent(ctx)
+    if push_error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid CUDA stream handle: {push_error.name}")
+    try:
+        dev_error, stream_device = cuda.cuCtxGetDevice()
+        if dev_error != cuda.CUresult.CUDA_SUCCESS:
+            raise ValueError(f"invalid CUDA stream handle: {dev_error.name}")
+        return int(stream_device)
+    finally:
+        cuda.cuCtxPopCurrent()
+
+
 def _torch_stream(stream: Optional[object], device: torch.device) -> torch.cuda.Stream:
     device_index = int(
         device.index if device.index is not None else torch.cuda.current_device()
@@ -3244,20 +3273,23 @@ def _torch_stream(stream: Optional[object], device: torch.device) -> torch.cuda.
         target = stream
     else:
         stream_int = _stream_to_int(stream)
+        assert stream_int is not None
         if stream_int == 0:
             target = torch.cuda.default_stream(device)
+        elif stream_int < 0:
+            raise ValueError(f"invalid CUDA stream handle: {stream_int}")
         else:
-            error, stream_device = cudart.cudaStreamGetDevice(
-                cudart.cudaStream_t(stream_int)
-            )
-            if error != cudart.cudaError_t.cudaSuccess:
-                raise ValueError(f"invalid CUDA stream handle: {error.name}")
-            if int(stream_device) != device_index:
-                raise ValueError(
-                    f"stream is on cuda:{stream_device}, but BMM operands are on "
-                    f"cuda:{device_index}"
-                )
-            target = torch.cuda.ExternalStream(stream_int, device=device)
+            current = torch.cuda.current_stream(device)
+            if stream_int == int(current.cuda_stream):
+                target = current
+            else:
+                stream_device = _raw_stream_device(stream_int)
+                if stream_device != device_index:
+                    raise ValueError(
+                        f"stream is on cuda:{stream_device}, but BMM operands are on "
+                        f"cuda:{device_index}"
+                    )
+                target = torch.cuda.ExternalStream(stream_int, device=device)
     if target.device.index != device_index:
         raise ValueError(
             f"stream is on {target.device}, but BMM operands are on cuda:{device_index}"
