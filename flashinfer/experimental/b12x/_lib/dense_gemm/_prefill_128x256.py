@@ -85,7 +85,7 @@ from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
     st_global_release_i32,
 )
-from b12x._lib.utils.device import require_min_compute_sms
+from b12x._lib.utils.device import capture_kernel_sm_scope
 from b12x._lib.utils.l2 import (
     DEFAULT_L2_CACHE_BYTES,
     l2_working_set_threshold_bytes,
@@ -251,27 +251,24 @@ def split_streamk_workspace(
     return sk_partials, sk_locks, max_sk_slots
 
 
-def require_streamk_min_compute_sms(
+def streamk_launch_sm_scope(
     sm_count: int,
     *,
     device: torch.device | int | str | None = None,
     stream: object | None = None,
+    available_sms: int | None = None,
     owner: str = "Prefill128x256Mxfp8Kernel (Stream-K)",
-) -> int:
-    """Enforce active SM co-residency and record ``min_compute_sms`` for Stream-K launches.
-
-    Prefill128x256 Stream-K launches ``sm_count`` 1-CTA/SM blocks non-cooperatively
-    and uses turn-ordered ``spin_wait_global_ge_i32`` reductions across CTAs;
-    all ``sm_count`` blocks must be simultaneously resident to prevent deadlock.
-    """
-    required_sms = int(sm_count)
-    require_min_compute_sms(
-        required_sms,
+):
+    """Context manager guarding a reducible cooperative Stream-K launch and attributing its node."""
+    return capture_kernel_sm_scope(
+        int(sm_count),
         device=device,
         stream=stream,
+        available_sms=available_sms,
         owner=owner,
+        cooperative_grid_policy="clamp_largest_axis",
+        min_compute_sms=1,
     )
-    return required_sms
 
 
 @dsl_user_op
@@ -703,14 +700,7 @@ class Prefill128x256Mxfp8Kernel:
             grid_x = total_tiles
         if grid_x < Int32(1):
             grid_x = Int32(1)
-        if cutlass.const_expr(self.use_streamk):
-            if sk_tiles > Int32(0):
-                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
-                    grid=[1, 1, 1],
-                    block=[256, 1, 1],
-                    stream=stream,
-                )
-        self.kernel_v15(
+        kernel_args = (
             tma_atom_a,
             tma_tensor_a,
             tma_atom_b,
@@ -737,13 +727,38 @@ class Prefill128x256Mxfp8Kernel:
             self.sfb_smem_layout_staged,
             self.epi_smem_layout_staged,
             alpha,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[self.threads_per_cta, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=self.use_pdl,
         )
+        if cutlass.const_expr(self.use_streamk):
+            if sk_tiles > Int32(0):
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
+                    grid=[1, 1, 1],
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
+                self.kernel_v15(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    cooperative=True,
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.kernel_v15(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+        else:
+            self.kernel_v15(*kernel_args).launch(
+                grid=[grid_x, 1, 1],
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     # -----------------------------------------------------------------------
     # Shared device helpers (consumer K-loop, producer K-loop, epilogues)
@@ -3720,14 +3735,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         if grid_x < Int32(1):
             grid_x = Int32(1)
 
-        if cutlass.const_expr(self.use_streamk):
-            if sk_tiles > Int32(0):
-                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
-                    grid=[1, 1, 1],
-                    block=[256, 1, 1],
-                    stream=stream,
-                )
-        self.kernel_swiglu(
+        kernel_args = (
             tma_atom_a,
             tma_tensor_a,
             tma_atom_b128,
@@ -3752,13 +3760,38 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             self.sfb_smem_layout_staged,
             self.epi_smem_layout_staged,
             alpha,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[self.threads_per_cta, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=self.use_pdl,
         )
+        if cutlass.const_expr(self.use_streamk):
+            if sk_tiles > Int32(0):
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
+                    grid=[1, 1, 1],
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
+                self.kernel_swiglu(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    cooperative=True,
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.kernel_swiglu(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+        else:
+            self.kernel_swiglu(*kernel_args).launch(
+                grid=[grid_x, 1, 1],
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.kernel
     def kernel_swiglu(

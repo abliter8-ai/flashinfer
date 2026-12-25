@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -30,6 +30,7 @@ from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import (
+    capture_kernel_sm_scope,
     current_cuda_stream,
     effective_cooperative_sms,
     get_active_sm_count,
@@ -2969,6 +2970,42 @@ def bind_mixed_trellis(
     )
 
 
+def _mixed_trellis_launch_grid_and_scope(
+    *,
+    device: torch.device,
+    sms: int,
+    blocks_per_sm: int,
+    reserve_sms: int,
+    stream: cuda.CUstream,
+    owner: str,
+) -> tuple[int, Any]:
+    resolved_blocks_per_sm = max(1, int(blocks_per_sm))
+    resolved_reserve_sms = int(reserve_sms)
+    active_sms = get_active_sm_count(device, stream=stream)
+    grid_x = max(
+        resolved_blocks_per_sm
+        * effective_cooperative_sms(
+            device,
+            resolved_reserve_sms,
+            stream=stream,
+            available_sms=min(int(sms), active_sms),
+        ),
+        1,
+    )
+    required_sms = (grid_x + resolved_blocks_per_sm - 1) // resolved_blocks_per_sm
+    scope = capture_kernel_sm_scope(
+        required_sms,
+        device=device,
+        stream=stream,
+        available_sms=active_sms,
+        owner=owner,
+        reserve_sms=resolved_reserve_sms,
+        cooperative_grid_policy="clamp_largest_axis",
+        min_compute_sms=1,
+    )
+    return grid_x, scope
+
+
 def run_bound_mixed_trellis(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -3049,66 +3086,63 @@ def run_bound_mixed_trellis(
         expert_counts=buffers.expert_counts,
     )
     stream = current_cuda_stream()
-    launch.compiled(
-        make_ptr(
-            _cutlass_element_dtype(launch.rotation_input_dtype),
-            x.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        buffers.rotation_gate.view(-1),
-        buffers.rotation_up.view(-1),
-        *binding.tier_pointers[0],
-        *binding.tier_pointers[1],
-        buffers.fc1.view(-1),
-        buffers.activated.view(-1),
-        buffers.fc2.view(-1),
-        packed,
-        block_experts,
-        packed_count,
-        binding.descriptor_map_ptr,
-        make_ptr(
-            cutlass.Float32,
-            topk_weights.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        buffers.fc1_scratch,
-        buffers.fc2_scratch,
-        buffers.workspace,
-        binding.intermediate_rotations_ptr,
-        binding.gate_suh_ptr,
-        binding.up_suh_ptr,
-        make_ptr(
-            cutlass.Uint8,
-            launch.trellis_lut.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        Int32(launch.tier0_num_experts),
-        Int32(launch.tier1_num_experts),
-        Int32(binding.fc2_counts[0]),
-        Int32(binding.fc2_counts[1]),
-        m,
-        max(
-            int(launch.blocks_per_sm)
-            * effective_cooperative_sms(
-                binding.device,
-                int(launch.reserve_sms),
-                stream=stream,
-                available_sms=min(
-                    int(launch.sms),
-                    get_active_sm_count(binding.device, stream=stream),
-                ),
-            ),
-            1,
-        ),
-        stream,
-        tier0_gate_experts=Int32(binding.gate_counts[0]),
-        tier1_gate_experts=Int32(binding.gate_counts[1]),
-        tier0_up_experts=Int32(binding.up_counts[0]),
-        tier1_up_experts=Int32(binding.up_counts[1]),
+    grid_x, sm_scope = _mixed_trellis_launch_grid_and_scope(
+        device=binding.device,
+        sms=launch.sms,
+        blocks_per_sm=launch.blocks_per_sm,
+        reserve_sms=launch.reserve_sms,
+        stream=stream,
+        owner="W4A16MixedTrellisKernel",
     )
+    with sm_scope:
+        launch.compiled(
+            make_ptr(
+                _cutlass_element_dtype(launch.rotation_input_dtype),
+                x.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            buffers.rotation_gate.view(-1),
+            buffers.rotation_up.view(-1),
+            *binding.tier_pointers[0],
+            *binding.tier_pointers[1],
+            buffers.fc1.view(-1),
+            buffers.activated.view(-1),
+            buffers.fc2.view(-1),
+            packed,
+            block_experts,
+            packed_count,
+            binding.descriptor_map_ptr,
+            make_ptr(
+                cutlass.Float32,
+                topk_weights.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            buffers.fc1_scratch,
+            buffers.fc2_scratch,
+            buffers.workspace,
+            binding.intermediate_rotations_ptr,
+            binding.gate_suh_ptr,
+            binding.up_suh_ptr,
+            make_ptr(
+                cutlass.Uint8,
+                launch.trellis_lut.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            Int32(launch.tier0_num_experts),
+            Int32(launch.tier1_num_experts),
+            Int32(binding.fc2_counts[0]),
+            Int32(binding.fc2_counts[1]),
+            m,
+            grid_x,
+            stream,
+            tier0_gate_experts=Int32(binding.gate_counts[0]),
+            tier1_gate_experts=Int32(binding.gate_counts[1]),
+            tier0_up_experts=Int32(binding.up_counts[0]),
+            tier1_up_experts=Int32(binding.up_counts[1]),
+        )
     launch.topk_sum.compiled(
         make_ptr(
             cutlass.Float16,
@@ -3413,72 +3447,68 @@ def run_bound_mixed_trellis3(
         expert_counts=buffers.expert_counts,
     )
     stream = current_cuda_stream()
-
-    launch.compiled(
-        make_ptr(
-            _cutlass_element_dtype(launch.rotation_input_dtype),
-            x.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        buffers.rotation_gate.view(-1),
-        buffers.rotation_up.view(-1),
-        *binding.tier_pointers[0],
-        *binding.tier_pointers[1],
-        *binding.tier_pointers[2],
-        buffers.fc1.view(-1),
-        buffers.activated.view(-1),
-        buffers.fc2.view(-1),
-        packed,
-        block_experts,
-        packed_count,
-        binding.descriptor_map_ptr,
-        make_ptr(
-            cutlass.Float32,
-            topk_weights.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        buffers.fc1_scratch,
-        buffers.fc2_scratch,
-        buffers.workspace,
-        binding.intermediate_rotations_ptr,
-        binding.gate_suh_ptr,
-        binding.up_suh_ptr,
-        make_ptr(
-            cutlass.Uint8,
-            launch.trellis_lut.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        Int32(int(launch.tier0_num_experts)),
-        Int32(int(launch.tier1_num_experts)),
-        Int32(int(launch.tier2_num_experts)),
-        Int32(binding.fc2_counts[0]),
-        Int32(binding.fc2_counts[1]),
-        Int32(binding.fc2_counts[2]),
-        m,
-        max(
-            int(launch.blocks_per_sm)
-            * effective_cooperative_sms(
-                binding.device,
-                int(launch.reserve_sms),
-                stream=stream,
-                available_sms=min(
-                    int(launch.sms),
-                    get_active_sm_count(binding.device, stream=stream),
-                ),
-            ),
-            1,
-        ),
-        stream,
-        tier0_gate_experts=Int32(binding.gate_counts[0]),
-        tier1_gate_experts=Int32(binding.gate_counts[1]),
-        tier2_gate_experts=Int32(binding.gate_counts[2]),
-        tier0_up_experts=Int32(binding.up_counts[0]),
-        tier1_up_experts=Int32(binding.up_counts[1]),
-        tier2_up_experts=Int32(binding.up_counts[2]),
+    grid_x, sm_scope = _mixed_trellis_launch_grid_and_scope(
+        device=binding.device,
+        sms=launch.sms,
+        blocks_per_sm=launch.blocks_per_sm,
+        reserve_sms=launch.reserve_sms,
+        stream=stream,
+        owner="W4A16MixedTrellis3Kernel",
     )
+    with sm_scope:
+        launch.compiled(
+            make_ptr(
+                _cutlass_element_dtype(launch.rotation_input_dtype),
+                x.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            buffers.rotation_gate.view(-1),
+            buffers.rotation_up.view(-1),
+            *binding.tier_pointers[0],
+            *binding.tier_pointers[1],
+            *binding.tier_pointers[2],
+            buffers.fc1.view(-1),
+            buffers.activated.view(-1),
+            buffers.fc2.view(-1),
+            packed,
+            block_experts,
+            packed_count,
+            binding.descriptor_map_ptr,
+            make_ptr(
+                cutlass.Float32,
+                topk_weights.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            buffers.fc1_scratch,
+            buffers.fc2_scratch,
+            buffers.workspace,
+            binding.intermediate_rotations_ptr,
+            binding.gate_suh_ptr,
+            binding.up_suh_ptr,
+            make_ptr(
+                cutlass.Uint8,
+                launch.trellis_lut.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            Int32(int(launch.tier0_num_experts)),
+            Int32(int(launch.tier1_num_experts)),
+            Int32(int(launch.tier2_num_experts)),
+            Int32(binding.fc2_counts[0]),
+            Int32(binding.fc2_counts[1]),
+            Int32(binding.fc2_counts[2]),
+            m,
+            grid_x,
+            stream,
+            tier0_gate_experts=Int32(binding.gate_counts[0]),
+            tier1_gate_experts=Int32(binding.gate_counts[1]),
+            tier2_gate_experts=Int32(binding.gate_counts[2]),
+            tier0_up_experts=Int32(binding.up_counts[0]),
+            tier1_up_experts=Int32(binding.up_counts[1]),
+            tier2_up_experts=Int32(binding.up_counts[2]),
+        )
     launch.topk_sum.compiled(
         make_ptr(
             cutlass.Float16,

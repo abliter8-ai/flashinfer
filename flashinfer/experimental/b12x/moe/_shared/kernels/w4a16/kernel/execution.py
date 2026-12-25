@@ -1915,6 +1915,7 @@ def run_w4a16_moe(
             launcher=fused,
             fc1_compact_span=fc1_compact_span,
             fc2_compact_span=fc2_compact_span,
+            active_sms=_lt_sms,
         )
     else:
         torch.ops.b12x.w4a16_fused_moe_launch(

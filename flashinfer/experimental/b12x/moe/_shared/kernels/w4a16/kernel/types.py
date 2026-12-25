@@ -117,6 +117,7 @@ class W4A16FusedMoeCompileResult:
     barrier_workspace_words: int = 0
     fc1_pipeline_stages: int = -1
     fc2_pipeline_stages: int = -1
+    cooperative_launch: bool = True
 
 
 @dataclass(frozen=True)
