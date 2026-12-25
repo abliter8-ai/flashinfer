@@ -1325,6 +1325,7 @@ def test_trellismx_shared_expert_pre_and_post_parity_tp1(m: int, shared_inter: i
         rank=0,
         max_tokens=max_tokens,
         epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        emit_next_mxfp8=False,
     )
     assert pre.layout == post.layout
     scratch = torch.empty((pre.layout.total_bytes,), dtype=torch.uint8, device=device)
@@ -1526,6 +1527,7 @@ def test_trellismx_prepared_api_non_current_stream_and_metadata_guards() -> None
         p8_input_mode="1plane",
         rp2_stride=0,
         fp16_route_output=False,
+        emit_next_mxfp8=False,
     )
     plan = plan_decode_layer(
         query, override=DecodeLayerConfig(transport="bypass", use_pdl=False)
@@ -1659,3 +1661,296 @@ def test_trellismx_prepared_api_non_current_stream_and_metadata_guards() -> None
         assert torch.isfinite(resid_out).all()
         assert torch.isfinite(next_y_norm).all()
         assert resid_out.float().abs().max().item() > 1e-2
+        ref_res = resid_out.clone()
+        ref_yn = next_y_norm.clone()
+
+        # 4) Integer stream=0 resolves to torch.cuda.default_stream(device) (NEVER ExternalStream(0)!)
+        #    and keeps all 3 stages ordered on the default stream with bit-exact output.
+        stage2_streams.clear()
+        resid_out.zero_()
+        next_y_norm.zero_()
+        with torch.cuda.stream(nonblocking_stream):
+            run_trellismx_decode_layer(
+                plan,
+                p8_moe=p8_stub,
+                p8_scratch=p8_scratch,
+                scratch=scratch,
+                resid_in=resid_in,
+                resid_out=resid_out,
+                stream=0,
+                pre_kwargs=pre_kw,
+                post_kwargs=post_kw,
+            )
+        torch.cuda.default_stream(device).synchronize()
+        assert stage2_streams == [int(torch.cuda.default_stream(device).cuda_stream)]
+        assert torch.equal(resid_out.view(torch.uint16), ref_res.view(torch.uint16))
+        assert torch.equal(next_y_norm.view(torch.uint16), ref_yn.view(torch.uint16))
+
+        # 5) Undersized p8_scale_flat (and p8_packed_a) and omitted required tensors fail closed.
+        with pytest.raises(ValueError, match="p8_scale_flat"):
+            state.runner(
+                resid_in=resid_in,
+                gate_up_suh=gu_suh,
+                p8_packed_a=p8_packed_a,
+                p8_scale_flat=p8_scale_flat[:, :1].contiguous(),
+                scratch=scratch,
+                **pre_kw,
+            )
+        bad_pre_kw = dict(pre_kw)
+        bad_pre_kw["correction_bias"] = None
+        with pytest.raises(ValueError, match="correction_bias"):
+            state.runner(
+                resid_in=resid_in,
+                gate_up_suh=gu_suh,
+                p8_packed_a=p8_packed_a,
+                p8_scale_flat=p8_scale_flat,
+                scratch=scratch,
+                **bad_pre_kw,
+            )
+
+
+def test_trellismx_rp2_undersized_p8_scale_flat_rejected():
+    """Standalone TrellisMXPreFfnKernel RP2 runner rejects undersized p8_scale_flat before launch."""
+    _require_sm120()
+    device = torch.device("cuda:0")
+    hidden_size, experts, top_k = 1024, 32, 4
+    m, max_tokens, rp2_stride = 4, 8, 16
+    local_groups, rank_dim, group_width = 1, 128, 512
+
+    pre = compile_trellismx_decode_pre_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        p8_input_mode="rp2",
+        rp2_stride=rp2_stride,
+    )
+    scratch = torch.empty((pre.layout.total_bytes,), dtype=torch.uint8, device=device)
+    init_trellismx_decode_scratch(scratch, pre.layout)
+    full_rows = rp2_stride + m
+    common = dict(
+        attn_out=torch.zeros(
+            (m, local_groups * group_width), dtype=torch.bfloat16, device=device
+        ),
+        resid_in=torch.zeros((m, 4, hidden_size), dtype=torch.bfloat16, device=device),
+        wo_a_w=torch.zeros(
+            (local_groups, rank_dim, group_width), dtype=torch.uint8, device=device
+        ),
+        wo_a_s=torch.full(
+            (local_groups, 128 * (group_width // 32)),
+            127,
+            dtype=torch.uint8,
+            device=device,
+        ),
+        wo_b_w=torch.zeros(
+            (hidden_size, local_groups * rank_dim), dtype=torch.uint8, device=device
+        ),
+        wo_b_s=torch.full(
+            (((hidden_size + 127) // 128) * 128 * (local_groups * rank_dim // 32),),
+            127,
+            dtype=torch.uint8,
+            device=device,
+        ),
+        attn_fn=torch.zeros((24, 4 * hidden_size), dtype=torch.float32, device=device),
+        attn_scale=torch.ones((3,), dtype=torch.float32, device=device),
+        attn_bias=torch.zeros((24,), dtype=torch.float32, device=device),
+        ffn_norm_w=torch.ones((hidden_size,), dtype=torch.bfloat16, device=device),
+        router_w=torch.zeros(
+            (experts, hidden_size), dtype=torch.bfloat16, device=device
+        ),
+        gate_up_suh=torch.ones((hidden_size,), dtype=torch.float16, device=device),
+        scratch=scratch,
+        positions=torch.zeros((m,), dtype=torch.int64, device=device),
+        cos_sin=torch.zeros((16, 64), dtype=torch.float32, device=device),
+        correction_bias=torch.zeros((experts,), dtype=torch.float32, device=device),
+    )
+    good_pa = torch.zeros((full_rows, hidden_size), dtype=torch.uint8, device=device)
+    short_sf = torch.zeros((m, hidden_size // 32), dtype=torch.uint8, device=device)
+    with pytest.raises(ValueError, match="p8_scale_flat"):
+        pre(p8_packed_a=good_pa, p8_scale_flat=short_sf, **common)
+    short_pa = torch.zeros((m, hidden_size), dtype=torch.uint8, device=device)
+    good_sf = torch.zeros(
+        (full_rows, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    with pytest.raises(ValueError, match="p8_packed_a"):
+        pre(p8_packed_a=short_pa, p8_scale_flat=good_sf, **common)
+
+
+def test_trellismx_wide_hidden_8704_tail_rmsnorm():
+    """Verify TrellisMX PreFfn + PostFfn RMSNorm accumulates tiles >= 32 (H=8704 -> 34 tiles, tail-only)."""
+    _require_sm120()
+    device = torch.device("cuda:0")
+    hidden_size = 8704  # 17 x 512 = 34 x 256-col tiles (> 32 warp lanes!)
+    m, max_tokens = 4, 8
+    experts, top_k = 32, 4
+    local_groups, rank_dim, group_width = 1, 128, 512
+
+    gen = torch.Generator(device=device).manual_seed(8704)
+    resid_in = torch.zeros((m, 4, hidden_size), dtype=torch.bfloat16, device=device)
+    resid_in[:, :, 8192:] = (
+        torch.randn((m, 4, 512), generator=gen, device=device) * 1.5
+    ).to(torch.bfloat16)
+    attn_out = torch.zeros(
+        (m, local_groups * group_width), dtype=torch.bfloat16, device=device
+    )
+    positions = torch.randint(
+        0, 16, (m,), generator=gen, device=device, dtype=torch.int64
+    )
+    cos_sin = (
+        torch.randn((32, 64), generator=gen, device=device, dtype=torch.float32) * 0.5
+    )
+    wo_a_w, wo_a_s, _ = _quantize_mxfp8_linear_weight(
+        torch.randn((rank_dim, group_width), generator=gen, device=device) * 0.02
+    )
+    wo_a_w = wo_a_w.unsqueeze(0).contiguous()
+    wo_a_s = wo_a_s.unsqueeze(0).contiguous()
+    wo_b_w, wo_b_s, _ = _quantize_mxfp8_linear_weight(
+        torch.randn(
+            (hidden_size, local_groups * rank_dim), generator=gen, device=device
+        )
+        * 0.02
+    )
+    attn_fn = torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.02
+    attn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    attn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    ffn_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+    ffn_fn = torch.randn((24, 4 * hidden_size), generator=gen, device=device) * 0.02
+    ffn_scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+    ffn_bias = torch.randn((24,), generator=gen, device=device) * 0.1
+    next_norm_w = (
+        1.0 + torch.randn((hidden_size,), generator=gen, device=device) * 0.1
+    ).to(torch.bfloat16)
+    router_w = (
+        torch.randn((experts, hidden_size), generator=gen, device=device) * 0.05
+    ).to(torch.bfloat16)
+    correction_bias = torch.randn((experts,), generator=gen, device=device) * 0.05
+    gu_suh, dn_svh = _make_random_p8_signs(
+        hidden_size=hidden_size, device=device, seed=8705
+    )
+
+    pre = compile_trellismx_decode_pre_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+    )
+    post = compile_trellismx_decode_post_ffn(
+        0,
+        hidden_size=hidden_size,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        emit_next_mxfp8=False,
+    )
+    scratch = torch.empty((pre.layout.total_bytes,), dtype=torch.uint8, device=device)
+    init_trellismx_decode_scratch(scratch, pre.layout)
+    p8_packed_a = torch.zeros((m, hidden_size), dtype=torch.uint8, device=device)
+    p8_scale_flat = torch.zeros(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    pre(
+        attn_out=attn_out,
+        resid_in=resid_in,
+        wo_a_w=wo_a_w,
+        wo_a_s=wo_a_s,
+        wo_b_w=wo_b_w,
+        wo_b_s=wo_b_s,
+        attn_fn=attn_fn,
+        attn_scale=attn_scale,
+        attn_bias=attn_bias,
+        ffn_norm_w=ffn_norm_w,
+        router_w=router_w,
+        gate_up_suh=gu_suh,
+        p8_packed_a=p8_packed_a,
+        p8_scale_flat=p8_scale_flat,
+        scratch=scratch,
+        positions=positions,
+        cos_sin=cos_sin,
+        correction_bias=correction_bias,
+    )
+    route_out = torch.zeros((m, top_k, hidden_size), dtype=torch.float32, device=device)
+    resid_out = torch.empty_like(resid_in)
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+    post(
+        route_output=route_out,
+        down_svh=dn_svh,
+        resid_out=resid_out,
+        scratch=scratch,
+        rows=m,
+        ffn_fn=ffn_fn,
+        ffn_scale=ffn_scale,
+        ffn_bias=ffn_bias,
+        next_norm_w=next_norm_w,
+        next_y_norm=next_y_norm,
+        next_pre_mix=next_pre_mix,
+    )
+    torch.cuda.synchronize(device)
+
+    attn_pre, attn_post, attn_comb = mhc_fn_sinkhorn_reference(
+        resid_in, attn_fn, attn_scale, attn_bias
+    )
+    pre_ref = mhc_post_contract_norm_reference(
+        torch.zeros((m, hidden_size), dtype=torch.bfloat16, device=device),
+        resid_in,
+        attn_post,
+        attn_comb,
+        attn_pre,
+        ffn_norm_w,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    got_y_ffn = (
+        scratch.narrow(0, pre.layout.y_ffn_norm_off, m * hidden_size * 2)
+        .view(torch.bfloat16)
+        .view(m, hidden_size)
+    )
+    assert got_y_ffn[:, 8192:].float().norm().item() > 1.0
+    _assert_close_cos(
+        got_y_ffn,
+        pre_ref["y_norm"],
+        label="TrellisMX H=8704 tail-only y_ffn_norm",
+        min_cos=0.9999,
+        max_rel_l2=0.01,
+    )
+    resid_mid = pre_ref["resid_out"]
+    ffn_pre, ffn_post, ffn_comb = mhc_fn_sinkhorn_reference(
+        resid_mid, ffn_fn, ffn_scale, ffn_bias
+    )
+    post_ref = mhc_post_contract_norm_reference(
+        torch.zeros((m, hidden_size), dtype=torch.bfloat16, device=device),
+        resid_mid,
+        ffn_post,
+        ffn_comb,
+        ffn_pre,
+        next_norm_w,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    _assert_close_cos(
+        next_y_norm,
+        post_ref["y_norm"],
+        label="TrellisMX H=8704 tail-only next_y_norm",
+        min_cos=0.9999,
+        max_rel_l2=0.01,
+    )

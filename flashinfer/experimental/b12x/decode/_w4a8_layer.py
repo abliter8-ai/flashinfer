@@ -211,6 +211,7 @@ from ._tile_ar import (
     TILE_COLS,
     TILE_PACKS,
     encode_slot_mode,
+    resolve_and_validate_tile_ar_config,
     resolve_tile_ar_transport,
     tile_ar_advance_epoch_direct,
     tile_ar_advance_epoch_epilogue,
@@ -221,6 +222,8 @@ from ._tile_ar import (
     tile_ar_read_epoch_only,
     tile_ar_recv_tile_warp,
     tile_ar_slot_and_bank_offset,
+    validate_decode_geometry,
+    validate_tile_ar_ipc_params,
 )
 from ._midm_ops import (
     router_midm_smem_x_n16_cta,
@@ -4812,7 +4815,7 @@ class W4A8DecodeLayerKernel:
         max_tokens: int = 16,
         weight_pack: str = W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
         csf_inline: bool = False,
-        transport: str = "oneshot",
+        transport: str | None = None,
         mlp_transport: str | None = None,
         wire_mode: str = "bf16",
         epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
@@ -4844,40 +4847,38 @@ class W4A8DecodeLayerKernel:
         ffn_only: bool = False,
         use_pdl: bool = True,
     ) -> None:
-        if hidden_size <= 0 or hidden_size % TILE_COLS != 0:
-            raise ValueError(
-                f"hidden_size must be a multiple of {TILE_COLS}, got {hidden_size}"
-            )
-        if inter_local < 64 or inter_local % 64 != 0:
-            raise ValueError(
-                f"inter_local must be a multiple of 64 >= 64, got {inter_local}"
-            )
         if epilogue_mode not in VALID_EPILOGUE_MODES:
             raise ValueError(f"invalid epilogue_mode {epilogue_mode!r}")
-        if not 1 <= max_tokens <= GB202_MID_M_MAX_TOKENS:
-            raise ValueError(
-                f"max_tokens must be in [1, {GB202_MID_M_MAX_TOKENS}], got {max_tokens}"
+        validate_decode_geometry(
+            backend=("w4a8_ffn" if ffn_only else "w4a8"),
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            group_width=group_width,
+            shared_inter=shared_inter,
+            world_size=world_size,
+            rank=rank,
+            max_tokens=max_tokens,
+            fuse_inv_rope=fuse_inv_rope,
+            head_dim=head_dim,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            has_attn_fn=has_attn_fn,
+            check_wo=(not ffn_only),
+        )
+        eff_transport, eff_mlp_transport, eff_wire_mode = (
+            resolve_and_validate_tile_ar_config(
+                world_size=world_size,
+                rank=rank,
+                transport=transport,
+                wire_mode=wire_mode,
+                mlp_transport=mlp_transport,
+                check_mlp_transport=True,
             )
-        if shared_inter < 0 or (shared_inter > 0 and shared_inter % 64 != 0):
-            raise ValueError(
-                f"shared_inter must be 0 or a multiple of 64 >= 64, got {shared_inter}"
-            )
-        if not ffn_only:
-            if int(local_groups) <= 0:
-                raise ValueError(f"local_groups must be >= 1, got {local_groups}")
-            if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
-                raise ValueError(
-                    f"rank_dim must be a positive multiple of 128, got {rank_dim}"
-                )
-            if int(group_width) < 128 or int(group_width) % 128 != 0:
-                raise ValueError(
-                    f"group_width must be a positive multiple of 128, got {group_width}"
-                )
-            if fuse_inv_rope and int(group_width) % int(head_dim) != 0:
-                raise ValueError(
-                    f"fuse_inv_rope=True requires group_width % head_dim ({head_dim}) == 0, "
-                    f"got {group_width}"
-                )
+        )
 
         self.hidden_size = int(hidden_size)
         self.num_tiles = self.hidden_size // TILE_COLS
@@ -4902,9 +4903,9 @@ class W4A8DecodeLayerKernel:
             self.weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
         )
         self.csf_inline = bool(csf_inline)
-        self.transport = str(transport)
-        self.mlp_transport = str(transport if mlp_transport is None else mlp_transport)
-        self.wire_mode = str(wire_mode)
+        self.transport = eff_transport
+        self.mlp_transport = eff_mlp_transport
+        self.wire_mode = eff_wire_mode
         self.mlp_wire_mode = "bf16" if self.mlp_transport != "rsag" else self.wire_mode
         self.epilogue_mode = int(epilogue_mode)
         self.has_attn_fn = bool(has_attn_fn)
@@ -4932,6 +4933,10 @@ class W4A8DecodeLayerKernel:
         self.emit_next_mxfp8 = bool(emit_next_mxfp8)
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
+        if int(num_banks) < 1:
+            raise ValueError(
+                f"W4A8DecodeLayerKernel requires num_banks >= 1, got {num_banks}"
+            )
         self.num_banks = int(num_banks)
         self.ffn_only = bool(ffn_only)
         self.use_pdl = bool(use_pdl)
@@ -13654,15 +13659,6 @@ class W4A8DecodeLayerKernel:
         )
         use_multiwarp_tk = can_6warp_multi_tk or can_4warp_multi_tk
         tk_warps_per_row = 6 if can_6warp_multi_tk else 4
-        can_midm_fast_router = (
-            (not self.is_small_m)
-            and (not self.use_midm_smem_x_router)
-            and (self.num_warps == 8)
-            and (self.score_func in ("sigmoid", "sqrtsoftplus"))
-            and (self.experts % 32 == 0)
-            and (self.router_split_k > 1)
-            and (self.top_k <= 8)
-        )
         can_fast_router = (
             self.is_small_m
             and (self.num_warps == 4)
@@ -14162,7 +14158,7 @@ class W4A8DecodeLayerKernel:
                                 )
                 if not use_fast_router:
                     use_par_pk = (
-                        (can_4warp_tk or can_midm_fast_router)
+                        can_4warp_tk
                         and (self.router_split_k > 1)
                         and (self.experts % 16 == 0)
                     )
@@ -14256,110 +14252,6 @@ class W4A8DecodeLayerKernel:
                                 done_slot=r_done_slot,
                                 counter_stride_bytes=128,
                             )
-                        elif const_expr(can_midm_fast_router):
-                            if rows <= Int32(8):
-                                router_gemv_topk_cta(
-                                    _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                                    load_arg_ptr(args_ptr, W4A8_ARG_ROUTER_W, BFloat16),
-                                    _sptr(
-                                        work_ptr, Float32, layout.router_partials_off
-                                    ),
-                                    _sptr(
-                                        scratch_ptr, Int32, layout.router_counter_off
-                                    ),
-                                    _sptr(work_ptr, Float32, layout.router_logits_off),
-                                    _flat(
-                                        _sptr(
-                                            work_ptr, Float32, layout.router_logits_off
-                                        ),
-                                        28,
-                                    ),
-                                    _flat(
-                                        _sptr(
-                                            work_ptr, Float32, layout.topk_logits_off
-                                        ),
-                                        24,
-                                    ),
-                                    _flat(
-                                        _sptr(work_ptr, Int32, layout.topk_ids_off), 24
-                                    ),
-                                    _flat(
-                                        _sptr(
-                                            work_ptr, Float32, layout.topk_weights_off
-                                        ),
-                                        24,
-                                    ),
-                                    corr_bias_p,
-                                    _flat(corr_bias_p, 20),
-                                    img_bias_p,
-                                    _flat(img_bias_p, 20),
-                                    img_mask_t,
-                                    num_valid_t,
-                                    _flat(
-                                        _sptr(work_ptr, Int32, layout.route_meta_off),
-                                        24,
-                                    ),
-                                    smem_partials,
-                                    smem_flag,
-                                    smem_base,
-                                    cta // Int32(self.router_split_k),
-                                    cta % Int32(self.router_split_k),
-                                    tid,
-                                    rows,
-                                    routed_scaling_factor,
-                                    hidden_size=self.hidden_size,
-                                    experts=self.experts,
-                                    top_k=self.top_k,
-                                    split_k=self.router_split_k,
-                                    num_warps=self.num_warps,
-                                    score_func=self.score_func,
-                                    renormalize=self.renormalize,
-                                    has_correction_bias=self.has_correction_bias,
-                                    has_image_bias=self.has_image_bias,
-                                    has_valid_tokens=self.has_valid_tokens,
-                                    bias_is_bf16=self.bias_is_bf16,
-                                    run_lpt_sort=False,
-                                    max_pairs=self.max_pairs,
-                                    max_group_rows=self.max_group_rows,
-                                    defer_topk=True,
-                                    signal_done=True,
-                                    inline_small_m_signal=True,
-                                    use_smem_sense=True,
-                                    mt_group=2,
-                                    prekey_ptr=_sptr(work_ptr, Uint8, r_pk_off),
-                                    use_parallel_prekey=use_par_pk,
-                                    padded_counters=True,
-                                    max_fast_rows=8,
-                                )
-                            else:
-                                router_midm_smem_cta(
-                                    _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
-                                    load_arg_ptr(args_ptr, W4A8_ARG_ROUTER_W, BFloat16),
-                                    _sptr(
-                                        work_ptr, Float32, layout.router_partials_off
-                                    ),
-                                    _sptr(
-                                        scratch_ptr, Int32, layout.router_counter_off
-                                    ),
-                                    _sptr(work_ptr, Float32, layout.router_logits_off),
-                                    _flat(
-                                        _sptr(
-                                            work_ptr, Float32, layout.router_logits_off
-                                        ),
-                                        28,
-                                    ),
-                                    smem_base,
-                                    smem_flag,
-                                    cta // Int32(self.router_split_k),
-                                    cta % Int32(self.router_split_k),
-                                    tid,
-                                    rows,
-                                    hidden_size=self.hidden_size,
-                                    experts=self.experts,
-                                    split_k=self.router_split_k,
-                                    signal_done=True,
-                                    expected_sense=(smem_flag[8] + Int32(1)),
-                                )
                         else:
                             router_midm_smem_cta(
                                 _sptr(work_ptr, BFloat16, layout.y_ffn_norm_off),
@@ -18184,7 +18076,7 @@ def _compile_w4a8_decode_cubin(
     max_tokens: int = 16,
     weight_pack: str = W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
     csf_inline: bool = False,
-    transport: str = "oneshot",
+    transport: str | None = None,
     mlp_transport: str | None = None,
     wire_mode: str = "bf16",
     epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
@@ -18215,7 +18107,16 @@ def _compile_w4a8_decode_cubin(
     use_pdl: bool = True,
 ):
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
-    eff_mlp_transport = transport if mlp_transport is None else str(mlp_transport)
+    eff_transport, eff_mlp_transport, eff_wire_mode = (
+        resolve_and_validate_tile_ar_config(
+            world_size=world_size,
+            rank=0,
+            transport=transport,
+            wire_mode=wire_mode,
+            mlp_transport=mlp_transport,
+            check_mlp_transport=True,
+        )
+    )
     kernel_cls = W4A8DecodeFfnKernel if ffn_only else W4A8DecodeLayerKernel
     kernel = kernel_cls(
         hidden_size=hidden_size,
@@ -18231,9 +18132,9 @@ def _compile_w4a8_decode_cubin(
         max_tokens=max_tokens,
         weight_pack=resolved_pack,
         csf_inline=csf_inline,
-        transport=transport,
+        transport=eff_transport,
         mlp_transport=eff_mlp_transport,
-        wire_mode=wire_mode,
+        wire_mode=eff_wire_mode,
         epilogue_mode=epilogue_mode,
         has_attn_fn=has_attn_fn,
         run_ffn_fn=run_ffn_fn,
@@ -18294,9 +18195,9 @@ def _compile_w4a8_decode_cubin(
         max_tokens,
         resolved_pack,
         csf_inline,
-        transport,
+        eff_transport,
         eff_mlp_transport,
-        wire_mode,
+        eff_wire_mode,
         epilogue_mode,
         has_attn_fn,
         run_ffn_fn,
@@ -18330,7 +18231,7 @@ def _compile_w4a8_decode_cubin(
             *fake_args,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 103, key
+                "decode.w4a8_ffn" if ffn_only else "decode.w4a8_layer", 104, key
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
         )
@@ -18362,7 +18263,7 @@ def compile_w4a8_decode_layer(
     max_tokens: int = 16,
     weight_pack: str = W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
     csf_inline: bool = False,
-    transport: str = "oneshot",
+    transport: str | None = None,
     mlp_transport: str | None = None,
     wire_mode: str = "bf16",
     epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
@@ -18395,6 +18296,16 @@ def compile_w4a8_decode_layer(
     use_pdl: bool = True,
 ):
     """Compile and cache a W4A8 persistent decode layer runner with residency & weight-pack checks."""
+    eff_transport, eff_mlp_transport, eff_wire_mode = (
+        resolve_and_validate_tile_ar_config(
+            world_size=world_size,
+            rank=rank,
+            transport=transport,
+            wire_mode=wire_mode,
+            mlp_transport=mlp_transport,
+            check_mlp_transport=True,
+        )
+    )
     bundle = _compile_w4a8_decode_cubin(
         ordinal,
         hidden_size=hidden_size,
@@ -18409,9 +18320,9 @@ def compile_w4a8_decode_layer(
         max_tokens=max_tokens,
         weight_pack=weight_pack,
         csf_inline=csf_inline,
-        transport=transport,
-        mlp_transport=mlp_transport,
-        wire_mode=wire_mode,
+        transport=eff_transport,
+        mlp_transport=eff_mlp_transport,
+        wire_mode=eff_wire_mode,
         epilogue_mode=epilogue_mode,
         has_attn_fn=has_attn_fn,
         run_ffn_fn=run_ffn_fn,
@@ -18523,16 +18434,125 @@ def compile_w4a8_decode_layer(
             raise ValueError(
                 f"batch size {m} exceeds compiled W4A8 decode capacity {kernel.max_tokens}"
             )
-        if kernel.world_size > 1 and (
-            int(peer_table_address) <= 0
-            or int(signal_table_address) <= 0
-            or int(shard_packs) <= 0
-            or int(region_packs) <= 0
+        missing_tensors: list[str] = []
+        if not kernel.ffn_only:
+            for name, val in (
+                ("wo_a_w", wo_a_w),
+                ("wo_a_s", wo_a_s),
+                ("wo_b_w", wo_b_w),
+                ("wo_b_s", wo_b_s),
+                ("ffn_norm_w", ffn_norm_w),
+            ):
+                if val is None:
+                    missing_tensors.append(name)
+            if kernel.fuse_inv_rope:
+                if positions is None:
+                    missing_tensors.append("positions")
+                if cos_sin is None:
+                    missing_tensors.append("cos_sin")
+            if kernel.has_attn_fn:
+                for name, val in (
+                    ("attn_fn", attn_fn),
+                    ("attn_scale", attn_scale),
+                    ("attn_bias", attn_bias),
+                ):
+                    if val is None:
+                        missing_tensors.append(name)
+            else:
+                for name, val in (
+                    ("attn_post_in", attn_post_in),
+                    ("attn_comb_in", attn_comb_in),
+                    ("attn_pre_in", attn_pre_in),
+                ):
+                    if val is None:
+                        missing_tensors.append(name)
+            if kernel.has_token_scale and token_scale is None:
+                missing_tensors.append("token_scale")
+        if kernel.has_correction_bias and correction_bias is None:
+            missing_tensors.append("correction_bias")
+        if kernel.has_image_bias:
+            if image_bias is None:
+                missing_tensors.append("image_bias")
+            if image_mask is None:
+                missing_tensors.append("image_mask")
+        if kernel.has_valid_tokens and num_valid_tokens is None:
+            missing_tensors.append("num_valid_tokens")
+        if kernel.has_shared_expert:
+            for name, val in (
+                ("sh_gu_w", sh_gu_w),
+                ("sh_gu_s", sh_gu_s),
+                ("sh_down_w", sh_down_w),
+                ("sh_down_s", sh_down_s),
+            ):
+                if val is None:
+                    missing_tensors.append(name)
+        if kernel.run_ffn_fn:
+            for name, val in (
+                ("ffn_fn", ffn_fn),
+                ("ffn_scale", ffn_scale),
+                ("ffn_bias", ffn_bias),
+            ):
+                if val is None:
+                    missing_tensors.append(name)
+        else:
+            if ffn_post_in is None:
+                missing_tensors.append("ffn_post_in")
+            if ffn_comb_in is None:
+                missing_tensors.append("ffn_comb_in")
+            if (
+                kernel.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
+                and next_pre_mix is None
+            ):
+                missing_tensors.append("next_pre_mix")
+        if kernel.write_stream_mean and stream_mean is None:
+            missing_tensors.append("stream_mean")
+        if kernel.epilogue_mode != EPILOGUE_POST_ONLY:
+            if next_norm_w is None:
+                missing_tensors.append("next_norm_w")
+            if next_y_norm is None:
+                missing_tensors.append("next_y_norm")
+        if (
+            kernel.emit_next_mxfp8
+            and kernel.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
         ):
+            for name, val in (
+                ("next_y_fp8", next_y_fp8),
+                ("next_y_sf_rows", next_y_sf_rows),
+                ("next_y_sf_mma", next_y_sf_mma),
+            ):
+                if val is None:
+                    missing_tensors.append(name)
+        if (
+            kernel.epilogue_mode == EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED
+            and head_hidden is None
+        ):
+            missing_tensors.append("head_hidden")
+        if missing_tensors:
             raise ValueError(
-                "W4A8DecodeLayerKernel with world_size > 1 requires positive "
-                "peer_table_address, signal_table_address, shard_packs, and region_packs"
+                "W4A8DecodeLayerKernel missing required tensor(s) for compiled features: "
+                + ", ".join(missing_tensors)
             )
+        eff_slot_mode = slot_mode_i32 if slot_mode is None else slot_mode
+        two_shot_ar = (not kernel.ffn_only and kernel.transport == "rsag") or (
+            kernel.mlp_transport == "rsag"
+        )
+        validate_tile_ar_ipc_params(
+            label="W4A8DecodeLayerKernel",
+            world_size=kernel.world_size,
+            tokens=m,
+            hidden_size=kernel.hidden_size,
+            two_shot=two_shot_ar,
+            num_banks=kernel.num_banks,
+            peer_table_address=peer_table_address,
+            signal_table_address=signal_table_address,
+            shard_packs=shard_packs,
+            region_packs=region_packs,
+            bank_stride_packs=bank_stride_packs,
+            ag_off_packs=ag_off_packs,
+            slot_mode=eff_slot_mode,
+            dual_ar=(not kernel.ffn_only),
+            use_pdl=kernel.use_pdl,
+        )
         if work_scratch is None:
             if scratch.numel() * scratch.element_size() < layout.total_bytes:
                 raise ValueError(
@@ -18564,16 +18584,27 @@ def compile_w4a8_decode_layer(
             raise RuntimeError(
                 "W4A8DecodeLayerKernel reported 0 active blocks/SM; refusing persistent launch"
             )
-        if (
-            measured_bpsm is None
-            and torch.cuda.is_initialized()
-            and torch.cuda.is_current_stream_capturing()
-        ):
-            raise RuntimeError(
-                "W4A8DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
-                "call load_programs() or run one eager warmup launch before capturing"
-            )
-        active_sms = get_active_sm_count(ordinal, stream=stream)
+        target_dev = (
+            resid_in.device
+            if resid_in.device.type == "cuda"
+            else torch.device("cuda", ordinal)
+        )
+        eff_stream = stream
+        if eff_stream is None and torch.cuda.is_initialized():
+            eff_stream = torch.cuda.current_stream(target_dev)
+        if measured_bpsm is None and torch.cuda.is_initialized():
+            with torch.cuda.device(target_dev):
+                if isinstance(eff_stream, torch.cuda.Stream):
+                    with torch.cuda.stream(eff_stream):
+                        capturing_now = torch.cuda.is_current_stream_capturing()
+                else:
+                    capturing_now = torch.cuda.is_current_stream_capturing()
+            if capturing_now:
+                raise RuntimeError(
+                    "W4A8DecodeLayerKernel occupancy is unmeasured during CUDA graph capture; "
+                    "call load_programs() or run one eager warmup launch before capturing"
+                )
+        active_sms = get_active_sm_count(ordinal, stream=eff_stream)
         bpsm = (
             min(kernel.target_ctas_per_sm, measured_bpsm)
             if (measured_bpsm is not None and measured_bpsm > 0)
@@ -18637,7 +18668,9 @@ def compile_w4a8_decode_layer(
             _p(stream_mean, fb),
             _p(head_hidden, fb),
         )
-        stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
+        stream_int = (
+            eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
+        )
         run_compiled(
             compiled,
             (

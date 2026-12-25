@@ -1557,7 +1557,12 @@ def wo_a_tile_cta(
         row_b_off = w_base + Int64(row_b) * Int64(group_width)
 
         m_tiles = (rows + Int32(7)) >> Int32(3)
-        use_v8 = (chunks_per_warp >= 2) and (chunks_per_warp % 2 == 0)
+        head_dim_is_pow2 = (head_dim & (head_dim - 1)) == 0
+        use_v8 = (
+            (chunks_per_warp >= 2)
+            and (chunks_per_warp % 2 == 0)
+            and (not fuse_inv_rope or (head_dim % 32 == 0 and nope_dim % 32 == 0))
+        )
         pair_steps = chunks_per_warp // 2
         mt = Int32(0)
         while mt < m_tiles:
@@ -1601,7 +1606,11 @@ def wo_a_tile_cta(
                         sb = _ue8m0_to_bf16x2_sm120(
                             _load_u8(sb_p + Int64(pstep * 512), False)
                         )
-                        head_d0 = (k_col0 + Int32(pstep * 128)) & Int32(head_dim - 1)
+                        head_d0 = (
+                            ((k_col0 + Int32(pstep * 128)) & Int32(head_dim - 1))
+                            if const_expr(head_dim_is_pow2)
+                            else ((k_col0 + Int32(pstep * 128)) % Int32(head_dim))
+                        )
                         is_rope_blk = (
                             (head_d0 >= Int32(nope_dim))
                             if const_expr(fuse_inv_rope)
@@ -1671,7 +1680,11 @@ def wo_a_tile_cta(
                         cur_pb = _load_weight_v8_u32(wb_p, False)
                         sa = _ue8m0_to_bf16x2_sm120(_load_u8(sa_p, False))
                         sb = _ue8m0_to_bf16x2_sm120(_load_u8(sb_p, False))
-                        head_d0 = (k_col0 + pstep * Int32(128)) & Int32(head_dim - 1)
+                        head_d0 = (
+                            ((k_col0 + pstep * Int32(128)) & Int32(head_dim - 1))
+                            if const_expr(head_dim_is_pow2)
+                            else ((k_col0 + pstep * Int32(128)) % Int32(head_dim))
+                        )
                         is_rope_blk = (
                             (head_d0 >= Int32(nope_dim))
                             if const_expr(fuse_inv_rope)
@@ -1779,7 +1792,11 @@ def wo_a_tile_cta(
                             pb1 if const_expr(half == 0) else pb3, sb
                         )
                         h_off = x_off + Int64(half * 16)
-                        head_d = (k_col + Int32(half * 8)) & Int32(head_dim - 1)
+                        head_d = (
+                            ((k_col + Int32(half * 8)) & Int32(head_dim - 1))
+                            if const_expr(head_dim_is_pow2)
+                            else ((k_col + Int32(half * 8)) % Int32(head_dim))
+                        )
                         is_rope = (
                             (head_d >= Int32(nope_dim))
                             if const_expr(fuse_inv_rope)
@@ -3962,7 +3979,13 @@ def wo_a_midm_smem_cta(
             cute.make_ptr(Float32, smem_base, cute.AddressSpace.smem, assumed_align=16),
             cute.make_layout((8 * 256,)),
         )
-        fast_rope_512 = fuse_inv_rope and (head_dim == 512) and (nope_dim == 448)
+        fast_rope_512 = (
+            fuse_inv_rope
+            and (head_dim == 512)
+            and (nope_dim == 448)
+            and (rope_dim == 64)
+        )
+        head_dim_is_pow2 = (head_dim & (head_dim - 1)) == 0
 
         rl_cp = tid >> Int32(3)  # 0..31
         cp_col16 = tid & Int32(7)  # 0..7
@@ -4133,7 +4156,11 @@ def wo_a_midm_smem_cta(
                                             x3, u32_as_f32(c3u), u32_as_f32(s3u)
                                         )
                             elif const_expr(fuse_inv_rope):
-                                hd_lo = k_lo & Int32(head_dim - 1)
+                                hd_lo = (
+                                    (k_lo & Int32(head_dim - 1))
+                                    if const_expr(head_dim_is_pow2)
+                                    else (k_lo % Int32(head_dim))
+                                )
                                 if hd_lo >= Int32(nope_dim):
                                     pr_lo = (hd_lo - Int32(nope_dim)) >> Int32(1)
                                     c0u, c1u = ld_global_nc_v2_u32(
@@ -4148,7 +4175,11 @@ def wo_a_midm_smem_cta(
                                     x1 = _inv_rotate_bf16x2(
                                         x1, u32_as_f32(c1u), u32_as_f32(s1u)
                                     )
-                                hd_hi = (k_lo + Int32(16)) & Int32(head_dim - 1)
+                                hd_hi = (
+                                    ((k_lo + Int32(16)) & Int32(head_dim - 1))
+                                    if const_expr(head_dim_is_pow2)
+                                    else ((k_lo + Int32(16)) % Int32(head_dim))
+                                )
                                 if hd_hi >= Int32(nope_dim):
                                     pr_hi = (hd_hi - Int32(nope_dim)) >> Int32(1)
                                     c2u, c3u = ld_global_nc_v2_u32(
@@ -4294,7 +4325,11 @@ def wo_a_midm_smem_cta(
                                         x2 = _inv_rotate_bf16x2(x2, rc2, rs2)
                                         x3 = _inv_rotate_bf16x2(x3, rc3, rs3)
                             elif const_expr(fuse_inv_rope):
-                                head_d = k_col & Int32(head_dim - 1)
+                                head_d = (
+                                    (k_col & Int32(head_dim - 1))
+                                    if const_expr(head_dim_is_pow2)
+                                    else (k_col % Int32(head_dim))
+                                )
                                 if head_d >= Int32(nope_dim):
                                     pair_r = (head_d - Int32(nope_dim)) >> Int32(1)
                                     rc0, rc1, rc2, rc3 = ld_global_nc_v4_f32(
@@ -4704,7 +4739,13 @@ def wo_a_smallm_n32_cta(
         n_k128 = k128_end - k128_begin
         st_stride = 4352
         n_st = 3
-        fast_rope_512 = fuse_inv_rope and (head_dim == 512) and (nope_dim == 448)
+        fast_rope_512 = (
+            fuse_inv_rope
+            and (head_dim == 512)
+            and (nope_dim == 448)
+            and (rope_dim == 64)
+        )
+        head_dim_is_pow2 = (head_dim & (head_dim - 1)) == 0
 
         # 128 threads load 256 x 16B = 4096 B (2 cp.async4 per thread, 32B XOR-swizzled -> 0 LDS.64 bank conflicts!).
         rl_cp0 = tid >> Int32(3)  # 0..15
@@ -4882,7 +4923,11 @@ def wo_a_smallm_n32_cta(
                                 x3, u32_as_f32(c3u), u32_as_f32(s3u)
                             )
                     elif const_expr(fuse_inv_rope):
-                        hd_lo = k_lo & Int32(head_dim - 1)
+                        hd_lo = (
+                            (k_lo & Int32(head_dim - 1))
+                            if const_expr(head_dim_is_pow2)
+                            else (k_lo % Int32(head_dim))
+                        )
                         if hd_lo >= Int32(nope_dim):
                             pr_lo = (hd_lo - Int32(nope_dim)) >> Int32(1)
                             c0u, c1u = ld_global_nc_v2_u32(
@@ -4897,7 +4942,11 @@ def wo_a_smallm_n32_cta(
                             x1 = _inv_rotate_bf16x2(
                                 x1, u32_as_f32(c1u), u32_as_f32(s1u)
                             )
-                        hd_hi = (k_lo + Int32(16)) & Int32(head_dim - 1)
+                        hd_hi = (
+                            ((k_lo + Int32(16)) & Int32(head_dim - 1))
+                            if const_expr(head_dim_is_pow2)
+                            else ((k_lo + Int32(16)) % Int32(head_dim))
+                        )
                         if hd_hi >= Int32(nope_dim):
                             pr_hi = (hd_hi - Int32(nope_dim)) >> Int32(1)
                             c2u, c3u = ld_global_nc_v2_u32(
@@ -5006,7 +5055,11 @@ def wo_a_smallm_n32_cta(
                                     x3, u32_as_f32(c3u), u32_as_f32(s3u)
                                 )
                         elif const_expr(fuse_inv_rope):
-                            hd_lo = k_lo & Int32(head_dim - 1)
+                            hd_lo = (
+                                (k_lo & Int32(head_dim - 1))
+                                if const_expr(head_dim_is_pow2)
+                                else (k_lo % Int32(head_dim))
+                            )
                             if hd_lo >= Int32(nope_dim):
                                 pr_lo = (hd_lo - Int32(nope_dim)) >> Int32(1)
                                 c0u, c1u = ld_global_nc_v2_u32(
@@ -5021,7 +5074,11 @@ def wo_a_smallm_n32_cta(
                                 x1 = _inv_rotate_bf16x2(
                                     x1, u32_as_f32(c1u), u32_as_f32(s1u)
                                 )
-                            hd_hi = (k_lo + Int32(16)) & Int32(head_dim - 1)
+                            hd_hi = (
+                                ((k_lo + Int32(16)) & Int32(head_dim - 1))
+                                if const_expr(head_dim_is_pow2)
+                                else ((k_lo + Int32(16)) % Int32(head_dim))
+                            )
                             if hd_hi >= Int32(nope_dim):
                                 pr_hi = (hd_hi - Int32(nope_dim)) >> Int32(1)
                                 c2u, c3u = ld_global_nc_v2_u32(
@@ -5092,7 +5149,11 @@ def wo_a_smallm_n32_cta(
                             x2 = _inv_rotate_bf16x2(x2, rc2, rs2)
                             x3 = _inv_rotate_bf16x2(x3, rc3, rs3)
                     elif const_expr(fuse_inv_rope):
-                        head_d = k_col & Int32(head_dim - 1)
+                        head_d = (
+                            (k_col & Int32(head_dim - 1))
+                            if const_expr(head_dim_is_pow2)
+                            else (k_col % Int32(head_dim))
+                        )
                         if head_d >= Int32(nope_dim):
                             pair_r = (head_d - Int32(nope_dim)) >> Int32(1)
                             rc0, rc1, rc2, rc3 = ld_global_nc_v4_f32(
@@ -5154,7 +5215,11 @@ def wo_a_smallm_n32_cta(
                                 y2 = _inv_rotate_bf16x2(y2, rc2, rs2)
                                 y3 = _inv_rotate_bf16x2(y3, rc3, rs3)
                         elif const_expr(fuse_inv_rope):
-                            head_d = k_col & Int32(head_dim - 1)
+                            head_d = (
+                                (k_col & Int32(head_dim - 1))
+                                if const_expr(head_dim_is_pow2)
+                                else (k_col % Int32(head_dim))
+                            )
                             if head_d >= Int32(nope_dim):
                                 pair_r = (head_d - Int32(nope_dim)) >> Int32(1)
                                 rc0, rc1, rc2, rc3 = ld_global_nc_v4_f32(

@@ -32,6 +32,7 @@ from ._tile_ar import (
     peek_decode_channel_sentinel_params,
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
+    validate_decode_geometry,
 )
 from ._trellismx_layer import (
     TrellisMXDecodeScratchLayout,
@@ -43,7 +44,11 @@ from ._trellismx_layer import (
     compile_trellismx_decode_pre_ffn,
     compute_trellismx_decode_scratch_layout,
 )
-from ._tuning import DecodeLayerConfig, DecodeLayerQuery, TUNING
+from ._tuning import (
+    DecodeLayerConfig,
+    DecodeLayerQuery,
+    TUNING,
+)
 from ._w4a8_layer import (
     GB202_MID_M_MAX_REGS,
     GB202_MID_M_MAX_TOKENS,
@@ -70,20 +75,25 @@ def is_supported(
     *,
     hidden_size: int = 5120,
     inter_local: int = 576,
+    experts: int = 384,
+    top_k: int = 6,
     shared_inter: int = 0,
     local_groups: int = 2,
     rank_dim: int = 1024,
     group_width: int = 4096,
+    fuse_inv_rope: bool = True,
+    head_dim: int = 512,
     world_size: int = 4,
     max_tokens: int = 16,
     backend: str | None = None,
 ) -> bool:
     """Return True when SM120+ persistent decode megakernels support this configuration.
 
-    W4A8 backends require ``hidden_size % 256 == 0``; ``backend="trellismx_p8"``
-    additionally requires ``hidden_size % 512 == 0``. Full-layer backends require
-    ``local_groups >= 1``, ``rank_dim >= 128`` (``% 128 == 0``), and
-    ``group_width >= 128`` (``% 128 == 0``).
+    Delegates backend-aware geometry validation to :func:`validate_decode_geometry`.
+    Note that non-512 ``head_dim`` values apply to the direct kernel compilers
+    (:func:`compile_w4a8_decode_layer` / :func:`compile_trellismx_decode_pre_ffn`);
+    :func:`plan_decode_layer` (``DecodeLayerQuery``) fixes ``head_dim=512``,
+    ``nope_dim=448``, ``rope_dim=64``.
     """
     if device is None:
         if not torch.cuda.is_available():
@@ -96,28 +106,25 @@ def is_supported(
     major, _ = torch.cuda.get_device_capability(dev)
     if major < 12:
         return False
-    if backend is not None and backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
+    try:
+        validate_decode_geometry(
+            backend=backend,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            group_width=group_width,
+            shared_inter=shared_inter,
+            world_size=world_size,
+            max_tokens=max_tokens,
+            fuse_inv_rope=fuse_inv_rope,
+            head_dim=head_dim,
+        )
+    except ValueError:
         return False
-    h = int(hidden_size)
-    h_align = 512 if backend == "trellismx_p8" else TILE_COLS
-    sh = int(shared_inter)
-    wo_ok = backend == "w4a8_ffn" or (
-        int(local_groups) >= 1
-        and int(rank_dim) >= 128
-        and int(rank_dim) % 128 == 0
-        and int(group_width) >= 128
-        and int(group_width) % 128 == 0
-    )
-    return (
-        h > 0
-        and h % h_align == 0
-        and int(inter_local) >= 64
-        and int(inter_local) % 64 == 0
-        and (sh == 0 or (sh >= 64 and sh % 64 == 0))
-        and wo_ok
-        and int(world_size) in (1, 2, 3, 4)
-        and 1 <= int(max_tokens) <= GB202_MID_M_MAX_TOKENS
-    )
+    return True
 
 
 def clear_caches() -> None:

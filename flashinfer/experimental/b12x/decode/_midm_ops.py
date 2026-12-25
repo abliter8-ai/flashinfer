@@ -81,6 +81,7 @@ def wo_a_inv_rope_quant_mxfp8_cta(
 
     blks_per_group = group_width // 32
     half_rope = rope_dim // 2
+    head_dim_is_pow2 = (head_dim & (head_dim - 1)) == 0
     row_elems = local_groups * group_width
     row_blks_full = local_groups * blks_per_group
     active_row_blks = active_wo_groups * Int32(blks_per_group)
@@ -97,7 +98,11 @@ def wo_a_inv_rope_quant_mxfp8_cta(
         elem_off = Int64(row) * Int64(row_elems) + Int64(g * Int32(group_width) + col0)
         w0, w1, w2, w3 = ld_global_v4_u32(x_base + elem_off * Int64(2))
         if const_expr(fuse_inv_rope):
-            hd = col0 & Int32(head_dim - 1)
+            hd = (
+                (col0 & Int32(head_dim - 1))
+                if const_expr(head_dim_is_pow2)
+                else (col0 % Int32(head_dim))
+            )
             if hd >= Int32(nope_dim):
                 cs_r = cs_base + Int64(positions[row]) * cos_sin_stride * Int64(4)
                 pr = (hd - Int32(nope_dim)) >> Int32(1)

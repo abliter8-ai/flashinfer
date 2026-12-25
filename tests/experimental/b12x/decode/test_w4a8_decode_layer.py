@@ -319,11 +319,13 @@ def _router_topk_ref(
         )
         chosen = order[:top_k]
         ids_r = torch.tensor(chosen, dtype=torch.int32, device=y_norm.device)
-        w_r = scores[r, ids_r.to(torch.int64)]
-        if renormalize:
-            denom = w_r.sum()
-            if denom > 0:
-                w_r = w_r / denom
+        if score_func == "softmax":
+            sel_logits = logits[r, ids_r.to(torch.int64)]
+            w_r = torch.softmax(sel_logits, dim=-1) if renormalize else sel_logits
+        else:
+            w_r = scores[r, ids_r.to(torch.int64)]
+            if renormalize and (top_k > 1 or score_func == "sigmoid"):
+                w_r = w_r / (w_r.sum() + 1e-20)
         w_r = w_r * routed_scaling_factor
         topk_ids[r] = ids_r
         topk_w[r] = w_r
@@ -388,6 +390,9 @@ def _full_layer_fp32_reference(
     fuse_inv_rope: bool,
     ffn_only: bool,
     max_tokens: int | None = None,
+    head_dim: int = 512,
+    nope_dim: int = 448,
+    rope_dim: int = 64,
 ) -> dict[str, torch.Tensor | None]:
     """Exact end-to-end FP32 reference for TP1/TP2/TP3/TP4 W4A8 decode layer."""
     world_size = len(w13_deq_all)
@@ -408,6 +413,9 @@ def _full_layer_fp32_reference(
                     cos_sin,
                     local_groups=local_groups,
                     group_width=group_width,
+                    head_dim=head_dim,
+                    nope_dim=nope_dim,
+                    rope_dim=rope_dim,
                 )
             else:
                 ao_rot = ao.to(torch.float32).reshape(m, local_groups, group_width)
@@ -557,7 +565,12 @@ def _full_layer_fp32_reference(
 
 
 def _assert_close_cos(
-    actual: torch.Tensor, ref: torch.Tensor, *, label: str, min_cos: float = 0.9999
+    actual: torch.Tensor,
+    ref: torch.Tensor,
+    *,
+    label: str,
+    min_cos: float = 0.9999,
+    max_rel_l2: float | None = None,
 ):
     a = actual.to(torch.float32).reshape(-1)
     b = ref.to(torch.float32).reshape(-1)
@@ -565,8 +578,11 @@ def _assert_close_cos(
     cos = torch.nn.functional.cosine_similarity(a, b, dim=0).item()
     max_diff = (a - b).abs().max().item()
     rel_l2 = (a - b).norm().item() / max(b.norm().item(), 1e-6)
-    assert cos >= min_cos, (
-        f"{label}: cosine={cos:.6f} < {min_cos} (max_diff={max_diff:.5f}, rel_l2={rel_l2:.5f})"
+    if max_rel_l2 is None:
+        max_rel_l2 = max(0.02, 2.5 * ((2.0 * max(1.0 - min_cos, 0.0)) ** 0.5))
+    assert cos >= min_cos and rel_l2 <= max_rel_l2, (
+        f"{label}: cosine={cos:.6f} (min={min_cos}), rel_l2={rel_l2:.5f} "
+        f"(max={max_rel_l2:.5f}, max_diff={max_diff:.5f})"
     )
 
 
@@ -592,7 +608,7 @@ def _build_synthetic_layer_inputs(
     active_wo_groups: int | None = None,
 ):
     """Build deterministic shared + rank-sharded inputs & weights across ranks."""
-    n64_tail = inter_local % 256 != 0
+    n64_tail = (inter_local % 128) == 64
     g_shared = torch.Generator(device=device)
     g_shared.manual_seed(4242)
     g_rank = torch.Generator(device=device)
@@ -2275,8 +2291,14 @@ def _eager_and_slot_bias1_worker(rank: int, world_size: int, port: int, err_queu
                 assert torch.equal(resid_out, ref_resid), f"eager step {step} drift"
                 assert torch.equal(next_y_norm, ref_ynorm), f"eager step {step} ynorm"
 
-        # 2. Verify undersized eager 1-bank channel fails closed with ValueError.
-        from b12x.decode import _ops as decode_ops
+        # 2. Verify bank-count mismatch (3-bank compiled plan vs 1-bank live channel) and
+        #    eager dual-phase single-bank rejection (1-bank compiled plan, use_pdl=False).
+        from dataclasses import replace as _replace_state
+        from types import SimpleNamespace as _SimpleNamespace
+        from b12x.decode import (
+            DecodeLayerConfig as _DecodeLayerConfig,
+            _ops as decode_ops,
+        )
 
         state_obj = plan._prepared.state
         orig_peek = decode_ops._peek_sentinel_params
@@ -2293,10 +2315,29 @@ def _eager_and_slot_bias1_worker(rank: int, world_size: int, port: int, err_queu
             try:
                 decode_ops._resolve_channel_ipc_kwargs(state_obj, channel, dual_ar=True)
             except ValueError as exc:
+                assert "num_banks" in str(exc) and "does not match" in str(exc)
+            else:
+                raise AssertionError(
+                    "expected ValueError on compiled-vs-channel bank-count mismatch"
+                )
+
+            # Separate 1-bank compiled plan exercises the eager dual-phase multi-bank guard.
+            one_bank_state = _replace_state(
+                state_obj,
+                config=_DecodeLayerConfig(
+                    transport=state_obj.config.transport, use_pdl=False
+                ),
+                runner=_SimpleNamespace(kernel=_SimpleNamespace(num_banks=1)),
+            )
+            try:
+                decode_ops._resolve_channel_ipc_kwargs(
+                    one_bank_state, channel, dual_ar=True
+                )
+            except ValueError as exc:
                 assert "multi-bank" in str(exc)
             else:
                 raise AssertionError(
-                    "expected ValueError on undersized eager dual-AR channel"
+                    "expected ValueError on 1-bank eager dual-AR channel"
                 )
         finally:
             decode_ops._peek_sentinel_params = orig_peek
@@ -2842,3 +2883,603 @@ def test_w4a8_decode_midm_tail_k128_and_small_live_batch_regression(
         label=f"midm_reg next_y_norm M={m} gw={group_width}",
         min_cos=0.998,
     )
+
+
+def test_w4a8_decode_wide_hidden_8704_tail_rmsnorm():
+    """Verify RMSNorm accumulates tile_sq beyond 32 tiles (H=8704 -> 34 tiles, tail-only signal)."""
+    _require_sm120()
+    device = torch.device("cuda:0")
+    hidden_size = 8704  # 34 x 256-col tiles (> 32 warp lanes!)
+    m, max_tokens = 4, 8
+    inter_local, experts, top_k = 128, 32, 4
+    local_groups, rank_dim, group_width = 1, 128, 512
+
+    d = _build_synthetic_layer_inputs(
+        rank=0,
+        world_size=1,
+        m=m,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        csf_inline=False,
+        device=device,
+    )
+    # Place ALL nonzero signal strictly in the last 512 channels [8192..8703] (tiles 32 & 33).
+    d["resid_in"][:, :, :8192].zero_()
+    d["resid_in"][:, :, 8192:].mul_(4.0)
+    d["attn_out"].zero_()
+    d["w2_rp"].zero_()
+    d["w2_deq"].zero_()
+
+    runner = compile_w4a8_decode_layer(
+        0,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    scratch = torch.empty(
+        (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+    )
+    init_w4a8_decode_scratch(scratch, runner.layout)
+    resid_out = torch.empty_like(d["resid_in"])
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_y_fp8 = torch.empty((m, hidden_size), dtype=torch.uint8, device=device)
+    next_y_sf_rows = torch.empty(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    k_pad = (((hidden_size // 32) + 3) // 4) * 4
+    next_y_sf_mma = torch.empty((128 * k_pad,), dtype=torch.uint8, device=device)
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+
+    runner(
+        attn_out=d["attn_out"],
+        resid_in=d["resid_in"],
+        resid_out=resid_out,
+        w13_rp=d["w13_rp"],
+        w13_sfb=d["w13_sfb"],
+        alpha13=d["alpha13"],
+        w2_rp=d["w2_rp"],
+        w2_sfb=d["w2_sfb"],
+        alpha2=d["alpha2"],
+        router_w=d["router_w"],
+        scratch=scratch,
+        positions=d["positions"],
+        cos_sin=d["cos_sin"],
+        wo_a_w=d["wo_a_w"],
+        wo_a_s=d["wo_a_s"],
+        wo_b_w=d["wo_b_w"],
+        wo_b_s=d["wo_b_s"],
+        attn_fn=d["attn_fn"],
+        attn_scale=d["attn_scale"],
+        attn_bias=d["attn_bias"],
+        ffn_norm_w=d["ffn_norm_w"],
+        ffn_fn=d["ffn_fn"],
+        ffn_scale=d["ffn_scale"],
+        ffn_bias=d["ffn_bias"],
+        next_norm_w=d["next_norm_w"],
+        correction_bias=d["correction_bias"],
+        next_y_norm=next_y_norm,
+        next_y_fp8=next_y_fp8,
+        next_y_sf_rows=next_y_sf_rows,
+        next_y_sf_mma=next_y_sf_mma,
+        next_pre_mix=next_pre_mix,
+    )
+    torch.cuda.synchronize(device)
+    ref = _full_layer_fp32_reference(
+        attn_outs_all=[d["attn_out"]],
+        positions=d["positions"],
+        cos_sin=d["cos_sin"],
+        wo_a_deq_all=[d["wo_a_deq"]],
+        wo_b_deq_all=[d["wo_b_deq"]],
+        active_wo_groups_all=[local_groups],
+        resid_in=d["resid_in"],
+        attn_fn=d["attn_fn"],
+        attn_scale=d["attn_scale"],
+        attn_bias=d["attn_bias"],
+        ffn_norm_w=d["ffn_norm_w"],
+        token_scale=None,
+        ffn_fn=d["ffn_fn"],
+        ffn_scale=d["ffn_scale"],
+        ffn_bias=d["ffn_bias"],
+        ffn_post_in=None,
+        ffn_comb_in=None,
+        next_norm_w=d["next_norm_w"],
+        router_w=d["router_w"],
+        correction_bias=d["correction_bias"],
+        image_bias=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        w13_deq_all=[d["w13_deq"]],
+        alpha13=d["alpha13"],
+        w2_deq_all=[d["w2_deq"]],
+        alpha2=d["alpha2"],
+        sh_gu_deq_all=None,
+        sh_down_deq_all=None,
+        hidden_size=hidden_size,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        top_k=top_k,
+        score_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        run_ffn_fn=True,
+        write_stream_mean=False,
+        fuse_inv_rope=True,
+        ffn_only=False,
+        max_tokens=max_tokens,
+    )
+    assert next_y_norm[:, 8192:].float().norm().item() > 1.0
+    _assert_close_cos(
+        resid_out,
+        ref["resid_out"],
+        label="H=8704 tail-only resid_out",
+        min_cos=0.9999,
+        max_rel_l2=0.01,
+    )
+    _assert_close_cos(
+        next_y_norm,
+        ref["next_y_norm"],
+        label="H=8704 tail-only next_y_norm",
+        min_cos=0.9999,
+        max_rel_l2=0.01,
+    )
+
+
+@pytest.mark.parametrize("m,max_tokens", [(4, 8), (20, 32)])
+def test_w4a8_decode_non_pow2_rope_head_dim_192(m: int, max_tokens: int):
+    """Verify non-power-of-two head_dim=192 (nope=128, rope=64) inverse-RoPE across SmallM & MidM."""
+    _require_sm120()
+    device = torch.device("cuda:0")
+    hidden_size, inter_local = 1024, 128
+    experts, top_k = 32, 4
+    local_groups, rank_dim, group_width = 1, 128, 768
+    head_dim, nope_dim, rope_dim = 192, 128, 64
+
+    d = _build_synthetic_layer_inputs(
+        rank=0,
+        world_size=1,
+        m=m,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        csf_inline=False,
+        device=device,
+    )
+    # Strong asymmetric cos/sin and large RoPE channels so wrong modulo/bitmask fails loudly.
+    d["cos_sin"][:, :32] = 0.0
+    d["cos_sin"][:, 32:] = 1.0
+    d["resid_in"].zero_()
+
+    runner = compile_w4a8_decode_layer(
+        0,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        fuse_inv_rope=True,
+        head_dim=head_dim,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    scratch = torch.empty(
+        (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+    )
+    init_w4a8_decode_scratch(scratch, runner.layout)
+    resid_out = torch.empty_like(d["resid_in"])
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_y_fp8 = torch.empty((m, hidden_size), dtype=torch.uint8, device=device)
+    next_y_sf_rows = torch.empty(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    k_pad = (((hidden_size // 32) + 3) // 4) * 4
+    next_y_sf_mma = torch.empty((128 * k_pad,), dtype=torch.uint8, device=device)
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+
+    runner(
+        attn_out=d["attn_out"],
+        resid_in=d["resid_in"],
+        resid_out=resid_out,
+        w13_rp=d["w13_rp"],
+        w13_sfb=d["w13_sfb"],
+        alpha13=d["alpha13"],
+        w2_rp=d["w2_rp"],
+        w2_sfb=d["w2_sfb"],
+        alpha2=d["alpha2"],
+        router_w=d["router_w"],
+        scratch=scratch,
+        positions=d["positions"],
+        cos_sin=d["cos_sin"],
+        wo_a_w=d["wo_a_w"],
+        wo_a_s=d["wo_a_s"],
+        wo_b_w=d["wo_b_w"],
+        wo_b_s=d["wo_b_s"],
+        attn_fn=d["attn_fn"],
+        attn_scale=d["attn_scale"],
+        attn_bias=d["attn_bias"],
+        ffn_norm_w=d["ffn_norm_w"],
+        ffn_fn=d["ffn_fn"],
+        ffn_scale=d["ffn_scale"],
+        ffn_bias=d["ffn_bias"],
+        next_norm_w=d["next_norm_w"],
+        correction_bias=d["correction_bias"],
+        next_y_norm=next_y_norm,
+        next_y_fp8=next_y_fp8,
+        next_y_sf_rows=next_y_sf_rows,
+        next_y_sf_mma=next_y_sf_mma,
+        next_pre_mix=next_pre_mix,
+    )
+    torch.cuda.synchronize(device)
+    work = scratch[runner.layout.sync_bytes :]
+    got_y_ffn = (
+        work.narrow(0, runner.layout.y_ffn_norm_off, m * hidden_size * 2)
+        .view(torch.bfloat16)
+        .view(m, hidden_size)
+    )
+    ao_rot_ref = _inv_rope_ref(
+        d["attn_out"],
+        d["positions"],
+        d["cos_sin"],
+        local_groups=local_groups,
+        group_width=group_width,
+        head_dim=head_dim,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+    )
+    wo_b_ref = (ao_rot_ref[:, 0, :] @ d["wo_a_deq"][0].T) @ d["wo_b_deq"].T
+    ap, apo, ac = mhc_fn_sinkhorn_reference(
+        d["resid_in"], d["attn_fn"], d["attn_scale"], d["attn_bias"]
+    )
+    attn_ref = mhc_post_contract_norm_reference(
+        wo_b_ref.to(torch.bfloat16),
+        d["resid_in"],
+        apo,
+        ac,
+        ap,
+        d["ffn_norm_w"],
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    _assert_close_cos(
+        got_y_ffn,
+        attn_ref["y_norm"],
+        label=f"non-pow2 head_dim=192 M={m} y_ffn_norm",
+        min_cos=0.998,
+    )
+    ref = _full_layer_fp32_reference(
+        attn_outs_all=[d["attn_out"]],
+        positions=d["positions"],
+        cos_sin=d["cos_sin"],
+        wo_a_deq_all=[d["wo_a_deq"]],
+        wo_b_deq_all=[d["wo_b_deq"]],
+        active_wo_groups_all=[local_groups],
+        resid_in=d["resid_in"],
+        attn_fn=d["attn_fn"],
+        attn_scale=d["attn_scale"],
+        attn_bias=d["attn_bias"],
+        ffn_norm_w=d["ffn_norm_w"],
+        token_scale=None,
+        ffn_fn=d["ffn_fn"],
+        ffn_scale=d["ffn_scale"],
+        ffn_bias=d["ffn_bias"],
+        ffn_post_in=None,
+        ffn_comb_in=None,
+        next_norm_w=d["next_norm_w"],
+        router_w=d["router_w"],
+        correction_bias=d["correction_bias"],
+        image_bias=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        w13_deq_all=[d["w13_deq"]],
+        alpha13=d["alpha13"],
+        w2_deq_all=[d["w2_deq"]],
+        alpha2=d["alpha2"],
+        sh_gu_deq_all=None,
+        sh_down_deq_all=None,
+        hidden_size=hidden_size,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        top_k=top_k,
+        score_func="sigmoid",
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+        run_ffn_fn=True,
+        write_stream_mean=False,
+        fuse_inv_rope=True,
+        ffn_only=False,
+        max_tokens=max_tokens,
+        head_dim=head_dim,
+        nope_dim=nope_dim,
+        rope_dim=rope_dim,
+    )
+    _assert_close_cos(
+        resid_out,
+        ref["resid_out"],
+        label=f"non-pow2 head_dim=192 M={m} resid_out",
+        min_cos=0.998,
+    )
+    _assert_close_cos(
+        next_y_norm,
+        ref["next_y_norm"],
+        label=f"non-pow2 head_dim=192 M={m} next_y_norm",
+        min_cos=0.998,
+    )
+
+
+def test_w4a8_decode_unnormalized_softmax_and_required_tensors():
+    """Verify unnormalized softmax returns raw logits (0 for all-zero logits) and required tensors fail closed."""
+    _require_sm120()
+    device = torch.device("cuda:0")
+    hidden_size, inter_local, experts, top_k = 1024, 128, 32, 4
+    m, max_tokens = 4, 8
+    local_groups, rank_dim, group_width = 1, 128, 512
+
+    d = _build_synthetic_layer_inputs(
+        rank=0,
+        world_size=1,
+        m=m,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        weight_pack=W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        csf_inline=False,
+        device=device,
+    )
+    runner = compile_w4a8_decode_layer(
+        0,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        experts=experts,
+        top_k=top_k,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
+        shared_inter=0,
+        world_size=1,
+        rank=0,
+        max_tokens=max_tokens,
+        score_func="softmax",
+        renormalize=False,
+        has_correction_bias=True,
+        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    )
+    scratch = torch.empty(
+        (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+    )
+    init_w4a8_decode_scratch(scratch, runner.layout)
+    resid_out = torch.empty_like(d["resid_in"])
+    next_y_norm = torch.empty((m, hidden_size), dtype=torch.bfloat16, device=device)
+    next_y_fp8 = torch.empty((m, hidden_size), dtype=torch.uint8, device=device)
+    next_y_sf_rows = torch.empty(
+        (m, hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    k_pad = (((hidden_size // 32) + 3) // 4) * 4
+    next_y_sf_mma = torch.empty((128 * k_pad,), dtype=torch.uint8, device=device)
+    next_pre_mix = torch.empty((m, 4), dtype=torch.float32, device=device)
+
+    # 1) Omitting correction_bias when has_correction_bias=True must fail closed (never substitute wo_tmp_off).
+    with pytest.raises(ValueError, match="correction_bias"):
+        runner(
+            attn_out=d["attn_out"],
+            resid_in=d["resid_in"],
+            resid_out=resid_out,
+            w13_rp=d["w13_rp"],
+            w13_sfb=d["w13_sfb"],
+            alpha13=d["alpha13"],
+            w2_rp=d["w2_rp"],
+            w2_sfb=d["w2_sfb"],
+            alpha2=d["alpha2"],
+            router_w=d["router_w"],
+            scratch=scratch,
+            positions=d["positions"],
+            cos_sin=d["cos_sin"],
+            wo_a_w=d["wo_a_w"],
+            wo_a_s=d["wo_a_s"],
+            wo_b_w=d["wo_b_w"],
+            wo_b_s=d["wo_b_s"],
+            attn_fn=d["attn_fn"],
+            attn_scale=d["attn_scale"],
+            attn_bias=d["attn_bias"],
+            ffn_norm_w=d["ffn_norm_w"],
+            ffn_fn=d["ffn_fn"],
+            ffn_scale=d["ffn_scale"],
+            ffn_bias=d["ffn_bias"],
+            next_norm_w=d["next_norm_w"],
+            correction_bias=None,
+            next_y_norm=next_y_norm,
+            next_y_fp8=next_y_fp8,
+            next_y_sf_rows=next_y_sf_rows,
+            next_y_sf_mma=next_y_sf_mma,
+            next_pre_mix=next_pre_mix,
+        )
+
+    # 1b) Omitting next_y_fp8 / next_y_sf_mma when emit_next_mxfp8=True must fail closed
+    #     (prevents scale_mma aliasing wo_tmp_off and overwriting y_pre_norm_off for H>=6144).
+    with pytest.raises(ValueError, match="next_y_fp8, next_y_sf_rows, next_y_sf_mma"):
+        runner(
+            attn_out=d["attn_out"],
+            resid_in=d["resid_in"],
+            resid_out=resid_out,
+            w13_rp=d["w13_rp"],
+            w13_sfb=d["w13_sfb"],
+            alpha13=d["alpha13"],
+            w2_rp=d["w2_rp"],
+            w2_sfb=d["w2_sfb"],
+            alpha2=d["alpha2"],
+            router_w=d["router_w"],
+            scratch=scratch,
+            positions=d["positions"],
+            cos_sin=d["cos_sin"],
+            wo_a_w=d["wo_a_w"],
+            wo_a_s=d["wo_a_s"],
+            wo_b_w=d["wo_b_w"],
+            wo_b_s=d["wo_b_s"],
+            attn_fn=d["attn_fn"],
+            attn_scale=d["attn_scale"],
+            attn_bias=d["attn_bias"],
+            ffn_norm_w=d["ffn_norm_w"],
+            ffn_fn=d["ffn_fn"],
+            ffn_scale=d["ffn_scale"],
+            ffn_bias=d["ffn_bias"],
+            next_norm_w=d["next_norm_w"],
+            correction_bias=d["correction_bias"],
+            next_y_norm=next_y_norm,
+            next_y_fp8=None,
+            next_y_sf_rows=None,
+            next_y_sf_mma=None,
+            next_pre_mix=next_pre_mix,
+        )
+
+    # 2) All-zero router weights -> all-zero logits -> unnormalized softmax topk_weights == 0.0!
+    zero_rw = torch.zeros_like(d["router_w"])
+    runner(
+        attn_out=d["attn_out"],
+        resid_in=d["resid_in"],
+        resid_out=resid_out,
+        w13_rp=d["w13_rp"],
+        w13_sfb=d["w13_sfb"],
+        alpha13=d["alpha13"],
+        w2_rp=d["w2_rp"],
+        w2_sfb=d["w2_sfb"],
+        alpha2=d["alpha2"],
+        router_w=zero_rw,
+        scratch=scratch,
+        positions=d["positions"],
+        cos_sin=d["cos_sin"],
+        wo_a_w=d["wo_a_w"],
+        wo_a_s=d["wo_a_s"],
+        wo_b_w=d["wo_b_w"],
+        wo_b_s=d["wo_b_s"],
+        attn_fn=d["attn_fn"],
+        attn_scale=d["attn_scale"],
+        attn_bias=d["attn_bias"],
+        ffn_norm_w=d["ffn_norm_w"],
+        ffn_fn=d["ffn_fn"],
+        ffn_scale=d["ffn_scale"],
+        ffn_bias=d["ffn_bias"],
+        next_norm_w=d["next_norm_w"],
+        correction_bias=d["correction_bias"],
+        next_y_norm=next_y_norm,
+        next_y_fp8=next_y_fp8,
+        next_y_sf_rows=next_y_sf_rows,
+        next_y_sf_mma=next_y_sf_mma,
+        next_pre_mix=next_pre_mix,
+        routed_scaling_factor=2.5,
+    )
+    torch.cuda.synchronize(device)
+    work = scratch[runner.layout.sync_bytes :]
+    y_ffn_norm = (
+        work.narrow(0, runner.layout.y_ffn_norm_off, m * hidden_size * 2)
+        .view(torch.bfloat16)
+        .view(m, hidden_size)
+    )
+    got_w_zero = (
+        work.narrow(0, runner.layout.topk_weights_off, m * top_k * 4)
+        .view(torch.float32)
+        .view(m, top_k)
+    )
+    _, ref_w_zero = _router_topk_ref(
+        y_ffn_norm,
+        zero_rw,
+        top_k=top_k,
+        score_func="softmax",
+        renormalize=False,
+        routed_scaling_factor=2.5,
+        correction_bias=d["correction_bias"],
+    )
+    assert torch.all(got_w_zero == 0.0)
+    assert torch.equal(got_w_zero, ref_w_zero)
+
+    # 3) Non-zero router weights -> unnormalized softmax returns selected raw logits * 2.5!
+    runner(
+        attn_out=d["attn_out"],
+        resid_in=d["resid_in"],
+        resid_out=resid_out,
+        w13_rp=d["w13_rp"],
+        w13_sfb=d["w13_sfb"],
+        alpha13=d["alpha13"],
+        w2_rp=d["w2_rp"],
+        w2_sfb=d["w2_sfb"],
+        alpha2=d["alpha2"],
+        router_w=d["router_w"],
+        scratch=scratch,
+        positions=d["positions"],
+        cos_sin=d["cos_sin"],
+        wo_a_w=d["wo_a_w"],
+        wo_a_s=d["wo_a_s"],
+        wo_b_w=d["wo_b_w"],
+        wo_b_s=d["wo_b_s"],
+        attn_fn=d["attn_fn"],
+        attn_scale=d["attn_scale"],
+        attn_bias=d["attn_bias"],
+        ffn_norm_w=d["ffn_norm_w"],
+        ffn_fn=d["ffn_fn"],
+        ffn_scale=d["ffn_scale"],
+        ffn_bias=d["ffn_bias"],
+        next_norm_w=d["next_norm_w"],
+        correction_bias=d["correction_bias"],
+        next_y_norm=next_y_norm,
+        next_y_fp8=next_y_fp8,
+        next_y_sf_rows=next_y_sf_rows,
+        next_y_sf_mma=next_y_sf_mma,
+        next_pre_mix=next_pre_mix,
+        routed_scaling_factor=2.5,
+    )
+    torch.cuda.synchronize(device)
+    got_ids = (
+        work.narrow(0, runner.layout.topk_ids_off, m * top_k * 4)
+        .view(torch.int32)
+        .view(m, top_k)
+    )
+    got_w = (
+        work.narrow(0, runner.layout.topk_weights_off, m * top_k * 4)
+        .view(torch.float32)
+        .view(m, top_k)
+    )
+    ref_ids, ref_w = _router_topk_ref(
+        y_ffn_norm,
+        d["router_w"],
+        top_k=top_k,
+        score_func="softmax",
+        renormalize=False,
+        routed_scaling_factor=2.5,
+        correction_bias=d["correction_bias"],
+    )
+    assert torch.equal(got_ids, ref_ids)
+    torch.testing.assert_close(got_w, ref_w, rtol=1e-2, atol=2e-2)

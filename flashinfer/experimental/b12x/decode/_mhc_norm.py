@@ -1273,13 +1273,17 @@ def rmsnorm_mxfp8_tile_warp(
     reg_y3: Uint32 = Uint32(0),
 ) -> None:
     """Finish RMSNorm [+ MXFP8 E4M3 + row scales + CUTLASS 128x4 scale_mma] for one 256-col tile."""
-    # All 32 lanes sum the <= 32 per-tile sum-of-squares values from L2.
+    # All 32 lanes stride-accumulate all num_tiles per-tile sum-of-squares values from L2.
     t_sq = Float32(0.0)
-    if lane < Int32(num_tiles):
-        t_sq = ld_global_cg_f32(
-            Int64(tile_sq_ptr.toint())
-            + (Int64(row) * Int64(num_tiles) + Int64(lane)) * Int64(4)
-        )
+    tile_sq_row_base = Int64(tile_sq_ptr.toint()) + Int64(row) * Int64(
+        num_tiles
+    ) * Int64(4)
+    for tile_chunk in cutlass.range_constexpr((num_tiles + 31) // 32):
+        tile_idx = Int32(tile_chunk * 32) + lane
+        if tile_idx < Int32(num_tiles):
+            t_sq = t_sq + ld_global_cg_f32(
+                tile_sq_row_base + Int64(tile_idx) * Int64(4)
+            )
     tot_sq = _warp_allreduce_sum(t_sq)
     inv = cute.math.rsqrt(
         tot_sq / Float32(hidden_size) + Float32(norm_eps), fastmath=True

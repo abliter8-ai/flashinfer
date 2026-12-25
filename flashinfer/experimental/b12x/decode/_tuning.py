@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from b12x.preparation import FrozenMapping
 from b12x.preparation.tuning import Knob, ParameterBinding, TuningContract
 
-from ._tile_ar import resolve_tile_ar_transport
+from ._tile_ar import _SUPPORTED_WIRE_MODES, resolve_tile_ar_transport
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,56 +92,46 @@ def _decode_config(payload: FrozenMapping) -> DecodeLayerConfig:
     )
 
 
+from ._tile_ar import validate_decode_geometry  # noqa: E402
+
+
 def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
     if not isinstance(query, DecodeLayerQuery):
         raise TypeError("query must be DecodeLayerQuery")
     if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
-        raise ValueError(f"unsupported decode backend {query.backend!r}")
-    if query.world_size not in (1, 2, 3, 4):
-        raise ValueError(f"unsupported world_size {query.world_size}")
-    if not 0 <= query.rank < query.world_size:
-        raise ValueError(f"rank {query.rank} out of [0, {query.world_size})")
-    if query.hidden_size <= 0 or query.hidden_size % 256 != 0:
         raise ValueError(
-            f"hidden_size must be a multiple of 256, got {query.hidden_size}"
+            "DecodeLayerQuery requires concrete backend in "
+            f"('w4a8', 'w4a8_ffn', 'trellismx_p8'), got {query.backend!r}"
         )
-    if query.max_tokens <= 0 or query.max_tokens > 128:
-        raise ValueError(f"max_tokens must be in [1, 128], got {query.max_tokens}")
-    if query.shared_inter < 0 or (
-        query.shared_inter > 0 and query.shared_inter % 64 != 0
-    ):
+    if isinstance(query.rank, bool) or not isinstance(query.rank, int):
         raise ValueError(
-            f"shared_inter must be 0 or a multiple of 64 >= 64, got {query.shared_inter}"
+            f"DecodeLayerQuery requires concrete integer rank, got {query.rank!r}"
         )
-    if query.backend != "w4a8_ffn":
-        if query.local_groups <= 0:
-            raise ValueError(f"local_groups must be >= 1, got {query.local_groups}")
-        if query.rank_dim < 128 or query.rank_dim % 128 != 0:
-            raise ValueError(
-                f"rank_dim must be a positive multiple of 128, got {query.rank_dim}"
-            )
-        if query.group_width < 128 or query.group_width % 128 != 0:
-            raise ValueError(
-                f"group_width must be a positive multiple of 128, got {query.group_width}"
-            )
-        if query.fuse_inv_rope and query.group_width % 512 != 0:
-            raise ValueError(
-                f"fuse_inv_rope=True requires group_width % 512 == 0, got {query.group_width}"
-            )
-    if query.backend == "trellismx_p8" and query.hidden_size % 512 != 0:
+    if query.wire_mode not in _SUPPORTED_WIRE_MODES:
         raise ValueError(
-            f"trellismx_p8 backend requires hidden_size % 512 == 0, got {query.hidden_size}"
+            f"invalid wire_mode {query.wire_mode!r}; expected one of {_SUPPORTED_WIRE_MODES}"
         )
-    if query.backend == "trellismx_p8" and not query.has_attn_fn:
-        raise ValueError("trellismx_p8 backend requires has_attn_fn=True")
-    if query.backend == "trellismx_p8":
-        if query.p8_input_mode not in ("1plane", "rp2"):
-            raise ValueError(f"unsupported p8_input_mode {query.p8_input_mode!r}")
-        if query.p8_input_mode == "rp2" and query.rp2_stride < query.max_tokens:
-            raise ValueError(
-                f"p8_input_mode='rp2' requires rp2_stride >= max_tokens ({query.max_tokens}) "
-                f"to avoid plane overlap, got {query.rp2_stride}"
-            )
+    validate_decode_geometry(
+        backend=query.backend,
+        hidden_size=query.hidden_size,
+        inter_local=query.inter_local,
+        experts=query.experts,
+        top_k=query.top_k,
+        local_groups=query.local_groups,
+        rank_dim=query.rank_dim,
+        group_width=query.group_width,
+        shared_inter=query.shared_inter,
+        world_size=query.world_size,
+        rank=query.rank,
+        max_tokens=query.max_tokens,
+        fuse_inv_rope=query.fuse_inv_rope,
+        head_dim=512,
+        nope_dim=448,
+        rope_dim=64,
+        has_attn_fn=query.has_attn_fn,
+        p8_input_mode=query.p8_input_mode,
+        rp2_stride=query.rp2_stride,
+    )
 
 
 def _validate_config(
@@ -187,4 +177,9 @@ TUNING = TuningContract(
 )
 
 
-__all__ = ["DecodeLayerConfig", "DecodeLayerQuery", "TUNING"]
+__all__ = [
+    "DecodeLayerConfig",
+    "DecodeLayerQuery",
+    "TUNING",
+    "validate_decode_geometry",
+]

@@ -373,3 +373,55 @@ def test_tile_ar_multi_gpu_modes_and_graph_interleave(world_size: int):
         run_interleave=True,
         run_graph_100=True,
     )
+
+
+def test_tile_ar_launcher_rejects_zero_pointers_and_undersized_extents():
+    """Standalone TileAllReduceKernel launcher must fail closed before enqueue when ws > 1."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    hidden_size = 5120
+    runner = compile_tile_allreduce(
+        0,
+        hidden_size,
+        world_size=2,
+        rank=0,
+        transport="oneshot",
+        wire_mode="bf16",
+        num_banks=1,
+    )
+    inp = torch.zeros((4, hidden_size), dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(inp)
+    # m == 0 is a clean no-op even with default 0 IPC params.
+    runner(inp[:0], out[:0])
+    # Default zero peer/signal pointers must be rejected when world_size > 1 and m > 0.
+    with pytest.raises(ValueError, match="peer_table_address"):
+        runner(inp, out)
+    with pytest.raises(ValueError, match="peer_table_address"):
+        runner(
+            inp,
+            out,
+            peer_table_address=0x1000,
+            signal_table_address=0,
+            shard_packs=4096,
+            region_packs=4096,
+        )
+    # Undersized shard_packs (< 4 * 640 = 2560 packs) must be rejected.
+    with pytest.raises(ValueError, match="shard_packs"):
+        runner(
+            inp,
+            out,
+            peer_table_address=0x1000,
+            signal_table_address=0x2000,
+            shard_packs=1024,
+            region_packs=2048,
+        )
+    # region_packs < shard_packs must be rejected.
+    with pytest.raises(ValueError, match="region_packs"):
+        runner(
+            inp,
+            out,
+            peer_table_address=0x1000,
+            signal_table_address=0x2000,
+            shard_packs=4096,
+            region_packs=2048,
+        )
