@@ -4863,9 +4863,8 @@ def _heuristic_moe_decode_config(
         # 3-stage M128xN64 / M128xK64 pipelines with dynamic valid-row narrowing
         # (16..128), halving expert-weight DRAM traffic relative to the 2-stage
         # M64 kernels and avoiding M16 weight re-streaming on compact-N64.
-        sm121_w4a8_mx_m128_eligible = bool(
+        w4a8_mx_m128_common = bool(
             device is not None
-            and device.compute_capability == (12, 1)
             and query.quant_mode == "w4a8_mx"
             and query.source_format == "fp4_e8m0_k32"
             and query.activation in {"silu", SITU}
@@ -4874,18 +4873,31 @@ def _heuristic_moe_decode_config(
             and not query.apply_router_weight_on_input
             and not query.split_fc1_scales
             and not query.collect_activation_amax
+            and query.hidden_size % 256 == 0
+            and query.controls.get("dynamic_tile_mn") is None
+            and query.controls.get("dynamic_work_source") != "ready_queue"
+            and query.controls.get("dynamic_w4a8_repacked") is not False
+        )
+        sm121_w4a8_mx_m128_eligible = bool(
+            w4a8_mx_m128_common
+            and device.compute_capability == (12, 1)
+            and query.intermediate_size % 32 == 0
             and not (
                 query.csf_inline_scales
                 and compact_n64_pipeline
                 and query.activation == "silu"
             )
-            and query.hidden_size % 256 == 0
-            and query.intermediate_size % 32 == 0
-            and query.controls.get("dynamic_tile_mn") is None
-            and query.controls.get("dynamic_work_source") != "ready_queue"
             and query.controls.get("dynamic_w4a8_materialized") is not False
-            and query.controls.get("dynamic_w4a8_repacked") is not False
             and query.controls.get("dynamic_w4a8_share_input") is not False
+        )
+        # Compact-N64 unconditionally runs the materialized shared-input repacked
+        # pipeline, so dynamic_w4a8_materialized/share_input controls are inert
+        # here and intermediate_size % 128 == 64 already implies % 32 == 0.
+        sm120_compact_w4a8_mx_m128_eligible = bool(
+            w4a8_mx_m128_common
+            and device.compute_capability == (12, 0)
+            and compact_n64_pipeline
+            and not query.prequantized_input
         )
         if compact_n64_pipeline:
             # Larger compact launches use the split-materialized M16 kernels
@@ -4893,10 +4905,14 @@ def _heuristic_moe_decode_config(
             # pre-quantized prefill batches use dense shared-input repacked
             # routing: M64 for moderate prefill densities and M128 (with exact
             # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
-            # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
-            # expert occupancy reaches >= 16 routed rows/expert for both BF16
-            # and pre-quantized MXFP8 inputs, unless an explicit external route
-            # plan request on BF16 input requires M16.
+            # >= 48 rows. On SM120, wide BF16 compact-N64 prefill also promotes
+            # to M128 once tokens >= 2048 (>= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+            # for CSF bundles so full inline CSF stays off) and occupancy reaches
+            # >= 32 rows/expert, avoiding ~2x M16 weight re-streaming under
+            # untuned defaults. On SM121, M128 beats both M16 and M64 once
+            # average expert occupancy reaches >= 16 routed rows/expert for both
+            # BF16 and pre-quantized MXFP8 inputs, unless an explicit external
+            # route plan request on BF16 input requires M16.
             keep_compact_m16_external_route_plan = bool(
                 not query.prequantized_input
                 and query.controls.get("dynamic_external_route_plan")
@@ -4912,11 +4928,23 @@ def _heuristic_moe_decode_config(
                     work_source=query.controls.get("dynamic_work_source"),
                 )
             )
+            sm120_min_tokens = (
+                _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+                if query.csf_inline_scales
+                else 2048
+            )
             if (
                 sm121_w4a8_mx_m128_eligible
                 and not keep_compact_m16_external_route_plan
                 and query.num_tokens > 128
                 and query.routed_rows >= 16 * query.num_experts
+            ):
+                dynamic_tile_m = 128
+            elif (
+                sm120_compact_w4a8_mx_m128_eligible
+                and not keep_compact_m16_external_route_plan
+                and query.num_tokens >= sm120_min_tokens
+                and query.routed_rows >= 32 * query.num_experts
             ):
                 dynamic_tile_m = 128
             elif query.prequantized_input and query.num_tokens > 128:

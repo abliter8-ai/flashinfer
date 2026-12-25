@@ -107,7 +107,13 @@ while keeping the expanded planes L2-resident. Larger expert tables
 (`num_experts >= 129`) and wider `num_experts <= 128` shapes whose expanded
 scale planes exceed 48 MiB (for example `E=128, H=6144, I=768` at 54 MiB)
 retain inline CSF up to `dynamic_tile_m * num_experts` until the 3072-token
-full-inline suppression threshold. These are untuned
+full-inline suppression threshold. Compact-N64 BF16 MXFP4 W4A8
+(`intermediate_size % 128 == 64`, `prequantized_input=False`) promotes untuned
+SM120 prefill to grouped `dynamic` `dynamic_tile_m=128` at
+`routed_rows >= 32 * num_experts` and `num_tokens >= 2048` (`>= 3072` for CSF
+bundles, keeping `csf_inline_scales=False`), with `default` CSF wide-M searches
+pruning to `M128` via `sm120_wide_prefill_w4a8_search` and `audit` retaining
+`M16`/`M64`/`M128`. These are untuned
 defaults; autotuning retains both supported scale choices, including compact
 N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
 to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF

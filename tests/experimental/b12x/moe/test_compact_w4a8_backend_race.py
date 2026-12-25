@@ -618,3 +618,104 @@ def test_round3_fused_router_fences_split_csf_and_token_outer_event(monkeypatch)
     assert op_events == {"bind": [ev], "run": [ev]}
     assert _binding_ops._NO_PRE_PHASE2_EVENT_SLOT == 0
     assert not hasattr(_binding_ops, "_scale_templates")
+
+
+@pytest.mark.parametrize("tokens", [3072, 4096, 8192, 16384])
+@pytest.mark.parametrize("effort", ["off", "default", "audit"])
+def test_sm120_compact_n64_bf16_csf_prefill_defaults_to_m128(tokens, effort):
+    """SM120 BF16 compact-N64 CSF prefill promotes default_config to M128."""
+    q = _query(
+        tokens,
+        effort=effort,
+        prequantized_input=False,
+        weight_layouts=("qmma_repacked",),
+    )
+    cfg = TUNING.default_config(q, RTX)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_tile_m == 128
+    assert cfg.dynamic_route_mode == "grouped"
+    assert cfg.csf_inline_scales is False
+    assert cfg.csf_inline_phase2 is True
+    configured = TUNING.configure(q, device=RTX, search=False)
+    assert configured.default == cfg
+    plan = TUNING.eligible_plan(q, RTX)
+    assert plan.candidates
+    candidate_tiles = {c.dynamic_tile_m for _, c in plan.candidates}
+    assert 128 in candidate_tiles
+    if effort == "default":
+        assert candidate_tiles == {128}
+    elif effort == "audit":
+        assert {16, 64, 128}.issubset(candidate_tiles)
+
+
+@pytest.mark.parametrize("tokens", [2048, 4096])
+@pytest.mark.parametrize("effort", ["off", "default", "audit"])
+def test_sm120_compact_n64_bf16_non_csf_prefill_defaults_to_m128(tokens, effort):
+    """SM120 BF16 non-CSF compact-N64 prefill promotes to M128 at >= 2048 tokens and >= 32 r/e."""
+    q = _query(
+        tokens,
+        effort=effort,
+        prequantized_input=False,
+        csf_inline_scales=False,
+        weight_layouts=("qmma_repacked",),
+    )
+    cfg = TUNING.default_config(q, RTX)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_tile_m == 128
+    assert cfg.dynamic_route_mode == "grouped"
+    configured = TUNING.configure(q, device=RTX, search=False)
+    assert configured.default == cfg
+    plan = TUNING.eligible_plan(q, RTX)
+    assert plan.candidates
+    candidate_tiles = {c.dynamic_tile_m for _, c in plan.candidates}
+    assert 128 in candidate_tiles
+    if effort in ("default", "audit"):
+        assert {16, 64, 128}.issubset(candidate_tiles)
+
+
+def test_sm120_compact_n64_bf16_preserves_m16_below_threshold_and_for_exclusions():
+    """SM120 BF16 compact-N64 keeps M16 below token/occupancy gates and on active exclusions."""
+    # Below token floor (M=1024, r/e=16) and below CSF inline suppression floor (M=2048 CSF).
+    assert TUNING.default_config(_query(1024, effort="off"), RTX).dynamic_tile_m == 16
+    assert (
+        TUNING.default_config(
+            _query(2048, effort="off", csf_inline_scales=True), RTX
+        ).dynamic_tile_m
+        == 16
+    )
+    # Below 32 rows/expert occupancy (E=640, top_k=6, M=3072 -> r/e=28.8 < 32).
+    q_sparse = _query(
+        3072,
+        effort="off",
+        num_experts=640,
+        route_num_experts=640,
+    )
+    assert TUNING.default_config(q_sparse, RTX).dynamic_tile_m == 16
+    # Compact-N64 forces materialization and shared input, so those inert knobs stay on M128.
+    q_nomat = _query(
+        4096,
+        effort="off",
+        controls=FrozenMapping({"dynamic_w4a8_materialized": False}),
+    )
+    assert TUNING.default_config(q_nomat, RTX).dynamic_tile_m == 128
+    q_noshare = _query(
+        4096,
+        effort="off",
+        controls=FrozenMapping({"dynamic_w4a8_share_input": False}),
+    )
+    assert TUNING.default_config(q_noshare, RTX).dynamic_tile_m == 128
+    # Active exclusions (repacked=False, ready_queue work source, input-weighted routing) keep M16.
+    q_norepack = _query(
+        4096,
+        effort="off",
+        controls=FrozenMapping({"dynamic_w4a8_repacked": False}),
+    )
+    assert TUNING.default_config(q_norepack, RTX).dynamic_tile_m == 16
+    q_rq = _query(
+        4096,
+        effort="off",
+        controls=FrozenMapping({"dynamic_work_source": "ready_queue"}),
+    )
+    assert TUNING.default_config(q_rq, RTX).dynamic_tile_m == 16
+    q_arw = _query(4096, effort="off", apply_router_weight_on_input=True)
+    assert TUNING.default_config(q_arw, RTX).dynamic_tile_m == 16
