@@ -1640,10 +1640,12 @@ def test_glm54_dual_bank_compiled_cuda_graph_zero_alloc(
 
 @pytest.mark.parametrize("mode", ["decode", "extend"])
 @pytest.mark.parametrize("num_q_heads", [8, 32])
+@pytest.mark.parametrize("lse_scale", ["base2", "natural"])
 @torch.inference_mode()
 def test_glm54_dual_bank_distinct_extra_page_size_and_mg2(
     mode: str,
     num_q_heads: int,
+    lse_scale: str,
 ) -> None:
     """Verify distinct extra_page_size=16 and 32-head mg_n_hg=2 dual-bank execution."""
     device = require_sm120()
@@ -1730,7 +1732,7 @@ def test_glm54_dual_bank_distinct_extra_page_size_and_mg2(
             extra_page_size=extra_page_size,
             mode=mode,
             return_lse=True,
-            lse_scale="natural" if mode == "decode" else "base2",
+            lse_scale=lse_scale,
         )
     )
     (spec,) = attn_plan.scratch_specs()
@@ -1810,7 +1812,7 @@ def test_glm54_dual_bank_distinct_extra_page_size_and_mg2(
         extra_lengths=extra_selected_lengths,
         sm_scale=_GLM_SM_SCALE,
     )
-    ref_lse = ref_lse_base2 * _LN2 if mode == "decode" else ref_lse_base2
+    ref_lse = ref_lse_base2 * _LN2 if lse_scale == "natural" else ref_lse_base2
     _assert_matches_dual_reference(got_out, got_lse, ref_out, ref_lse)
 
 

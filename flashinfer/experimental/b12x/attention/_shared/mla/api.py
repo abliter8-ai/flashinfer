@@ -572,6 +572,8 @@ def _run_sparse_mla(
     planned_cache_traits: object | None = None,
     prepared: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    if lse_scale not in ("base2", "natural"):
+        raise ValueError(f"lse_scale must be 'base2' or 'natural', got {lse_scale!r}")
     if q_all.ndim != 3:
         raise ValueError(f"q_all must be rank-3, got {tuple(q_all.shape)}")
     if kv_cache.ndim != 3:

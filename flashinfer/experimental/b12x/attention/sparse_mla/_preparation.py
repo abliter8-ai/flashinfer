@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 import os
 import weakref
 
@@ -43,6 +44,8 @@ from .._shared.mla.traits import (
     ScaleFormat,
 )
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
+
+_LN2 = math.log(2.0)
 
 
 def _dtype_name(dtype: torch.dtype) -> str:
@@ -665,7 +668,7 @@ class _SparseMlaState:
                 split_arrive=self._split_arrive,
             )
         if self.caps.has_extra_cache:
-            return _run_dual_glm_prefill_mg(
+            result = _run_dual_glm_prefill_mg(
                 self.caps,
                 self.query,
                 binding,
@@ -674,36 +677,45 @@ class _SparseMlaState:
                 attention_sink=attention_sink,
                 prepared=self.prepared,
             )
-        from b12x.attention._shared.mla.prefill import run_unified_prefill
+        else:
+            from b12x.attention._shared.mla.prefill import run_unified_prefill
 
-        return run_unified_prefill(
-            q=binding.q,
-            kv_cache=kv_cache,
-            topk_indices=binding.selected_indices,
-            sm_scale=self.caps.softmax_scale,
-            latent_scale=self.caps.latent_scale,
-            page_block_size=self.caps.page_size,
-            topk_length=binding.nsa_cache_seqlens_int32,
-            output=(
-                binding.scratch.output_buffer[: binding.q.shape[0]]
-                if getattr(binding.scratch, "output_buffer", None) is not None
-                else None
-            ),
-            lse_out=(
-                binding.scratch.final_lse[: binding.q.shape[0], : binding.q.shape[1]]
-                if getattr(binding.scratch, "final_lse", None) is not None
-                else None
-            ),
-            model_type=self.caps.model_type,
-            scale_format=self.caps.scale_format,
-            fp8_rope=self.caps.fp8_rope,
-            latent_scale_per_token=self.caps.latent_scale_per_token,
-            traits_override=self.caps.cache_traits,
-            prepared=self.prepared,
-            mg_enabled=self.query.prefill_mg_enabled,
-            planned_q_rows=self.caps.max_q_rows,
-            sm_count=self.sm_count,
-        )
+            result = run_unified_prefill(
+                q=binding.q,
+                kv_cache=kv_cache,
+                topk_indices=binding.selected_indices,
+                sm_scale=self.caps.softmax_scale,
+                latent_scale=self.caps.latent_scale,
+                page_block_size=self.caps.page_size,
+                topk_length=binding.nsa_cache_seqlens_int32,
+                output=(
+                    binding.scratch.output_buffer[: binding.q.shape[0]]
+                    if getattr(binding.scratch, "output_buffer", None) is not None
+                    else None
+                ),
+                lse_out=(
+                    binding.scratch.final_lse[
+                        : binding.q.shape[0], : binding.q.shape[1]
+                    ]
+                    if getattr(binding.scratch, "final_lse", None) is not None
+                    else None
+                ),
+                model_type=self.caps.model_type,
+                scale_format=self.caps.scale_format,
+                fp8_rope=self.caps.fp8_rope,
+                latent_scale_per_token=self.caps.latent_scale_per_token,
+                traits_override=self.caps.cache_traits,
+                prepared=self.prepared,
+                mg_enabled=self.query.prefill_mg_enabled,
+                planned_q_rows=self.caps.max_q_rows,
+                sm_count=self.sm_count,
+            )
+        if compile_only_launches_enabled():
+            return result
+        output, lse_out = result
+        if lse_out is not None and self.caps.lse_scale == "natural":
+            lse_out.mul_(_LN2)
+        return output, lse_out
 
 
 class _SparseMlaBenchmarkFixture:
