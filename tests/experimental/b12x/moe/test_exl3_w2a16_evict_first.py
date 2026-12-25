@@ -107,7 +107,7 @@ def test_exl3_w2a16_decode_compile_specs_bumped(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "device", lambda _ordinal: nullcontext())
-    monkeypatch.setattr(erl, "get_num_sm", lambda _device: 48)
+    monkeypatch.setattr(erl, "get_active_sm_count", lambda _device, **_kw: 48)
     monkeypatch.setattr(erl, "current_cuda_stream", lambda: None)
     monkeypatch.setattr(
         erl,
