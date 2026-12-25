@@ -193,6 +193,110 @@ def test_glm_nsa_cache_writer_rejects_invalid_contracts(
         _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, cache, slots)
 
 
+@pytest.mark.parametrize("on_cuda", [False, True], ids=["cpu", "sm120"])
+@torch.inference_mode()
+def test_glm_nsa_cache_writer_rejects_aliases_before_launch(on_cuda: bool) -> None:
+    device = require_sm120() if on_cuda else torch.device("cpu")
+    cache = torch.full(
+        (1, 64, _RECORD_BYTES), _SENTINEL, dtype=torch.uint8, device=device
+    )
+    kv_c = torch.ones((1, _LATENT_DIM), dtype=torch.bfloat16, device=device)
+    k_pe = torch.ones((1, _ROPE_DIM), dtype=torch.bfloat16, device=device)
+    slots = torch.zeros(1, dtype=torch.int32, device=device)
+    aliased_slots = cache[0, 0, 528:532].view(torch.int32)
+    aliased_slots.zero_()
+    aliased_kv = cache.view(-1)[: kv_c.nbytes].view(torch.bfloat16).view_as(kv_c)
+    aliased_pe = cache[0, 0, _ROPE_OFFSET:].view(torch.bfloat16).view_as(k_pe)
+    before = cache.clone()
+    for latent, rope, mapping in (
+        (kv_c, k_pe, aliased_slots),
+        (aliased_kv, k_pe, slots),
+        (kv_c, aliased_pe, slots),
+    ):
+        with pytest.raises(ValueError, match="must not overlap"):
+            concat_and_cache_glm_nsa_mla(latent, rope, cache, mapping)
+        assert torch.equal(cache, before)
+
+
+@pytest.mark.parametrize("on_cuda", [False, True], ids=["cpu", "sm120"])
+@torch.inference_mode()
+def test_glm_nsa_cache_writer_preserves_page_tail_operands(on_cuda: bool) -> None:
+    device = require_sm120() if on_cuda else torch.device("cpu")
+    payload = 64 * _RECORD_BYTES
+    backing = torch.full(
+        (2, payload + 16 + 2 * _LATENT_DIM), _SENTINEL, dtype=torch.uint8, device=device
+    )
+    cache = backing[:, :payload].view(2, 64, _RECORD_BYTES)
+    slots = backing[0, payload : payload + 8].view(torch.int32)
+    slots[0], slots[1] = 0, 64
+    kv_c = backing[:, payload + 16 :].view(torch.bfloat16)
+    kv_c[0].fill_(0.5)
+    kv_c[1].fill_(-1.0)
+    k_pe = torch.arange(2 * _ROPE_DIM, dtype=torch.bfloat16, device=device).view(2, -1)
+    if not on_cuda:
+        with pytest.raises(ValueError, match="all tensors must be on CUDA"):
+            _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, cache, slots)
+        return
+
+    expected = backing.clone()
+    expected[:, :_RECORD_BYTES] = _pack_glm_nsa_reference(kv_c, k_pe)
+    concat_and_cache_glm_nsa_mla(kv_c, k_pe, cache, slots)
+    assert torch.equal(backing, expected)
+
+
+@pytest.mark.parametrize("operand", ["kv_c", "k_pe"])
+def test_glm_nsa_cache_writer_rejects_reversed_rows_inside_cache(operand: str) -> None:
+    # PyTorch cannot construct a negative-stride view. Expose its metadata
+    # with row zero just past the cache and row one inside the last page.
+    class ReversedRows(torch.Tensor):
+        def stride(self, dim=None):
+            strides = (-self.shape[1], 1)
+            return strides if dim is None else strides[dim]
+
+    payload = 64 * _RECORD_BYTES
+    backing = torch.empty(payload + 2048, dtype=torch.uint8)
+    cache = backing[:payload].view(1, 64, _RECORD_BYTES)
+    tail = backing[payload:].view(torch.bfloat16)
+    kv_c = tail.view(2, _LATENT_DIM)
+    k_pe = tail[: 2 * _ROPE_DIM].view(2, _ROPE_DIM)
+    if operand == "kv_c":
+        kv_c = kv_c.as_subclass(ReversedRows)
+    else:
+        k_pe = k_pe.as_subclass(ReversedRows)
+    with pytest.raises(ValueError, match="must not overlap"):
+        _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, cache, torch.arange(2))
+
+
+def test_glm_nsa_cache_writer_checks_only_live_rows() -> None:
+    backing = torch.empty(1024 + 64 * _RECORD_BYTES, dtype=torch.uint8)
+    cache = backing[1024:].view(1, 64, _RECORD_BYTES)
+    kv_c = backing[:2048].view(torch.bfloat16).view(2, _LATENT_DIM)
+    k_pe = kv_c[:, :_ROPE_DIM]
+    slots = torch.arange(2)
+    with pytest.raises(ValueError, match="must not overlap"):
+        _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, cache, slots)
+    with pytest.raises(ValueError, match="all tensors must be on CUDA"):
+        _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, cache, slots[:1])
+    with pytest.raises(ValueError, match="all tensors must be on CUDA"):
+        _validate_glm_nsa_mla_cache_writer_args(kv_c[:0], k_pe[:0], cache, slots[:0])
+
+
+def test_glm_nsa_cache_writer_accepts_fake_storage() -> None:
+    with FakeTensorMode():
+        kv_c, k_pe, cache, slots = _valid_cpu_glm_nsa_args()
+        assert writer._tensor_byte_span(cache) is None
+        with pytest.raises(ValueError, match="all tensors must be on CUDA"):
+            _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, cache, slots)
+        shifted_ok = torch.empty(2 * _LATENT_DIM + 2, dtype=torch.bfloat16)[2:].view(
+            2, _LATENT_DIM
+        )
+        shifted_bad = torch.empty(2 * _LATENT_DIM + 1, dtype=torch.bfloat16)[1:].view(
+            2, _LATENT_DIM
+        )
+        assert writer._base_aligned(shifted_ok, 4)
+        assert not writer._base_aligned(shifted_bad, 4)
+
+
 def test_glm_nsa_kernel_specialization_and_pdl_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -77,6 +77,7 @@ mode, so the mode is server-static and joins the kernel compile identity.
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 from threading import RLock
 
@@ -337,7 +338,7 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
         stream: cuda.CUstream,
     ):
         grid_x = (
-            (num_tokens + Int32(3)) // Int32(4)
+            ((num_tokens.to(Int64) + Int64(3)) // Int64(4)).to(Int32)
             if cutlass.const_expr(
                 self.dsv41 and not self.has_rope and not self.per_token_scale
             )
@@ -1351,6 +1352,9 @@ def _concat_and_cache_glm_next_mla_op(
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
+    _validate_glm_next_mla_cache_writer_args(
+        kv_c, kv_cache, slot_mapping, expected_record_bytes=_GLM_NEXT_RECORD_BYTES
+    )
     _concat_and_cache_glm_next_mla_flat_launch(kv_c, kv_cache, slot_mapping)
 
 
@@ -1360,35 +1364,222 @@ def _concat_and_cache_glm_next_mla_fake(
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
-    return None
+    _validate_glm_next_mla_cache_writer_args(
+        kv_c,
+        kv_cache,
+        slot_mapping,
+        expected_record_bytes=_GLM_NEXT_RECORD_BYTES,
+        metadata_only=True,
+    )
+
+
+def _concrete_int(value: object) -> int | None:
+    """Return a concrete Python int, or None for symbolic SymInt values."""
+    if isinstance(value, torch.SymInt):
+        return None
+    return int(value)
+
+
+def _base_aligned(value: torch.Tensor, alignment: int) -> bool:
+    if hasattr(value, "fake_mode") or value.is_meta:
+        offset = _concrete_int(value.storage_offset())
+        return offset is None or offset * value.element_size() % alignment == 0
+    return value.data_ptr() % alignment == 0
+
+
+def _tensor_byte_span(value: torch.Tensor) -> tuple[int, int] | None:
+    """Return the half-open byte bounds of a view with addressable elements."""
+    if hasattr(value, "fake_mode") or value.is_meta or value.numel() == 0:
+        return None
+    base = value.data_ptr()
+    elem = value.element_size()
+    min_off = max_off = 0
+    for size, stride in zip(value.shape, value.stride(), strict=True):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                min_off += delta
+            else:
+                max_off += delta
+    return base + min_off * elem, base + (max_off + 1) * elem
+
+
+def _cache_operand_disjoint(
+    cache_span: tuple[int, int],
+    operand: torch.Tensor,
+    *,
+    page_stride: int,
+    written_page_bytes: int,
+) -> bool:
+    operand_span = _tensor_byte_span(operand)
+    if operand_span is None:
+        return True
+    c_start, c_end = cache_span
+    o_start, o_end = operand_span
+    if o_end <= c_start or c_end <= o_start:
+        return True
+    if not 0 < written_page_bytes < page_stride:
+        return False
+
+    if o_start >= c_start:
+        rel_start = o_start - c_start
+        rel_last = o_end - 1 - c_start
+        if (
+            rel_start // page_stride == rel_last // page_stride
+            and rel_start % page_stride >= written_page_bytes
+        ):
+            return True
+
+    if (
+        operand.ndim in (2, 3)
+        and operand.stride(-1) == 1
+        and (operand.ndim == 2 or operand.stride(1) == operand.shape[2])
+        and operand.stride(0) != 0
+    ):
+        # All row starts have the same offset from page starts modulo the
+        # pitch gcd. A row must fit between the payload and the next period.
+        elem = operand.element_size()
+        row_bytes = math.prod(operand.shape[1:]) * elem
+        pitch = abs(int(operand.stride(0)) * elem)
+        period = math.gcd(page_stride, pitch)
+        offset = (operand.data_ptr() - c_start) % period
+        return written_page_bytes <= offset <= period - row_bytes
+    return False
+
+
+def _validate_cache_operand_disjointness(
+    cache: torch.Tensor,
+    *operands: torch.Tensor,
+    page_stride: int = 0,
+    written_page_bytes: int = 0,
+    label: str = "kv_cache",
+) -> None:
+    cache_span = _tensor_byte_span(cache)
+    if cache_span is None:
+        return
+    if written_page_bytes and cache.shape[0] == 1:
+        # A single page has no next page, regardless of its stored stride.
+        cache_span = (cache_span[0], cache_span[0] + written_page_bytes)
+    for operand in operands:
+        if not _cache_operand_disjoint(
+            cache_span,
+            operand,
+            page_stride=page_stride,
+            written_page_bytes=written_page_bytes,
+        ):
+            raise ValueError(
+                f"{label} destination must not overlap its read-only operands"
+            )
+
+
+def _validate_paged_cache_layout(
+    kv_cache: torch.Tensor, num_tokens: int | None, *, packed: bool
+) -> tuple[int, int]:
+    """Return the page pitch and the span through the last record."""
+    num_pages, page_size, record_bytes = (_concrete_int(dim) for dim in kv_cache.shape)
+    page_stride, record_stride, inner_stride = (
+        _concrete_int(stride) for stride in kv_cache.stride()
+    )
+    if inner_stride is not None and inner_stride != 1:
+        raise ValueError("kv_cache records must be innermost-contiguous")
+    if (
+        packed
+        and page_size is not None
+        and record_stride is not None
+        and record_bytes is not None
+        and page_size > 1
+        and record_stride != record_bytes
+    ):
+        raise ValueError("kv_cache must have packed semantic records")
+    # Singleton axes never contribute to a slot address.
+    bad_page_align = (
+        num_pages is not None
+        and page_stride is not None
+        and num_pages > 1
+        and page_stride % 16 != 0
+    )
+    bad_record_align = (
+        page_size is not None
+        and record_stride is not None
+        and page_size > 1
+        and record_stride % 16 != 0
+    )
+    if not _base_aligned(kv_cache, 16) or bad_page_align or bad_record_align:
+        raise ValueError("kv_cache records must be 16-byte aligned")
+    if (
+        page_size is not None
+        and record_stride is not None
+        and record_bytes is not None
+        and page_size > 1
+        and record_stride < record_bytes
+    ):
+        raise ValueError("kv_cache record stride must cover the entire record")
+    if num_tokens is not None and num_tokens >= 2**31:
+        raise ValueError("slot_mapping token count must fit in int32 launch geometry")
+    if (
+        num_pages is None
+        or page_size is None
+        or record_bytes is None
+        or page_stride is None
+        or record_stride is None
+    ):
+        return 0, 0
+    written_page_bytes = (page_size - 1) * record_stride + record_bytes
+    if num_pages > 1 and page_stride < written_page_bytes:
+        raise ValueError("kv_cache page stride must cover every record in the page")
+    if num_pages * page_size >= 2**63 or (
+        num_pages > 1 and num_pages * page_stride >= 2**63
+    ):
+        raise ValueError("kv_cache slot capacity and byte offsets must fit in int64")
+    return (page_stride if num_pages > 1 else written_page_bytes), written_page_bytes
 
 
 def _validate_glm_next_mla_cache_writer_args(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    *,
+    expected_record_bytes: int | None = None,
+    metadata_only: bool = False,
 ) -> None:
     """Validate the fixed-buffer GLM_NEXT cache-writer contract."""
-    if kv_c.ndim != 2 or int(kv_c.shape[1]) != _GLM_NEXT_LATENT_DIM:
+    kv_c_dim = _concrete_int(kv_c.shape[1]) if kv_c.ndim == 2 else None
+    if kv_c.ndim != 2 or (kv_c_dim is not None and kv_c_dim != _GLM_NEXT_LATENT_DIM):
         raise ValueError(
             "kv_c must be (num_tokens, "
             f"{_GLM_NEXT_LATENT_DIM}), got {tuple(kv_c.shape)}"
         )
     if kv_c.dtype != torch.bfloat16:
         raise TypeError(f"kv_c must be BF16, got {kv_c.dtype}")
-    record_bytes = int(kv_cache.shape[2]) if kv_cache.ndim == 3 else -1
-    if kv_cache.ndim != 3 or record_bytes not in (
-        _GLM_NEXT_RECORD_BYTES,
-        _GLM_NEXT_NVFP4_RECORD_BYTES,
+    record_bytes = _concrete_int(kv_cache.shape[-1]) if kv_cache.ndim == 3 else -1
+    if (
+        kv_cache.ndim == 3
+        and expected_record_bytes is not None
+        and record_bytes is not None
+        and record_bytes != expected_record_bytes
+    ):
+        fmt = "FP8" if expected_record_bytes == _GLM_NEXT_RECORD_BYTES else "NVFP4"
+        raise ValueError(
+            f"GLM_NEXT {fmt} writer requires {expected_record_bytes}-byte records, got {record_bytes}"
+        )
+    if kv_cache.ndim != 3 or (
+        record_bytes is not None
+        and record_bytes
+        not in (
+            _GLM_NEXT_RECORD_BYTES,
+            _GLM_NEXT_NVFP4_RECORD_BYTES,
+        )
     ):
         raise ValueError(
             "kv_cache must be (num_pages, page_size, "
             f"{_GLM_NEXT_RECORD_BYTES}|{_GLM_NEXT_NVFP4_RECORD_BYTES}) uint8, "
             f"got {tuple(kv_cache.shape)}"
         )
-    num_pages = int(kv_cache.shape[0])
-    page_size = int(kv_cache.shape[1])
-    if num_pages <= 0 or page_size <= 0:
+    num_pages = _concrete_int(kv_cache.shape[0])
+    page_size = _concrete_int(kv_cache.shape[1])
+    if (num_pages is not None and num_pages <= 0) or (
+        page_size is not None and page_size <= 0
+    ):
         raise ValueError("kv_cache num_pages and page_size must be positive")
     if kv_cache.dtype != torch.uint8:
         raise TypeError(f"kv_cache must be uint8, got {kv_cache.dtype}")
@@ -1402,35 +1593,31 @@ def _validate_glm_next_mla_cache_writer_args(
         )
     if not slot_mapping.is_contiguous():
         raise ValueError("slot_mapping must be contiguous")
-    num_tokens = int(slot_mapping.shape[0])
-    if int(kv_c.shape[0]) < num_tokens:
+    num_tokens = _concrete_int(slot_mapping.shape[0])
+    kv_c_rows = _concrete_int(kv_c.shape[0])
+    if num_tokens is not None and kv_c_rows is not None and kv_c_rows < num_tokens:
         raise ValueError(
-            f"kv_c must cover slot_mapping's {num_tokens} tokens, got "
-            f"{int(kv_c.shape[0])} rows"
+            f"kv_c must cover slot_mapping's {num_tokens} tokens, got {kv_c_rows} rows"
         )
-    if kv_c.stride(1) != 1:
+    kv_c_s0 = _concrete_int(kv_c.stride(0))
+    kv_c_s1 = _concrete_int(kv_c.stride(1))
+    if kv_c_s1 is not None and kv_c_s1 != 1:
         raise ValueError("kv_c rows must be innermost-contiguous")
-    if kv_c.stride(0) % 2 != 0 or kv_c.data_ptr() % 4 != 0:
+    if (kv_c_s0 is not None and kv_c_s0 % 2 != 0) or not _base_aligned(kv_c, 4):
         raise ValueError("kv_c rows must be 4-byte aligned (even row stride)")
-    if kv_cache.stride(2) != 1 or kv_cache.stride(1) != record_bytes:
-        raise ValueError("kv_cache must have packed semantic records")
-    semantic_page_bytes = page_size * record_bytes
-    page_stride = int(kv_cache.stride(0))
-    if page_stride < semantic_page_bytes:
-        raise ValueError(
-            "kv_cache page stride must cover every semantic record in the page"
-        )
-    if (
-        kv_cache.data_ptr() % 16 != 0
-        or page_stride % 16 != 0
-        or kv_cache.stride(1) % 16 != 0
-    ):
-        raise ValueError("kv_cache base, pages, and records must be 16-byte aligned")
-    slot_capacity = num_pages * page_size
-    if num_tokens >= 2**31:
-        raise ValueError("slot_mapping token count must fit in int32 launch geometry")
-    if slot_capacity >= 2**63:
-        raise ValueError("kv_cache slot capacity must fit in int64")
+    page_stride, written_page_bytes = _validate_paged_cache_layout(
+        kv_cache, num_tokens, packed=True
+    )
+    if metadata_only:
+        return
+    live_tokens = int(slot_mapping.shape[0])
+    _validate_cache_operand_disjointness(
+        kv_cache,
+        kv_c[:live_tokens],
+        slot_mapping,
+        page_stride=page_stride,
+        written_page_bytes=written_page_bytes,
+    )
     if not (kv_c.is_cuda and kv_cache.is_cuda and slot_mapping.is_cuda):
         raise ValueError("all tensors must be on CUDA")
     if len({kv_c.device, kv_cache.device, slot_mapping.device}) != 1:
@@ -1639,6 +1826,7 @@ def _concat_and_cache_glm_nsa_mla_op(
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
+    _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
     _concat_and_cache_glm_nsa_mla_flat_launch(kv_c, k_pe, kv_cache, slot_mapping)
 
 
@@ -1649,7 +1837,9 @@ def _concat_and_cache_glm_nsa_mla_fake(
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
-    return None
+    _validate_glm_nsa_mla_cache_writer_args(
+        kv_c, k_pe, kv_cache, slot_mapping, metadata_only=True
+    )
 
 
 def _validate_glm_nsa_mla_cache_writer_args(
@@ -1657,29 +1847,38 @@ def _validate_glm_nsa_mla_cache_writer_args(
     k_pe: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    *,
+    metadata_only: bool = False,
 ) -> None:
     """Validate the fixed-buffer 656-byte GLM_NSA cache-writer contract."""
-    if kv_c.ndim != 2 or int(kv_c.shape[1]) != _GLM_NEXT_LATENT_DIM:
+    kv_c_dim = _concrete_int(kv_c.shape[1]) if kv_c.ndim == 2 else None
+    if kv_c.ndim != 2 or (kv_c_dim is not None and kv_c_dim != _GLM_NEXT_LATENT_DIM):
         raise ValueError(
             "kv_c must be (num_tokens, "
             f"{_GLM_NEXT_LATENT_DIM}), got {tuple(kv_c.shape)}"
         )
     if kv_c.dtype != torch.bfloat16:
         raise TypeError(f"kv_c must be BF16, got {kv_c.dtype}")
-    if k_pe.ndim != 2 or int(k_pe.shape[1]) != _GLM_NSA_ROPE_DIM:
+    k_pe_dim = _concrete_int(k_pe.shape[1]) if k_pe.ndim == 2 else None
+    if k_pe.ndim != 2 or (k_pe_dim is not None and k_pe_dim != _GLM_NSA_ROPE_DIM):
         raise ValueError(
             f"k_pe must be (num_tokens, {_GLM_NSA_ROPE_DIM}), got {tuple(k_pe.shape)}"
         )
     if k_pe.dtype != torch.bfloat16:
         raise TypeError(f"k_pe must be BF16, got {k_pe.dtype}")
-    if kv_cache.ndim != 3 or int(kv_cache.shape[2]) != _GLM_NSA_RECORD_BYTES:
+    record_bytes = _concrete_int(kv_cache.shape[2]) if kv_cache.ndim == 3 else None
+    if kv_cache.ndim != 3 or (
+        record_bytes is not None and record_bytes != _GLM_NSA_RECORD_BYTES
+    ):
         raise ValueError(
             "kv_cache must be (num_pages, page_size, "
             f"{_GLM_NSA_RECORD_BYTES}) uint8, got {tuple(kv_cache.shape)}"
         )
-    num_pages = int(kv_cache.shape[0])
-    page_size = int(kv_cache.shape[1])
-    if num_pages <= 0 or page_size <= 0:
+    num_pages = _concrete_int(kv_cache.shape[0])
+    page_size = _concrete_int(kv_cache.shape[1])
+    if (num_pages is not None and num_pages <= 0) or (
+        page_size is not None and page_size <= 0
+    ):
         raise ValueError("kv_cache num_pages and page_size must be positive")
     if kv_cache.dtype != torch.uint8:
         raise TypeError(f"kv_cache must be uint8, got {kv_cache.dtype}")
@@ -1693,44 +1892,43 @@ def _validate_glm_nsa_mla_cache_writer_args(
         )
     if not slot_mapping.is_contiguous():
         raise ValueError("slot_mapping must be contiguous")
-    num_tokens = int(slot_mapping.shape[0])
-    if int(kv_c.shape[0]) < num_tokens:
+    num_tokens = _concrete_int(slot_mapping.shape[0])
+    kv_c_rows = _concrete_int(kv_c.shape[0])
+    if num_tokens is not None and kv_c_rows is not None and kv_c_rows < num_tokens:
         raise ValueError(
-            f"kv_c must cover slot_mapping's {num_tokens} tokens, got "
-            f"{int(kv_c.shape[0])} rows"
+            f"kv_c must cover slot_mapping's {num_tokens} tokens, got {kv_c_rows} rows"
         )
-    if int(k_pe.shape[0]) < num_tokens:
+    k_pe_rows = _concrete_int(k_pe.shape[0])
+    if num_tokens is not None and k_pe_rows is not None and k_pe_rows < num_tokens:
         raise ValueError(
-            f"k_pe must cover slot_mapping's {num_tokens} tokens, got "
-            f"{int(k_pe.shape[0])} rows"
+            f"k_pe must cover slot_mapping's {num_tokens} tokens, got {k_pe_rows} rows"
         )
-    if kv_c.stride(1) != 1:
+    kv_c_s0 = _concrete_int(kv_c.stride(0))
+    kv_c_s1 = _concrete_int(kv_c.stride(1))
+    if kv_c_s1 is not None and kv_c_s1 != 1:
         raise ValueError("kv_c rows must be innermost-contiguous")
-    if kv_c.stride(0) % 2 != 0 or kv_c.data_ptr() % 4 != 0:
+    if (kv_c_s0 is not None and kv_c_s0 % 2 != 0) or not _base_aligned(kv_c, 4):
         raise ValueError("kv_c rows must be 4-byte aligned (even row stride)")
-    if k_pe.stride(1) != 1:
+    k_pe_s0 = _concrete_int(k_pe.stride(0))
+    k_pe_s1 = _concrete_int(k_pe.stride(1))
+    if k_pe_s1 is not None and k_pe_s1 != 1:
         raise ValueError("k_pe rows must be innermost-contiguous")
-    if k_pe.stride(0) % 2 != 0 or k_pe.data_ptr() % 4 != 0:
+    if (k_pe_s0 is not None and k_pe_s0 % 2 != 0) or not _base_aligned(k_pe, 4):
         raise ValueError("k_pe rows must be 4-byte aligned (even row stride)")
-    if kv_cache.stride(2) != 1 or kv_cache.stride(1) != _GLM_NSA_RECORD_BYTES:
-        raise ValueError("kv_cache must have packed semantic records")
-    semantic_page_bytes = page_size * _GLM_NSA_RECORD_BYTES
-    page_stride = int(kv_cache.stride(0))
-    if page_stride < semantic_page_bytes:
-        raise ValueError(
-            "kv_cache page stride must cover every semantic record in the page"
-        )
-    if (
-        kv_cache.data_ptr() % 16 != 0
-        or page_stride % 16 != 0
-        or kv_cache.stride(1) % 16 != 0
-    ):
-        raise ValueError("kv_cache base, pages, and records must be 16-byte aligned")
-    slot_capacity = num_pages * page_size
-    if num_tokens >= 2**31:
-        raise ValueError("slot_mapping token count must fit in int32 launch geometry")
-    if slot_capacity >= 2**63 or num_pages * page_stride >= 2**63:
-        raise ValueError("kv_cache slot capacity and byte offsets must fit in int64")
+    page_stride, written_page_bytes = _validate_paged_cache_layout(
+        kv_cache, num_tokens, packed=True
+    )
+    if metadata_only:
+        return
+    live_tokens = int(slot_mapping.shape[0])
+    _validate_cache_operand_disjointness(
+        kv_cache,
+        kv_c[:live_tokens],
+        k_pe[:live_tokens],
+        slot_mapping,
+        page_stride=page_stride,
+        written_page_bytes=written_page_bytes,
+    )
     if not (
         kv_c.is_cuda and k_pe.is_cuda and kv_cache.is_cuda and slot_mapping.is_cuda
     ):
@@ -1754,7 +1952,6 @@ def concat_and_cache_glm_nsa_mla(
     :param slot_mapping: ``(num_tokens,)`` contiguous int32 or int64 flat slot
         indices; entries outside ``[0, num_pages * page_size)`` are skipped.
     """
-    _validate_glm_nsa_mla_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
     torch.ops.b12x.concat_and_cache_glm_nsa_mla(kv_c, k_pe, kv_cache, slot_mapping)
 
 
@@ -1955,6 +2152,7 @@ def _concat_and_cache_nvfp4_mla_fp8_rope_op(
     slot_mapping: torch.Tensor,
     per_token_scale: bool = False,
 ) -> None:
+    _validate_nvfp4_mla_fp8_rope_args(kv_c, k_pe, kv_cache, slot_mapping)
     _concat_and_cache_nvfp4_mla_fp8_rope_flat_launch(
         kv_c, k_pe, kv_cache, slot_mapping, per_token_scale
     )
@@ -1969,6 +2167,9 @@ def _concat_and_cache_glm_next_nvfp4_mla_op(
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
+    _validate_glm_next_mla_cache_writer_args(
+        kv_c, kv_cache, slot_mapping, expected_record_bytes=_GLM_NEXT_NVFP4_RECORD_BYTES
+    )
     _concat_and_cache_nvfp4_mla_fp8_rope_flat_launch(
         kv_c,
         kv_c,
@@ -1985,7 +2186,13 @@ def _concat_and_cache_glm_next_nvfp4_mla_fake(
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
-    return None
+    _validate_glm_next_mla_cache_writer_args(
+        kv_c,
+        kv_cache,
+        slot_mapping,
+        expected_record_bytes=_GLM_NEXT_NVFP4_RECORD_BYTES,
+        metadata_only=True,
+    )
 
 
 @_concat_and_cache_nvfp4_mla_fp8_rope_op.register_fake
@@ -1996,7 +2203,9 @@ def _concat_and_cache_nvfp4_mla_fp8_rope_fake(
     slot_mapping: torch.Tensor,
     per_token_scale: bool = False,
 ) -> None:
-    return None
+    _validate_nvfp4_mla_fp8_rope_args(
+        kv_c, k_pe, kv_cache, slot_mapping, metadata_only=True
+    )
 
 
 def concat_and_cache_nvfp4_mla_fp8_rope(
@@ -2008,6 +2217,9 @@ def concat_and_cache_nvfp4_mla_fp8_rope(
     per_token_scale: bool = False,
 ) -> None:
     """Write ``num_tokens`` KV_FP8_ROPE=1 nvfp4_ds_mla records.
+
+    Destination alias checks inspect only live source rows (``[:num_tokens]``)
+    and conservatively reject operands in inter-record padding.
 
     :param kv_c: MLA compressed latent, ``(>= num_tokens, 512)`` bf16/f16.
     :param k_pe: decoupled RoPE key, ``(>= num_tokens, 64)``, same dtype.
@@ -2024,11 +2236,26 @@ def concat_and_cache_nvfp4_mla_fp8_rope(
         Readers must run in the matching ``latent_scale_per_token`` mode.
     """
     del scale
-    if kv_c.ndim != 2 or int(kv_c.shape[1]) != _KV_LORA_RANK:
+    torch.ops.b12x.concat_and_cache_nvfp4_mla_fp8_rope(
+        kv_c, k_pe, kv_cache, slot_mapping, per_token_scale
+    )
+
+
+def _validate_nvfp4_mla_fp8_rope_args(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    metadata_only: bool = False,
+) -> None:
+    kv_c_dim = _concrete_int(kv_c.shape[1]) if kv_c.ndim == 2 else None
+    if kv_c.ndim != 2 or (kv_c_dim is not None and kv_c_dim != _KV_LORA_RANK):
         raise ValueError(
             f"kv_c must be (num_tokens, {_KV_LORA_RANK}), got {tuple(kv_c.shape)}"
         )
-    if k_pe.ndim != 2 or int(k_pe.shape[1]) != _PE_DIM:
+    k_pe_dim = _concrete_int(k_pe.shape[1]) if k_pe.ndim == 2 else None
+    if k_pe.ndim != 2 or (k_pe_dim is not None and k_pe_dim != _PE_DIM):
         raise ValueError(
             f"k_pe must be (num_tokens, {_PE_DIM}), got {tuple(k_pe.shape)}"
         )
@@ -2036,12 +2263,19 @@ def concat_and_cache_nvfp4_mla_fp8_rope(
         raise TypeError(f"kv_c must be bf16/f16, got {kv_c.dtype}")
     if k_pe.dtype != kv_c.dtype:
         raise TypeError(f"k_pe dtype {k_pe.dtype} must match kv_c dtype {kv_c.dtype}")
-    if kv_cache.ndim != 3 or int(kv_cache.shape[2]) != _RECORD_BYTES:
+    record_bytes = _concrete_int(kv_cache.shape[2]) if kv_cache.ndim == 3 else None
+    if kv_cache.ndim != 3 or (
+        record_bytes is not None and record_bytes != _RECORD_BYTES
+    ):
         raise ValueError(
             "kv_cache must be (num_blocks, block_size, "
             f"{_RECORD_BYTES}) uint8, got {tuple(kv_cache.shape)}"
         )
-    if int(kv_cache.shape[0]) <= 0 or int(kv_cache.shape[1]) <= 0:
+    num_blocks = _concrete_int(kv_cache.shape[0])
+    block_size = _concrete_int(kv_cache.shape[1])
+    if (num_blocks is not None and num_blocks <= 0) or (
+        block_size is not None and block_size <= 0
+    ):
         raise ValueError("kv_cache num_blocks and block_size must be positive")
     if kv_cache.dtype != torch.uint8:
         raise TypeError(f"kv_cache must be uint8, got {kv_cache.dtype}")
@@ -2052,39 +2286,48 @@ def concat_and_cache_nvfp4_mla_fp8_rope(
         )
     if not slot_mapping.is_contiguous():
         raise ValueError("slot_mapping must be contiguous")
-    num_tokens = int(slot_mapping.shape[0])
-    if int(kv_c.shape[0]) < num_tokens or int(k_pe.shape[0]) < num_tokens:
+    num_tokens = _concrete_int(slot_mapping.shape[0])
+    kv_c_rows = _concrete_int(kv_c.shape[0])
+    k_pe_rows = _concrete_int(k_pe.shape[0])
+    if num_tokens is not None and (
+        (kv_c_rows is not None and kv_c_rows < num_tokens)
+        or (k_pe_rows is not None and k_pe_rows < num_tokens)
+    ):
         raise ValueError(
             f"kv_c/k_pe must cover slot_mapping's {num_tokens} tokens, got "
-            f"{int(kv_c.shape[0])}/{int(k_pe.shape[0])} rows"
+            f"{kv_c_rows}/{k_pe_rows} rows"
         )
-    if kv_c.stride(1) != 1 or k_pe.stride(1) != 1 or kv_cache.stride(2) != 1:
-        raise ValueError(
-            "kv_c/k_pe rows and kv_cache records must be innermost-contiguous"
-        )
-    if kv_c.stride(0) % 2 != 0 or kv_c.data_ptr() % 4 != 0:
+    kv_c_s0 = _concrete_int(kv_c.stride(0))
+    kv_c_s1 = _concrete_int(kv_c.stride(1))
+    k_pe_s0 = _concrete_int(k_pe.stride(0))
+    k_pe_s1 = _concrete_int(k_pe.stride(1))
+    if (kv_c_s1 is not None and kv_c_s1 != 1) or (k_pe_s1 is not None and k_pe_s1 != 1):
+        raise ValueError("kv_c/k_pe rows must be innermost-contiguous")
+    if (kv_c_s0 is not None and kv_c_s0 % 2 != 0) or not _base_aligned(kv_c, 4):
         # The group loads are 32-bit (element pairs), same as the CUDA writer.
         raise ValueError("kv_c rows must be 4-byte aligned (even row stride)")
-    if k_pe.stride(0) % 2 != 0 or k_pe.data_ptr() % 4 != 0:
+    if (k_pe_s0 is not None and k_pe_s0 % 2 != 0) or not _base_aligned(k_pe, 4):
         raise ValueError("k_pe rows must be 4-byte aligned (even row stride)")
-    if (
-        kv_cache.data_ptr() % 16 != 0
-        or kv_cache.stride(0) % 16 != 0
-        or kv_cache.stride(1) % 16 != 0
-    ):
-        raise ValueError("kv_cache records must be 16-byte aligned")
-    if int(kv_cache.shape[0]) * int(kv_cache.shape[1]) >= 2**63:
-        raise ValueError("kv_cache slot capacity must fit in int64")
+    page_stride, written_page_bytes = _validate_paged_cache_layout(
+        kv_cache, num_tokens, packed=False
+    )
+    if metadata_only:
+        return
+    live_tokens = int(slot_mapping.shape[0])
+    _validate_cache_operand_disjointness(
+        kv_cache,
+        kv_c[:live_tokens],
+        k_pe[:live_tokens],
+        slot_mapping,
+        page_stride=page_stride,
+        written_page_bytes=written_page_bytes,
+    )
     if not (
         kv_c.is_cuda and k_pe.is_cuda and kv_cache.is_cuda and slot_mapping.is_cuda
     ):
         raise ValueError("all tensors must be on CUDA")
     if len({kv_c.device, k_pe.device, kv_cache.device, slot_mapping.device}) != 1:
         raise ValueError("all tensors must be on the same device")
-
-    torch.ops.b12x.concat_and_cache_nvfp4_mla_fp8_rope(
-        kv_c, k_pe, kv_cache, slot_mapping, per_token_scale
-    )
 
 
 def page_nbytes(
@@ -2155,26 +2398,37 @@ def _validate_compressed_cache_writer(
     rows = int(slot_mapping.shape[0])
     if int(kv.shape[0]) < rows:
         raise ValueError("kv must cover every slot_mapping row")
-    if kv.stride(1) != 1 or kv.stride(0) % 2 or kv.data_ptr() % 4:
+    if kv.stride(1) != 1 or kv.stride(0) % 2 or not _base_aligned(kv, 4):
         raise ValueError("kv rows must be contiguous and 4-byte aligned")
+    num_pages = int(cache.shape[0])
+    page_stride = int(cache.stride(0)) if num_pages > 1 else int(cache.shape[1])
     if (
         cache.stride(1) != 1
-        or cache.stride(0) < int(cache.shape[1])
-        or cache.stride(0) % 16
-        or cache.data_ptr() % 16
+        or (num_pages > 1 and (page_stride < int(cache.shape[1]) or page_stride % 16))
+        or not _base_aligned(cache, 16)
     ):
         raise ValueError(
             "cache requires contiguous byte rows and 16-byte aligned pages"
         )
-    if int(cache.shape[0]) <= 0:
+    if num_pages <= 0:
         raise ValueError("cache must contain at least one page")
     if rows >= 2**31:
         raise ValueError("slot_mapping row count must fit in int32 launch geometry")
-    if (
-        int(cache.shape[0]) * page_size >= 2**63
-        or int(cache.shape[0]) * int(cache.stride(0)) >= 2**63
-    ):
+    if num_pages * page_size >= 2**63 or num_pages * page_stride >= 2**63:
         raise ValueError("cache capacity and byte offsets must fit in int64")
+    if cache_format == "deepseek_v4":
+        from .compressed_reference import COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
+
+        written_page_bytes = page_size * COMPRESSED_SPARSE_MLA_BYTES_PER_TOKEN
+    else:
+        written_page_bytes = payload_bytes
+    _validate_cache_operand_disjointness(
+        cache,
+        kv[:rows],
+        slot_mapping,
+        page_stride=page_stride,
+        written_page_bytes=written_page_bytes,
+    )
     if not (kv.is_cuda and cache.is_cuda and slot_mapping.is_cuda):
         raise ValueError("all tensors must be on CUDA")
     if len({kv.device, cache.device, slot_mapping.device}) != 1:
@@ -2255,21 +2509,6 @@ def _compressed_cache_writer_launch(
     return kernel, args, spec
 
 
-def _tensor_byte_span(value):
-    start = value.data_ptr()
-    end = (
-        start
-        + (
-            sum(
-                (size - 1) * stride for size, stride in zip(value.shape, value.stride())
-            )
-            + 1
-        )
-        * value.element_size()
-    )
-    return start, end
-
-
 def _validate_cache_snapshot(
     history, history_rows, kv, cache, slots, *, snapshot_tokens, max_requests
 ):
@@ -2285,7 +2524,7 @@ def _validate_cache_snapshot(
         or history.stride(1) != 1
         or history.stride(0) < history.shape[1]
         or history.stride(0) % 16
-        or history.data_ptr() % 16
+        or not _base_aligned(history, 16)
     ):
         raise ValueError(
             "history requires aligned byte rows covering the snapshot prefix"
@@ -2304,13 +2543,15 @@ def _validate_cache_snapshot(
         raise ValueError("snapshot operands must share the cache device")
     if history.shape[0] * history.stride(0) >= 2**63:
         raise ValueError("history byte offsets must fit in int64")
-    cache_first, cache_last = _tensor_byte_span(cache)
-    for value in (history, history_rows, kv, slots):
-        first, last = _tensor_byte_span(value)
-        if first < cache_last and cache_first < last:
-            raise ValueError(
-                "snapshot destination must not overlap its read-only operands"
-            )
+    # Snapshots reserve the entire destination span, including page padding.
+    _validate_cache_operand_disjointness(
+        cache,
+        history,
+        history_rows,
+        kv[: int(slots.shape[0])],
+        slots,
+        label="snapshot",
+    )
 
 
 @lru_cache(maxsize=None)

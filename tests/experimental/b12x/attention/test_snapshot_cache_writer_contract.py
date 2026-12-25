@@ -65,6 +65,75 @@ def operands():
     return history, rows, kv, cache, slots
 
 
+@pytest.mark.parametrize("row_stride", [256, 512, 1024])
+def test_empty_tensor_has_no_byte_span(row_stride):
+    kv = torch.empty_strided((0, 512), (row_stride, 1), dtype=torch.bfloat16)
+    assert writer._tensor_byte_span(kv) is None
+
+
+def test_snapshot_meta_tensors_have_no_byte_span():
+    with torch.device("meta"):
+        args = operands()
+    assert all(writer._tensor_byte_span(value) is None for value in args)
+    writer._validate_cache_snapshot(*args, snapshot_tokens=128, max_requests=2)
+
+
+def test_snapshot_checks_signed_byte_bounds_of_live_kv_rows():
+    # PyTorch does not construct negative-stride views. The second logical
+    # row lies one row pitch before the view's data pointer.
+    class ReversedRows(torch.Tensor):
+        def stride(self, dim=None):
+            strides = (-1024, 1)
+            return strides if dim is None else strides[dim]
+
+    history, rows, _, cache, slots = operands()
+    backing = torch.empty(cache.nbytes + 4096, dtype=torch.uint8)
+    cache = backing[: cache.nbytes].view_as(cache)
+    kv = backing[cache.nbytes :].view(torch.bfloat16).view(2, 1024)[:, :512]
+    kv = kv.as_subclass(ReversedRows)
+    assert writer._tensor_byte_span(kv) == (kv.data_ptr() - 2048, kv.data_ptr() + 1024)
+    writer._validate_cache_snapshot(
+        history, rows, kv, cache, slots[:1], snapshot_tokens=128, max_requests=2
+    )
+    with pytest.raises(ValueError, match="must not overlap"):
+        writer._validate_cache_snapshot(
+            history, rows, kv, cache, slots[:2], snapshot_tokens=128, max_requests=2
+        )
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["adjacent", "inside"])
+def test_snapshot_accepts_empty_kv_and_slots_in_shared_storage(inside):
+    history, rows, _, cache, _ = operands()
+    backing = torch.empty(cache.nbytes + 1024, dtype=torch.uint8)
+    cache = backing[: cache.nbytes].view_as(cache)
+    start = 16 if inside else cache.nbytes
+    kv = backing[start : start + 1024].view(torch.bfloat16).view(1, 512)
+    slots = backing[start : start + 8].view(torch.int64)
+    assert writer._tensor_byte_span(slots[:0]) is None
+    writer._validate_cache_snapshot(
+        history, rows, kv[:0], cache, slots[:0], snapshot_tokens=128, max_requests=2
+    )
+    writer._validate_cache_snapshot(
+        history, rows, kv, cache, slots[:0], snapshot_tokens=128, max_requests=2
+    )
+
+
+@pytest.mark.parametrize("operand", ["history_rows", "slots"])
+def test_snapshot_rejects_index_aliases_even_in_page_padding(operand):
+    history, rows, kv, cache, slots = operands()
+    padding = cache.as_strided((16,), (1,), storage_offset=cache.shape[1]).view(
+        torch.int64
+    )
+    if operand == "history_rows":
+        rows = padding
+    else:
+        slots = padding
+    with pytest.raises(ValueError, match="must not overlap"):
+        writer._validate_cache_snapshot(
+            history, rows, kv, cache, slots, snapshot_tokens=128, max_requests=2
+        )
+
+
 def test_snapshot_layout_accepts_padded_source_and_destination_rows():
     args = operands()
     writer._validate_cache_snapshot(*args, snapshot_tokens=128, max_requests=2)
