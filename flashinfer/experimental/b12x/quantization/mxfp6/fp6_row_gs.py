@@ -24,6 +24,7 @@ The two-kernel formulation matches the host arithmetic bit-for-bit:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Dict, Tuple
 
 import cutlass
@@ -46,7 +47,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.fp6 import mx_gs_numerator
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import _normalize_cuda_device, current_cuda_stream
 
 _THREADS = 128
 
@@ -159,7 +160,13 @@ class RowGsKernel:
                 )
 
 
-def compile_fp6_row_gs(m: int, k: int, fmt: str = "e4m3"):
+def compile_fp6_row_gs(
+    m: int,
+    k: int,
+    fmt: str = "e4m3",
+    *,
+    device: torch.device | int | str | None = None,
+):
     """Compile the per-row global-scale kernel for a padded ``(m, k)`` input.
 
     Returns ``launch(bf16_input, w_gscale, gs_out, inv_gs_out, alpha_out)``
@@ -171,7 +178,11 @@ def compile_fp6_row_gs(m: int, k: int, fmt: str = "e4m3"):
     assert m >= 1, f"m must be >= 1, got {m}"
     assert k % 128 == 0, f"K must be a multiple of 128, got {k}"
     assert fmt in ("e3m2", "e2m3", "e4m3"), f"unsupported act fmt: {fmt}"
-    cache_key = (m, k, fmt)
+    norm_device, ordinal = _normalize_cuda_device(device)
+    if device is not None and (norm_device is None or norm_device.type != "cuda"):
+        raise ValueError(f"CUDA device required, got {device!r}")
+    spec_key = (m, k, fmt)
+    cache_key = (ordinal, *spec_key)
     cached = _KERNEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -195,21 +206,27 @@ def compile_fp6_row_gs(m: int, k: int, fmt: str = "e4m3"):
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
-    raw = b12x_compile(
-        kernel,
-        bf16_fake,
-        wgs_fake,
-        gs_fake,
-        inv_gs_fake,
-        alpha_fake,
-        m,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "quantization.fp6_row_gs",
-            1,
-            cache_key,
-        ),
+    dev_ctx = (
+        torch.cuda.device(ordinal)
+        if (ordinal is not None and torch.cuda.is_available())
+        else nullcontext()
     )
+    with dev_ctx:
+        raw = b12x_compile(
+            kernel,
+            bf16_fake,
+            wgs_fake,
+            gs_fake,
+            inv_gs_fake,
+            alpha_fake,
+            m,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "quantization.fp6_row_gs",
+                1,
+                spec_key,
+            ),
+        )
 
     def launch(
         bf16_input: torch.Tensor,
@@ -240,16 +257,26 @@ def compile_fp6_row_gs(m: int, k: int, fmt: str = "e4m3"):
                     f"{tensor.device}, contiguous {tensor.is_contiguous()}, "
                     f"data_ptr % {alignment} = {tensor.data_ptr() % alignment}"
                 )
+        if ordinal is not None and bf16_input.device != torch.device("cuda", ordinal):
+            raise ValueError(
+                f"bf16_input must be on cuda:{ordinal}, got {bf16_input.device}"
+            )
         if any(tensor.device != bf16_input.device for _, tensor, *_ in expected[1:]):
             raise ValueError("all row-scale kernel tensors must be on one device")
-        raw(
-            bf16_input,
-            w_gscale,
-            gs_out,
-            inv_gs_out,
-            alpha_out,
-            current_cuda_stream(),
+        launch_ctx = (
+            torch.cuda.device(ordinal)
+            if (ordinal is not None and torch.cuda.is_available())
+            else nullcontext()
         )
+        with launch_ctx:
+            raw(
+                bf16_input,
+                w_gscale,
+                gs_out,
+                inv_gs_out,
+                alpha_out,
+                current_cuda_stream(),
+            )
 
     launch = attach_programs(launch, raw)
     _KERNEL_CACHE[cache_key] = launch

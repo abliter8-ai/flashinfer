@@ -237,8 +237,9 @@ for M, K, mac in (
     (128, 128, 188),
     (512, 4096, 187),
 ):
-    quantization.get_max_active_clusters = lambda _cluster, mac=mac: mac
-    quantization.get_num_sm = lambda _device, mac=mac: mac
+    quantization.get_active_sm_count = (
+        lambda _device=None, *, available_sms=None, mac=mac: mac
+    )
     source = torch.ones((M, K), dtype=torch.bfloat16, device="cuda")
     global_scale = torch.ones((1,), dtype=torch.float32, device="cuda")
     outputs = quantization.allocate_bf16_to_fp4_tma_outputs(M, K)
