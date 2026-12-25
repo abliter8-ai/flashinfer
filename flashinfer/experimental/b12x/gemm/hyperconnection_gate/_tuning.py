@@ -67,43 +67,14 @@ def validate_query(query, device):
         )
 
 
-def _fused_supported(device):
-    return device is None or device.compute_capability in ((12, 0), (12, 1))
+_SM120_MAX_SMEM_BYTES = 101_376
+_CUDA_MAX_GRID_Y = 65_535
+_TRITON_MAX_GRID_PRODUCT = 2**31 - 1
 
 
-def validate_config(query, config, device):
-    if config.implementation == "fused" and not _fused_supported(device):
-        raise ValueError("fused hyperconnection gate requires SM120 or SM121")
-    if config.implementation != "fused":
-        GEMV_TUNING.validate_config(
-            projection_query(query), projection_config(config), device
-        )
-    if config.tile_m not in (16, 32, 64) or config.tile_h not in (16, 32, 64):
-        raise ValueError("hyperconnection gate tile sizes must be 16, 32, or 64")
-    if config.tile_k not in (32, 64) or config.num_warps != 4:
-        raise ValueError("unsupported hyperconnection gate K tile or warp count")
-    if config.num_stages not in (2, 3):
-        raise ValueError("hyperconnection gate stages must be 2 or 3")
-    if (
-        config.implementation == "fused"
-        and config.tile_m * config.tile_h * query.streams > 16384
-    ):
-        raise ValueError("fused tile exceeds the supported accumulator footprint")
-    covering = 1 << (query.hidden_size - 1).bit_length()
-    if config.gate_block not in {
-        256,
-        *(1 << e for e in range(covering.bit_length()) if 1 << e >= min(32, covering)),
-    }:
-        raise ValueError("gate block is outside the hidden partition range")
-
-
-def parameters(query, device):
-    projection_space = GEMV_TUNING.parameter_space(projection_query(query), device)
-    backends = tuple(
-        dict.fromkeys(c["backend"] for c in projection_space.configurations())
-    )
-    covering = 1 << (query.hidden_size - 1).bit_length()
-    blocks = tuple(
+def _valid_gate_blocks(hidden_size: int) -> tuple[int, ...]:
+    covering = 1 << (hidden_size - 1).bit_length()
+    return tuple(
         sorted(
             {
                 256,
@@ -115,20 +86,165 @@ def parameters(query, device):
             }
         )
     )
+
+
+def _fused_smem_bytes(
+    streams: int, tile_m: int, tile_h: int, tile_k: int, num_stages: int
+) -> int:
+    """Shared memory bytes for pipelined BF16 source and weight tiles."""
+    return (tile_m + streams * tile_h) * tile_k * 2 * (num_stages - 1)
+
+
+def _grid_supported(
+    query: Query,
+    implementation: str,
+    tile_m: int,
+    tile_h: int,
+    gate_block: int,
+) -> bool:
+    if implementation == "fused":
+        grid_x = (query.max_rows + tile_m - 1) // tile_m
+        grid_y = (query.hidden_size + tile_h - 1) // tile_h
+    else:
+        grid_x = query.max_rows
+        grid_y = (query.hidden_size + gate_block - 1) // gate_block
+    return (
+        grid_x <= _TRITON_MAX_GRID_PRODUCT
+        and grid_y <= _CUDA_MAX_GRID_Y
+        and grid_x * grid_y <= _TRITON_MAX_GRID_PRODUCT
+    )
+
+
+def _fused_tile_supported(
+    query: Query, tile_m: int, tile_h: int, tile_k: int, num_stages: int
+) -> bool:
+    return (
+        tile_m * tile_h * query.streams <= 16384
+        and _fused_smem_bytes(query.streams, tile_m, tile_h, tile_k, num_stages)
+        <= _SM120_MAX_SMEM_BYTES
+        and _grid_supported(query, "fused", tile_m, tile_h, 256)
+    )
+
+
+def _select_gate_block(query: Query, preferred: int = 256) -> int:
+    blocks = _valid_gate_blocks(query.hidden_size)
+    if preferred in blocks and _grid_supported(query, "torch", 32, 32, preferred):
+        return preferred
+    for block in blocks:
+        if _grid_supported(query, "torch", 32, 32, block):
+            return block
+    raise ValueError("hyperconnection gate launch grid exceeds int32 grid product")
+
+
+def _fused_supported(device):
+    return device is None or device.compute_capability in ((12, 0), (12, 1))
+
+
+def validate_config(query, config, device):
+    if not isinstance(config, Config):
+        raise TypeError("hyperconnection gate config must be Config")
+    if type(config.implementation) is not str:
+        raise ValueError("hyperconnection gate implementation must be a string")
+    if any(
+        type(value) is not int
+        for value in (
+            config.tile_m,
+            config.tile_h,
+            config.tile_k,
+            config.num_warps,
+            config.num_stages,
+            config.rows_per_tile,
+            config.block_threads,
+            config.gate_block,
+        )
+    ):
+        raise ValueError("hyperconnection gate configuration knobs must be integers")
+    if config.implementation == "fused":
+        if not _fused_supported(device):
+            raise ValueError("fused hyperconnection gate requires SM120 or SM121")
+        if (
+            config.rows_per_tile != 8
+            or config.block_threads != 128
+            or config.gate_block != 256
+        ):
+            raise ValueError(
+                "fused hyperconnection gate requires canonical inactive projection knobs"
+            )
+        if config.tile_m not in (16, 32, 64) or config.tile_h not in (16, 32, 64):
+            raise ValueError("hyperconnection gate tile sizes must be 16, 32, or 64")
+        if config.tile_k not in (32, 64) or config.num_warps != 4:
+            raise ValueError("unsupported hyperconnection gate K tile or warp count")
+        if config.num_stages not in (2, 3):
+            raise ValueError("hyperconnection gate stages must be 2 or 3")
+        if config.tile_m * config.tile_h * query.streams > 16384:
+            raise ValueError("fused tile exceeds the supported accumulator footprint")
+        if (
+            _fused_smem_bytes(
+                query.streams,
+                config.tile_m,
+                config.tile_h,
+                config.tile_k,
+                config.num_stages,
+            )
+            > _SM120_MAX_SMEM_BYTES
+        ):
+            raise ValueError("fused tile exceeds SM120/SM121 shared memory limit")
+    else:
+        GEMV_TUNING.validate_config(
+            projection_query(query), projection_config(config), device
+        )
+        if (
+            config.tile_m != 32
+            or config.tile_h != 32
+            or config.tile_k != 64
+            or config.num_warps != 4
+            or config.num_stages != 3
+        ):
+            raise ValueError(
+                "separate hyperconnection gate requires canonical inactive fused tile knobs"
+            )
+    if config.gate_block not in _valid_gate_blocks(query.hidden_size):
+        raise ValueError("gate block is outside the hidden partition range")
+    if not _grid_supported(
+        query, config.implementation, config.tile_m, config.tile_h, config.gate_block
+    ):
+        raise ValueError("hyperconnection gate launch grid exceeds int32 grid product")
+
+
+def parameters(query, device):
+    projection_space = GEMV_TUNING.parameter_space(projection_query(query), device)
+    backends = tuple(
+        dict.fromkeys(c["backend"] for c in projection_space.configurations())
+    )
+    blocks = _valid_gate_blocks(query.hidden_size)
+    fused_allowed = _fused_supported(device) and any(
+        _fused_tile_supported(query, tile_m, tile_h, tile_k, num_stages)
+        for tile_m in (16, 32, 64)
+        for tile_h in (16, 32, 64)
+        for tile_k in (32, 64)
+        for num_stages in (2, 3)
+    )
     return ParameterSpace.create(
         TUNING.knobs,
         values={
-            "implementation": ("fused", *backends)
-            if _fused_supported(device)
-            else backends,
+            "implementation": ("fused", *backends) if fused_allowed else backends,
             "gate_block": blocks,
         },
         predicates=(
             lambda c: (
-                c["implementation"] != "fused"
-                or (
+                (
                     c["gate_block"] == 256
-                    and c["tile_m"] * c["tile_h"] * query.streams <= 16384
+                    and _fused_tile_supported(
+                        query, c["tile_m"], c["tile_h"], c["tile_k"], c["num_stages"]
+                    )
+                )
+                if c["implementation"] == "fused"
+                else _grid_supported(
+                    query,
+                    c["implementation"],
+                    c["tile_m"],
+                    c["tile_h"],
+                    c["gate_block"],
                 )
             ),
         ),
@@ -145,7 +261,47 @@ def _device_sm_count(device) -> int | None:
     return sm_count
 
 
+def _finalize_default_config(query: Query, device, candidate: Config) -> Config:
+    if candidate.implementation == "fused":
+        if _fused_tile_supported(
+            query,
+            candidate.tile_m,
+            candidate.tile_h,
+            candidate.tile_k,
+            candidate.num_stages,
+        ):
+            return candidate
+        for tile_m, tile_h in ((64, 64), (64, 32), (32, 64), (32, 32), (16, 16)):
+            if _fused_tile_supported(query, tile_m, tile_h, 32, 2):
+                return Config(tile_m=tile_m, tile_h=tile_h, tile_k=32, num_stages=2)
+        existing = GEMV_TUNING.default_config(projection_query(query), device)
+        return Config(
+            implementation=existing.backend,
+            rows_per_tile=existing.rows_per_tile,
+            block_threads=existing.block_threads,
+            gate_block=_select_gate_block(query),
+        )
+    if _grid_supported(
+        query,
+        candidate.implementation,
+        candidate.tile_m,
+        candidate.tile_h,
+        candidate.gate_block,
+    ):
+        return candidate
+    return Config(
+        implementation=candidate.implementation,
+        rows_per_tile=candidate.rows_per_tile,
+        block_threads=candidate.block_threads,
+        gate_block=_select_gate_block(query, candidate.gate_block),
+    )
+
+
 def default_config(query, device):
+    return _finalize_default_config(query, device, _raw_default_config(query, device))
+
+
+def _raw_default_config(query, device):
     if _fused_supported(device):
         sm_count = _device_sm_count(device)
         if (
