@@ -10,6 +10,8 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 
 from . import META
 
+_NVFP4_KV_DTYPES = ("nvfp4_4o6k", "nvfp4_4o6kv")
+
 
 @dataclass(frozen=True, kw_only=True)
 class Caps:
@@ -47,14 +49,14 @@ def run(
 ) -> None:
     """Write BF16 rows to caller-owned paged caches without allocating.
 
-    Sources are ``[T, Hkv, Dk/Dv]`` with unit inner strides.  BF16 and FP8
-    caches are ``[pages, page_size, Hkv, Dk/Dv]`` with 16-byte aligned
-    addresses and outer byte strides.  ``kv_dtype`` in ``("nvfp4_4o6k",
-    "nvfp4_4o6kv")`` caches are packed ``uint8``
+    Sources are ``[T, Hkv, Dk/Dv]`` with unit inner strides (or size-1 inner
+    extent). BF16 and FP8 caches are ``[pages, page_size, Hkv, Dk/Dv]`` with
+    16-byte aligned addresses and outer byte strides. ``kv_dtype`` in
+    ``("nvfp4_4o6k", "nvfp4_4o6kv")`` caches are packed ``uint8``
     ``[pages, page_size, Hkv, Dk//2 or Dv//2]`` (8-byte aligned) paired with
     ``k_scales``/``v_scales`` block-16 E4M3 scales
     ``[pages, page_size, Hkv, Dk//16 or Dv//16]`` (byte-aligned, ``uint8``
-    or ``float8_e4m3fn``).  Nonoverlapping strided views are supported.
+    or ``float8_e4m3fn``). Nonoverlapping strided views are supported.
     ``slot_mapping`` is contiguous int64 ``[T]`` containing
     ``page * page_size + offset``. Negative and out-of-capacity destinations
     are skipped; live destinations must be distinct. Padded source rows must
@@ -72,6 +74,29 @@ def run(
     BF16/FP8 caches, ``b12x::paged_kv_write_scaled`` for 4-tensor NVFP4
     caches) retain cache writes under full-graph compilation.
     """
+    from ._preparation import _check_autograd_contract
+
+    if not isinstance(plan, Plan):
+        raise TypeError(
+            f"attention.paged_kv_write requires a Plan, got {type(plan).__name__}"
+        )
+    # Enforce autograd contract before torch.library.custom_op dispatch disables grad mode.
+    _check_autograd_contract(
+        mutable=(
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("k_scales", k_scales),
+            ("v_scales", v_scales),
+        ),
+        read_only=(
+            ("key", key),
+            ("value", value),
+            ("slot_mapping", slot_mapping),
+            ("k_scale", k_scale),
+            ("v_scale", v_scale),
+            ("dummy_scale", dummy_scale),
+        ),
+    )
     if k_scales is not None or v_scales is not None:
         if k_scales is None or v_scales is None:
             raise ValueError("NVFP4 KV writes require both k_scales and v_scales")
@@ -79,6 +104,8 @@ def run(
             raise ValueError(
                 "NVFP4 KV writes use k_scales/v_scales, not per-tensor k_scale/v_scale"
             )
+        if dummy_scale is not None:
+            raise ValueError("NVFP4 KV writes do not accept dummy_scale")
         _write_scaled_op(
             plan.handle,
             key,
@@ -101,6 +128,46 @@ def run(
         v_scale,
         dummy_scale,
     )
+
+
+def _resolve_fake_plan(plan_handle: int, *, scaled: bool):
+    plan = plan_from_handle(int(plan_handle))
+    if not isinstance(plan, Plan):
+        raise TypeError(
+            f"attention.paged_kv_write requires a Plan, got {type(plan).__name__}"
+        )
+    if plan.component_id != "attention.paged_kv_write":
+        raise ValueError(
+            f"plan belongs to {plan.component_id}, not attention.paged_kv_write"
+        )
+    prepared = plan._prepared
+    if prepared is not None and prepared.closed:
+        raise RuntimeError("attention.paged_kv_write plan resources have been released")
+    if prepared is not None:
+        device = prepared.state.device
+        dummy = prepared.state.dummy_scale
+        has_fallback_dummy = dummy is not None
+        fallback_dummy_requires_grad = isinstance(dummy, torch.Tensor) and bool(
+            dummy.requires_grad
+        )
+    elif plan._device is not None:
+        device = torch.device(plan._device)
+        has_fallback_dummy = not plan.query.caller_owned_placeholders
+        fallback_dummy_requires_grad = False
+    else:
+        raise RuntimeError("attention.paged_kv_write plan has no target device")
+    if device.type != "cuda":
+        raise ValueError("paged KV writes require a CUDA device")
+    is_nvfp4 = plan.query.kv_dtype in _NVFP4_KV_DTYPES
+    if scaled and not is_nvfp4:
+        raise ValueError(
+            "b12x::paged_kv_write_scaled requires an nvfp4_4o6k or nvfp4_4o6kv plan"
+        )
+    if not scaled and is_nvfp4:
+        raise ValueError(
+            f"{plan.query.kv_dtype} KV writes must use b12x::paged_kv_write_scaled with k_scales and v_scales"
+        )
+    return plan, device, has_fallback_dummy, fallback_dummy_requires_grad
 
 
 @torch.library.custom_op("b12x::paged_kv_write", mutates_args=("k_cache", "v_cache"))
@@ -140,7 +207,27 @@ def _write_fake(
     v_scale: torch.Tensor | None,
     dummy_scale: torch.Tensor | None,
 ) -> None:
-    pass
+    from ._preparation import validate_static_operands
+
+    plan, device, has_fallback_dummy, fallback_dummy_requires_grad = _resolve_fake_plan(
+        plan_handle, scaled=False
+    )
+    validate_static_operands(
+        plan.query,
+        device,
+        key=key,
+        value=value,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        slot_mapping=slot_mapping,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        dummy_scale=dummy_scale,
+        has_fallback_dummy_scale=has_fallback_dummy,
+        fallback_dummy_requires_grad=fallback_dummy_requires_grad,
+        allow_meta=True,
+        check_ptr=False,
+    )
 
 
 @torch.library.custom_op(
@@ -180,7 +267,115 @@ def _write_scaled_fake(
     v_scales: torch.Tensor,
     slot_mapping: torch.Tensor,
 ) -> None:
-    pass
+    from ._preparation import validate_static_operands
+
+    plan, device, _, _ = _resolve_fake_plan(plan_handle, scaled=True)
+    validate_static_operands(
+        plan.query,
+        device,
+        key=key,
+        value=value,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        slot_mapping=slot_mapping,
+        k_scales=k_scales,
+        v_scales=v_scales,
+        allow_meta=True,
+        check_ptr=False,
+    )
+
+
+def _write_autograd(
+    keyset,
+    plan_handle: int,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_scale: torch.Tensor | None,
+    v_scale: torch.Tensor | None,
+    dummy_scale: torch.Tensor | None,
+) -> None:
+    from ._preparation import _check_autograd_contract
+
+    _check_autograd_contract(
+        mutable=(("k_cache", k_cache), ("v_cache", v_cache)),
+        read_only=(
+            ("key", key),
+            ("value", value),
+            ("slot_mapping", slot_mapping),
+            ("k_scale", k_scale),
+            ("v_scale", v_scale),
+            ("dummy_scale", dummy_scale),
+        ),
+    )
+    with torch._C._AutoDispatchBelowAutograd():
+        torch.ops.b12x.paged_kv_write.default.redispatch(
+            keyset & torch._C._after_autograd_keyset,
+            plan_handle,
+            key,
+            value,
+            k_cache,
+            v_cache,
+            slot_mapping,
+            k_scale,
+            v_scale,
+            dummy_scale,
+        )
+
+
+def _write_scaled_autograd(
+    keyset,
+    plan_handle: int,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    k_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_cache: torch.Tensor,
+    v_scales: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    from ._preparation import _check_autograd_contract
+
+    _check_autograd_contract(
+        mutable=(
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("k_scales", k_scales),
+            ("v_scales", v_scales),
+        ),
+        read_only=(("key", key), ("value", value), ("slot_mapping", slot_mapping)),
+    )
+    with torch._C._AutoDispatchBelowAutograd():
+        torch.ops.b12x.paged_kv_write_scaled.default.redispatch(
+            keyset & torch._C._after_autograd_keyset,
+            plan_handle,
+            key,
+            value,
+            k_cache,
+            k_scales,
+            v_cache,
+            v_scales,
+            slot_mapping,
+        )
+
+
+_AUTOGRAD_LIB = torch.library.Library("b12x", "IMPL")
+_AUTOGRAD_LIB.impl(
+    "paged_kv_write",
+    _write_autograd,
+    "Autograd",
+    with_keyset=True,
+    allow_override=True,
+)
+_AUTOGRAD_LIB.impl(
+    "paged_kv_write_scaled",
+    _write_scaled_autograd,
+    "Autograd",
+    with_keyset=True,
+    allow_override=True,
+)
 
 
 def check_layout(

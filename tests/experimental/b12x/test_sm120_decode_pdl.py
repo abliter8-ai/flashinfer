@@ -2655,8 +2655,6 @@ def test_pdl_chained_producer_edges_sm120(monkeypatch: pytest.MonkeyPatch) -> No
         k_cache=k_cache_bf16,
         v_cache=v_cache_bf16,
         slot_mapping=slots,
-        k_scale=torch.ones((1,), dtype=torch.float32, device=device),
-        v_scale=torch.ones((1,), dtype=torch.float32, device=device),
     )
     with PreparationSession(device=device, autotune=False) as sess:
         bf16_plan = sess.prepare(

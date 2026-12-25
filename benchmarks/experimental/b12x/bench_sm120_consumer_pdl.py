@@ -680,8 +680,6 @@ def _run_paged_kv_chain(
         k_cache=k_cache,
         v_cache=v_cache,
         slot_mapping=slots,
-        k_scale=torch.ones((1,), dtype=torch.float32, device=device),
-        v_scale=torch.ones((1,), dtype=torch.float32, device=device),
     )
     t_off = compile_tc_projection(
         ordinal, m, sk, n_out, k_flat, "bfloat16", use_pdl=False
