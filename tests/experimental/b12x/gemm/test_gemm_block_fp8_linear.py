@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
 from b12x.gemm import block_fp8_linear as bfl
-from contextlib import contextmanager
-
+from b12x.gemm._shared import block_fp8, wo_mxfp8
+from b12x.gemm.block_fp8_linear import _preparation as prep
 from b12x.preparation import Plan, PreparationSession, PreparedCall
 from b12x.testing.reference.helpers import require_b12x
 
@@ -30,6 +36,492 @@ def test_block_fp8_runtime_rejects_invalid_plan() -> None:
     source = torch.empty((1, 128), dtype=torch.bfloat16)
     with pytest.raises(TypeError, match="requires a Plan"):
         bfl.run(source, object(), plan=object())
+
+
+def _cpu_binding(monkeypatch, quantize, dense):
+    # Keep the real scratch views and storage checks, changing only the device gate.
+    def check_cpu(name, tensor):
+        assert not tensor.is_cuda, name
+
+    monkeypatch.setattr(wo_mxfp8, "_check_gpu_tensor", check_cpu)
+    caps = bfl.Caps(device="cpu", max_tokens=4, in_features=256, out_features=256)
+    scratch_plan = block_fp8._scratch_plan(caps, (16, 64), workspace_nbytes=1024)
+    state = prep._BlockFP8ExecutionState(
+        bfl.plan(caps).query,
+        None,
+        caps.device,
+        scratch_plan,
+        quantize,
+        SimpleNamespace(
+            run=dense,
+            lowering=SimpleNamespace(
+                policy=SimpleNamespace(split_k_slices=1, split_k_atomic_bf16=False)
+            ),
+        ),
+    )
+    rows = wo_mxfp8.empty_mxfp8_rows_for_dense_gemm(256, 256, device="cpu")
+    (spec,) = scratch_plan.scratch_specs()
+    scratch = torch.empty(spec.shape, dtype=spec.dtype)
+    binding = state.bind(
+        scratch=scratch,
+        source=torch.ones(4, 256, dtype=caps.source_dtype),
+        packed_weight=bfl.Weight(rows, 256, 256, caps.block_size),
+        output=torch.empty(4, 256, 1, dtype=caps.output_dtype),
+        bias=torch.ones(256, dtype=caps.output_dtype),
+    )
+    return state, binding, scratch
+
+
+def test_block_fp8_record_stream_skips_capture_and_deduplicates_storage(monkeypatch):
+    recorded = []
+
+    class CudaView(torch.Tensor):
+        is_cuda = True
+
+        def record_stream(self, stream):
+            recorded.append((self.untyped_storage().data_ptr(), stream))
+
+    first = torch.empty(4).as_subclass(CudaView)
+    second = torch.empty(2).as_subclass(CudaView)
+    tensors = (first[:2], None, first[2:], second[1:], torch.empty(1))
+    stream = object()
+    capturing = Mock(return_value=True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
+    prep._record_stream_tensors(stream, tensors)
+    assert not recorded
+
+    capturing.return_value = False
+    prep._record_stream_tensors(stream, tensors)
+    assert recorded == [(first.data_ptr(), stream), (second.data_ptr(), stream)]
+
+    recorded.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    capturing.side_effect = AssertionError("unexpected CUDA capture query")
+    prep._record_stream_tensors(stream, tensors)
+    assert recorded == [(first.data_ptr(), stream), (second.data_ptr(), stream)]
+
+
+def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
+    device = torch.device("cuda:1")
+    active = {"device": None, "stream": None}
+    events = []
+
+    @contextmanager
+    def use(key, value):
+        if key == "stream":
+            assert active["device"] == device
+        previous = active[key]
+        active[key] = value
+        try:
+            yield
+        finally:
+            active[key] = previous
+
+    def record(stage):
+        events.append((stage, active["device"], active["stream"]))
+
+    def dense(*args, out, stream, **kwargs):
+        assert stream == requested
+        record("dense")
+        out.fill_(2)
+
+    class Output(torch.Tensor):
+        def __iadd__(self, bias):
+            record("bias")
+            return super().__iadd__(bias)
+
+    state, binding, _ = _cpu_binding(
+        monkeypatch, lambda *args: record("quantize"), dense
+    )
+    state = replace(state, device=device)
+    binding = replace(binding, output=binding.output.as_subclass(Output))
+    monkeypatch.setattr(torch.Tensor, "device", device)
+    monkeypatch.setattr(torch.cuda, "device", partial(use, "device"))
+    monkeypatch.setattr(torch.cuda, "stream", partial(use, "stream"))
+    monkeypatch.setattr(torch.cuda, "Stream", SimpleNamespace)
+
+    def external_stream(raw, *, device):
+        assert raw not in (0, 1, 2)
+        return ("external", raw, device)
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", external_stream)
+    monkeypatch.setattr(
+        torch.cuda, "default_stream", lambda device: ("default", device)
+    )
+    monkeypatch.setattr(block_fp8, "require_prepared", lambda *args: state)
+
+    stream = torch.cuda.Stream(device=device)
+    import cuda.bindings.runtime as cudart
+
+    def fake_stream_get_device(handle):
+        raw = int(handle)
+        assert raw not in (0, 1, 2)
+        if raw == 1234:
+            return cudart.cudaError_t.cudaSuccess, 1
+        if raw == 5678:
+            return cudart.cudaError_t.cudaSuccess, 0
+        return cudart.cudaError_t.cudaErrorInvalidResourceHandle, 0
+
+    monkeypatch.setattr(cudart, "cudaStreamGetDevice", fake_stream_get_device)
+
+    for requested, expected in (
+        (stream, stream),
+        (1234, ("external", 1234, device)),
+        (0, ("default", device)),
+        (1, ("default", device)),
+        (None, None),
+    ):
+        bfl.quantize_input(
+            binding.source, plan=binding.plan, out=binding.x_q, stream=requested
+        )
+        result = state.run_binding(binding, stream=requested)
+        assert events == [
+            (stage, device, expected)
+            for stage in ("quantize", "quantize", "dense", "bias")
+        ]
+        assert torch.all(result == 3)
+        assert active == {"device": None, "stream": None}
+        events.clear()
+
+    for requested in (2, torch.cuda.Stream(device=device, cuda_stream=2)):
+        with pytest.raises(ValueError, match="cudaStreamPerThread"):
+            state.run_binding(binding, stream=requested)
+    with pytest.raises(ValueError, match="stream device differs"):
+        state.run_binding(
+            binding, stream=torch.cuda.Stream(device=torch.device("cuda:0"))
+        )
+    with pytest.raises(ValueError, match="stream device cuda:0 differs"):
+        state.run_binding(binding, stream=5678)
+    with pytest.raises(ValueError, match="invalid block-FP8 CUDA stream handle"):
+        state.run_binding(binding, stream=9999)
+    assert not events
+    assert active == {"device": None, "stream": None}
+
+
+def test_block_fp8_alias_check_computes_one_interval_per_nonempty_tensor(monkeypatch):
+    pool = torch.empty(16)
+    writes = (pool[::4], pool[1:4])
+    reads = (pool[5:8], pool[9:12])
+    interval = Mock(wraps=block_fp8._byte_interval)
+    monkeypatch.setattr(block_fp8, "_byte_interval", interval)
+
+    block_fp8._check_no_aliasing((*writes, None, pool[:0]), (*reads, None, pool[:0]))
+    assert interval.call_count == len(writes) + len(reads)
+
+
+def _assert_prelaunch_guards(binding, scratch, bind, run):
+    source, output = binding.source, binding.output
+    misaligned = source.new_empty(source.numel() + 1)[1:].view_as(source)
+    assert misaligned.data_ptr() % 16 == 2
+    wrong_dtype = torch.empty_like(output, dtype=torch.float32)
+    scratch.fill_(0xA5)
+    output.view(torch.uint8).fill_(0x5A)
+    wrong_dtype.view(torch.uint8).fill_(0x5A)
+    args = dict(source=source, packed_weight=binding.packed_weight, output=output)
+    for change, error in (
+        ({"source": misaligned}, "source must be 16-byte aligned"),
+        ({"source": source.T.contiguous().T}, "contiguous"),
+        ({"output": wrong_dtype}, "output"),
+        ({"output": torch.empty_like(output, dtype=torch.float16)}, "output"),
+        ({"output": torch.empty_like(output, device="meta")}, "output"),
+        ({"bias": output[0, :-1, 0]}, "bias differs"),
+        ({"bias": wrong_dtype[0, :, 0]}, "bias differs"),
+        ({"bias": output[0, :, 0]}, "must not overlap"),
+        ({"output": source.unsqueeze(-1)}, "must not overlap"),
+        (
+            {"output": scratch[: output.nbytes].view(output.dtype).view_as(output)},
+            "must not overlap",
+        ),
+    ):
+        with pytest.raises(ValueError, match=error):
+            bind(scratch=scratch, **(args | change))
+        with pytest.raises(ValueError, match=error):
+            run(replace(binding, **change))
+    assert torch.all(scratch == 0xA5)
+    assert torch.all(output.view(torch.uint8) == 0x5A)
+    assert torch.all(wrong_dtype.view(torch.uint8) == 0x5A)
+
+
+def test_block_fp8_bind_and_run_reject_misaligned_bad_dtype_bad_bias_and_aliasing(
+    monkeypatch,
+):
+    quantize = Mock(side_effect=AssertionError("unexpected quantization"))
+    dense = Mock(side_effect=AssertionError("unexpected GEMM"))
+    state, binding, scratch = _cpu_binding(monkeypatch, quantize, dense)
+    _assert_prelaunch_guards(binding, scratch, state.bind, state.run_binding)
+    with pytest.raises(ValueError, match="output dtype"):
+        block_fp8.build_block_fp8_linear_binding(
+            plan=binding.plan,
+            source=binding.source,
+            packed_weight=binding.packed_weight,
+            x_q=binding.x_q,
+            output=binding.output.float(),
+        )
+    rows = binding.x_q
+    with pytest.raises(ValueError, match="must not overlap"):
+        state.run_binding(replace(binding, workspace=rows.values.view(torch.float32)))
+    for storage in (binding.source, rows.values):
+        scales = storage.view(torch.float8_e8m0fnu).flatten()[: rows.scale_rows.numel()]
+        with pytest.raises(ValueError, match="must not overlap"):
+            state.quantize_input(
+                binding.source,
+                out=replace(rows, scale_rows=scales.view_as(rows.scale_rows)),
+            )
+    quantize.assert_not_called()
+    dense.assert_not_called()
+    assert torch.all(scratch == 0xA5)
+    assert torch.all(binding.output.view(torch.uint8) == 0x5A)
+
+
+def test_block_fp8_quantize_dest_storage_scratch_alignment_and_weight_alias_guards(
+    monkeypatch,
+):
+    quantize = Mock(side_effect=AssertionError("unexpected quantization"))
+    dense = Mock(side_effect=AssertionError("unexpected GEMM"))
+    state, binding, scratch = _cpu_binding(monkeypatch, quantize, dense)
+
+    # Scratch spec must advertise 16-byte base alignment and reject misaligned bases.
+    (spec,) = state.scratch.scratch_specs()
+    assert spec.alignment == 16
+    misaligned_scratch = torch.empty(spec.shape[0] + 16, dtype=torch.uint8)[1:]
+    assert misaligned_scratch.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        state.bind(
+            scratch=misaligned_scratch,
+            source=binding.source,
+            packed_weight=binding.packed_weight,
+            output=binding.output,
+        )
+
+    # Quantizer destination rejects expanded/non-contiguous/non-canonical/misaligned/wrong-device views.
+    rows = binding.x_q
+    expanded_values = rows.values[:1].expand_as(rows.values)
+    with pytest.raises(ValueError, match="out.values must be contiguous"):
+        state.quantize_input(binding.source, out=replace(rows, values=expanded_values))
+
+    non_contig_scales = rows.scale_rows[:, :1, :].expand_as(rows.scale_rows)
+    assert not non_contig_scales.is_contiguous()
+    with pytest.raises(ValueError, match="out.scale_rows must be contiguous"):
+        state.quantize_input(
+            binding.source, out=replace(rows, scale_rows=non_contig_scales)
+        )
+
+    bad_mma = torch.empty(rows.scale_mma.shape, dtype=rows.scale_mma.dtype)
+    with pytest.raises(ValueError, match="canonical permuted MMA layout"):
+        state.quantize_input(binding.source, out=replace(rows, scale_mma=bad_mma))
+
+    misaligned_values = (
+        torch.empty(rows.values.numel() + 16, dtype=torch.uint8)[
+            1 : 1 + rows.values.numel()
+        ]
+        .view(torch.float8_e4m3fn)
+        .view_as(rows.values)
+    )
+    assert misaligned_values.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        state.quantize_input(
+            binding.source, out=replace(rows, values=misaligned_values)
+        )
+
+    meta_values = torch.empty(rows.values.shape, dtype=rows.values.dtype, device="meta")
+    with pytest.raises(ValueError, match="differs from prepared device"):
+        state.quantize_input(binding.source, out=replace(rows, values=meta_values))
+
+    # Output aliasing packed_weight.weight.scale_rows or values_tiled is rejected and preserved.
+    pw = binding.packed_weight
+    scale_rows = pw.weight.scale_rows
+    scale_rows.view(torch.uint8).fill_(0x33)
+    # Build a smaller 1-row binding whose output fits inside scale_rows bytes (256 * 8 = 2048 B).
+    caps_small = bfl.Caps(device="cpu", max_tokens=1, in_features=256, out_features=256)
+    scratch_small_plan = block_fp8._scratch_plan(caps_small, (16, 64))
+    (spec_small,) = scratch_small_plan.scratch_specs()
+    scratch_small = torch.full(spec_small.shape, 0xA5, dtype=spec_small.dtype)
+    state_small = prep._BlockFP8ExecutionState(
+        bfl.plan(caps_small).query,
+        None,
+        caps_small.device,
+        scratch_small_plan,
+        quantize,
+        SimpleNamespace(run=dense),
+    )
+    src_small = torch.ones(1, 256, dtype=caps_small.source_dtype)
+    out_from_scale_rows = (
+        scale_rows.view(torch.uint8)
+        .flatten()[: 256 * 2]
+        .view(caps_small.output_dtype)
+        .view(1, 256, 1)
+    )
+    with pytest.raises(ValueError, match="must not overlap"):
+        state_small.bind(
+            scratch=scratch_small,
+            source=src_small,
+            packed_weight=pw,
+            output=out_from_scale_rows,
+        )
+    assert torch.all(scale_rows.view(torch.uint8) == 0x33)
+
+    tiled_buf = torch.full((1, 4096, 4096), 0x44, dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    pw_tiled = replace(pw, weight=replace(pw.weight, values_tiled=tiled_buf))
+    out_from_tiled = (
+        tiled_buf.view(torch.uint8)
+        .flatten()[: 256 * 2]
+        .view(caps_small.output_dtype)
+        .view(1, 256, 1)
+    )
+    with pytest.raises(ValueError, match="must not overlap"):
+        state_small.bind(
+            scratch=scratch_small,
+            source=src_small,
+            packed_weight=pw_tiled,
+            output=out_from_tiled,
+        )
+    assert torch.all(tiled_buf.view(torch.uint8) == 0x44)
+
+    # Disjoint strided 1-D bias and 1-row output sharing one BF16 pool are allowed through bind and run_binding; true overlap is rejected.
+    caps_128 = bfl.Caps(device="cpu", max_tokens=1, in_features=256, out_features=128)
+    scratch_128_plan = block_fp8._scratch_plan(caps_128, (16, 64))
+    (spec_128,) = scratch_128_plan.scratch_specs()
+    scratch_128 = torch.empty(spec_128.shape, dtype=spec_128.dtype)
+    rows_128 = wo_mxfp8.empty_mxfp8_rows_for_dense_gemm(128, 256, device="cpu")
+    pw_128 = bfl.Weight(rows_128, 256, 128, caps_128.block_size)
+    disjoint_calls: list[str] = []
+    state_128 = prep._BlockFP8ExecutionState(
+        bfl.plan(caps_128).query,
+        None,
+        caps_128.device,
+        scratch_128_plan,
+        lambda *args: disjoint_calls.append("quantize"),
+        SimpleNamespace(
+            run=lambda *args, out, **kw: (disjoint_calls.append("dense"), out.fill_(2)),
+            lowering=SimpleNamespace(
+                policy=SimpleNamespace(split_k_slices=1, split_k_atomic_bf16=False)
+            ),
+        ),
+    )
+    pool = torch.zeros((128, 256), dtype=torch.bfloat16)
+    disjoint_bias = pool[:, 0]
+    disjoint_bias.fill_(1)
+    disjoint_output = pool[:1, 8:136].unsqueeze(-1)
+    assert disjoint_output.data_ptr() % 16 == 0
+    ok_binding = state_128.bind(
+        scratch=scratch_128,
+        source=src_small,
+        packed_weight=pw_128,
+        output=disjoint_output,
+        bias=disjoint_bias,
+    )
+    assert ok_binding.bias is disjoint_bias
+    disjoint_result = state_128.run_binding(ok_binding)
+    assert disjoint_calls == ["quantize", "dense"]
+    assert torch.all(disjoint_result == 3)
+    assert torch.all(disjoint_bias == 1)
+    overlapping_output = pool[:1, 0:128].unsqueeze(-1)
+    with pytest.raises(ValueError, match="must not overlap"):
+        state_128.bind(
+            scratch=scratch_128,
+            source=src_small,
+            packed_weight=pw_128,
+            output=overlapping_output,
+            bias=disjoint_bias,
+        )
+
+    # Invalid output stride/alignment and undersized non-atomic split-K workspace fail before quantization.
+    scratch.fill_(0xA5)
+    strided_out = torch.empty((4, 256, 2), dtype=torch.bfloat16)[:, :, :1]
+    with pytest.raises(ValueError, match="group-major layout"):
+        state.run_binding(replace(binding, output=strided_out))
+    split_state = replace(
+        state,
+        dense=SimpleNamespace(
+            run=dense,
+            lowering=SimpleNamespace(
+                policy=SimpleNamespace(split_k_slices=2, split_k_atomic_bf16=False)
+            ),
+        ),
+    )
+    undersized_ws = torch.empty(16, dtype=torch.float32)
+    with pytest.raises(ValueError, match="split-K workspace"):
+        split_state.run_binding(replace(binding, workspace=undersized_ws))
+
+    quantize.assert_not_called()
+    dense.assert_not_called()
+    assert torch.all(scratch == 0xA5)
+
+
+def test_block_fp8_single_execution_context_per_functional_call(monkeypatch):
+    device = torch.device("cuda:1")
+    import cuda.bindings.runtime as cudart
+
+    monkeypatch.setattr(
+        cudart,
+        "cudaStreamGetDevice",
+        lambda _h: (cudart.cudaError_t.cudaSuccess, 1),
+    )
+    external_wraps = 0
+
+    def count_external(raw, *, device):
+        nonlocal external_wraps
+        external_wraps += 1
+        return ("external", raw, device)
+
+    state, binding, _ = _cpu_binding(
+        monkeypatch, lambda *args: None, lambda *args, out, **kw: out.fill_(1)
+    )
+    func_state = replace(
+        state,
+        query=replace(state.query, output_mode="functional"),
+        device=device,
+    )
+    monkeypatch.setattr(torch.Tensor, "device", device)
+    monkeypatch.setattr(
+        prep,
+        "empty_dense_gemm_mnl_view",
+        lambda m, n, l, *, device, dtype: torch.empty((m, n, l), dtype=dtype),
+    )
+    monkeypatch.setattr(
+        prep,
+        "empty_mxfp8_rows_bases",
+        lambda m, k, *, num_groups, device, initialize_scales: (
+            wo_mxfp8.empty_mxfp8_rows_bases(
+                m, k, num_groups=num_groups, device="cpu", initialize_scales=False
+            )
+        ),
+    )
+
+    @contextmanager
+    def noop(_v):
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", noop)
+    monkeypatch.setattr(torch.cuda, "stream", noop)
+    monkeypatch.setattr(torch.cuda, "ExternalStream", count_external)
+
+    recorded: list[tuple[object, int]] = []
+    monkeypatch.setattr(
+        prep,
+        "_record_stream_tensors",
+        lambda stream_obj, tensors: recorded.append(
+            (stream_obj, sum(1 for t in tensors if t is not None))
+        ),
+    )
+
+    func_state.run(
+        binding.source, binding.packed_weight, bias=binding.bias, stream=1234
+    )
+    assert external_wraps == 1
+    assert recorded == [(("external", 1234, device), 6)]
+
+    recorded.clear()
+    state_cuda = replace(state, device=device)
+    state_cuda.quantize_input(binding.source, out=binding.x_q, stream=1234)
+    assert recorded == [(("external", 1234, device), 4)]
+
+    recorded.clear()
+    state_cuda.run_binding(binding, stream=1234)
+    assert recorded == [(("external", 1234, device), 10)]
 
 
 def _make_block_fp8_weight(
@@ -155,7 +647,9 @@ def _reference_from_quantized_operands(
 
 
 @contextmanager
-def _prepared(source, packed, *, capacity=None, functional=False, config=None):
+def _prepared(
+    source, packed, *, capacity=None, functional=False, config=None, bias=None
+):
     capacity = source.shape[0] if capacity is None else capacity
     caps = bfl.Caps(
         device=source.device,
@@ -171,7 +665,7 @@ def _prepared(source, packed, *, capacity=None, functional=False, config=None):
 
     def prepare(state):
         if functional:
-            return PreparedCall(run=lambda: state.run(source, packed))
+            return PreparedCall(run=lambda: state.run(source, packed, bias=bias))
         (spec,) = state.scratch.scratch_specs()
         scratch = torch.empty(spec.shape, dtype=spec.dtype, device=source.device)
         output = torch.empty(
@@ -180,7 +674,11 @@ def _prepared(source, packed, *, capacity=None, functional=False, config=None):
             device=source.device,
         )
         binding = state.bind(
-            scratch=scratch, source=source, packed_weight=packed, output=output
+            scratch=scratch,
+            source=source,
+            packed_weight=packed,
+            output=output,
+            bias=bias,
         )
         return PreparedCall(
             run=lambda: state.run_binding(binding),
@@ -196,7 +694,7 @@ def _prepared(source, packed, *, capacity=None, functional=False, config=None):
         yield plan
 
 
-def _storage(plan, source, packed):
+def _storage(plan, source, packed, *, bias=None):
     (spec,) = plan.scratch_specs()
     scratch = torch.empty(spec.shape, dtype=spec.dtype, device=source.device)
     output = torch.empty(
@@ -205,9 +703,178 @@ def _storage(plan, source, packed):
         device=source.device,
     )
     binding = bfl.bind(
-        plan, scratch=scratch, source=source, packed_weight=packed, output=output
+        plan,
+        scratch=scratch,
+        source=source,
+        packed_weight=packed,
+        output=output,
+        bias=bias,
     )
     return binding, scratch, output
+
+
+def test_block_fp8_non_default_stream_quantize_gemm_and_bias_stay_ordered():
+    require_b12x()
+    torch.manual_seed(20260901)
+    default = torch.cuda.default_stream()
+    other = torch.cuda.Stream()
+    with torch.cuda.stream(default):
+        source = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16).mul_(0.25)
+        weight, scale = _make_block_fp8_weight(384, 256)
+        packed = bfl.pack_weight(weight, scale)
+        bias = torch.randn(384, device="cuda", dtype=source.dtype)
+        expected = _reference_from_quantized_operands(source, weight, scale) + bias
+        observed = torch.empty_like(expected)
+        for functional in (False, True):
+            with _prepared(source, packed, functional=functional, bias=bias) as plan:
+                if not functional:
+                    binding, _, _ = _storage(plan, source, packed, bias=bias)
+                for stream in (other, other.cuda_stream):
+                    if not functional:
+                        binding.x_q.values.view(torch.uint8).zero_()
+                        binding.output.fill_(float("nan"))
+                    other.wait_stream(default)
+                    torch.cuda._sleep(100_000_000)
+                    if functional:
+                        result = bfl.run(
+                            source, packed, plan=plan, bias=bias, stream=stream
+                        )
+                    else:
+                        result = binding.run(stream=stream)
+                    # Snapshot before a misplaced default-stream bias can catch up.
+                    with torch.cuda.stream(other):
+                        observed.copy_(result)
+                    other.synchronize()
+                    torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+
+
+def test_block_fp8_explicit_stream_protects_temporary_inputs_from_allocator_reuse():
+    require_b12x()
+    torch.manual_seed(20260903)
+    default = torch.cuda.default_stream()
+    consumer = torch.cuda.Stream()
+    with torch.cuda.stream(default):
+        weight, scale = _make_block_fp8_weight(384, 256)
+        packed = bfl.pack_weight(weight, scale)
+        template_src = torch.randn(32, 256, device="cuda", dtype=torch.bfloat16).mul_(
+            0.25
+        )
+        template_bias = torch.randn(384, device="cuda", dtype=torch.bfloat16)
+        expected = (
+            _reference_from_quantized_operands(template_src, weight, scale)
+            + template_bias
+        )
+        # 1. Functional run + standalone quantize_input with temporary source/bias and caller-owned out.
+        with _prepared(
+            template_src, packed, functional=True, bias=template_bias
+        ) as plan:
+            expected_rows = bfl.quantize_input(template_src, plan=plan)
+            default.synchronize()
+            for stream in (consumer, consumer.cuda_stream):
+                temp_src = template_src.clone()
+                temp_q_src = template_src.clone()
+                temp_bias = template_bias.clone()
+                temp_out_rows = wo_mxfp8.empty_mxfp8_rows_for_dense_gemm(
+                    32, 256, device="cuda"
+                )
+                src_ptr = temp_src.data_ptr()
+                q_src_ptr = temp_q_src.data_ptr()
+                bias_ptr = temp_bias.data_ptr()
+                consumer.wait_stream(default)
+                with torch.cuda.stream(consumer):
+                    torch.cuda._sleep(200_000_000)
+                result = bfl.run(
+                    temp_src, packed, plan=plan, bias=temp_bias, stream=stream
+                )
+                q_rows = bfl.quantize_input(
+                    temp_q_src, plan=plan, out=temp_out_rows, stream=stream
+                )
+                del temp_src, temp_q_src, temp_bias
+                clobbers = []
+                for _ in range(8):
+                    c_src = torch.full_like(template_src, -7.5)
+                    c_bias = torch.full_like(template_bias, -7.5)
+                    assert c_src.data_ptr() not in (src_ptr, q_src_ptr)
+                    assert c_bias.data_ptr() != bias_ptr
+                    clobbers.append((c_src, c_bias))
+                assert not consumer.query()
+                consumer.synchronize()
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                assert torch.equal(
+                    q_rows.values.view(torch.uint8),
+                    expected_rows.values.view(torch.uint8),
+                )
+                assert torch.equal(
+                    q_rows.scale_rows.view(torch.uint8),
+                    expected_rows.scale_rows.view(torch.uint8),
+                )
+                del clobbers
+
+        # 2. Bound execution with temporary source/bias/output/scratch and explicit-stream CUDA Graph capture.
+        with _prepared(
+            template_src, packed, functional=False, bias=template_bias
+        ) as bound_plan:
+            default.synchronize()
+            for stream in (consumer, consumer.cuda_stream):
+                temp_src = template_src.clone()
+                temp_bias = template_bias.clone()
+                binding, temp_scratch, temp_out = _storage(
+                    bound_plan, temp_src, packed, bias=temp_bias
+                )
+                src_ptr = temp_src.data_ptr()
+                bias_ptr = temp_bias.data_ptr()
+                scratch_ptr = temp_scratch.data_ptr()
+                scratch_shape = tuple(temp_scratch.shape)
+                consumer.wait_stream(default)
+                with torch.cuda.stream(consumer):
+                    torch.cuda._sleep(200_000_000)
+                result = binding.run(stream=stream)
+                del binding, temp_src, temp_bias, temp_scratch
+                clobbers = []
+                for _ in range(8):
+                    c_src = torch.full_like(template_src, -7.5)
+                    c_bias = torch.full_like(template_bias, -7.5)
+                    c_scratch = torch.full(
+                        scratch_shape, 0xA5, dtype=torch.uint8, device="cuda"
+                    )
+                    assert c_src.data_ptr() != src_ptr
+                    assert c_bias.data_ptr() != bias_ptr
+                    assert c_scratch.data_ptr() != scratch_ptr
+                    clobbers.append((c_src, c_bias, c_scratch))
+                assert not consumer.query()
+                consumer.synchronize()
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                torch.testing.assert_close(temp_out[:, :, 0], expected, rtol=0, atol=0)
+                del clobbers
+
+            # Explicit-stream CUDA Graph capture remains capture-safe with record_stream and stream ownership checks.
+            cap_binding, cap_scratch, cap_out = _storage(
+                bound_plan, template_src, packed, bias=template_bias
+            )
+            graph = torch.cuda.CUDAGraph()
+            try:
+                consumer.wait_stream(default)
+                with torch.cuda.graph(graph, stream=consumer):
+                    cap_binding.run(stream=consumer.cuda_stream)
+                with torch.cuda.stream(consumer):
+                    cap_scratch.fill_(0x5A)
+                    cap_out.fill_(float("nan"))
+                    graph.replay()
+                consumer.synchronize()
+                torch.testing.assert_close(cap_out[:, :, 0], expected, rtol=0, atol=0)
+            finally:
+                graph.reset()
+
+
+def test_block_fp8_cuda_guards_reject_misaligned_source_and_bias_output_alias():
+    require_b12x()
+    source = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    packed = bfl.pack_weight(*_make_block_fp8_weight(256, 256))
+    with _prepared(source, packed) as plan:
+        binding, scratch, _ = _storage(plan, source, packed)
+        _assert_prelaunch_guards(
+            binding, scratch, partial(bfl.bind, plan), bfl.Binding.run
+        )
 
 
 @pytest.mark.parametrize("tokens", [8, 9, 127, 128, 129])

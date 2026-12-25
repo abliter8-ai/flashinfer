@@ -6,6 +6,8 @@ import b12x._lib.dense_gemm.buffers as _module__lib_dense_gemm_buffers
 import b12x._lib.dense_gemm.preparation as _module__lib_dense_gemm_preparation
 
 
+from collections.abc import Iterable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 
 import torch
@@ -13,6 +15,7 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import cuda_stream_to_int
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import require_prepared
 from .._tuning import DenseGemmConfig
@@ -21,13 +24,15 @@ from .._shared.block_fp8 import (
     BlockFP8LinearBinding,
     BlockFP8LinearScratchCaps,
     BlockFP8LinearWeight,
-    _scratch_plan,
+    _check_linear_buffers,
+    _check_mxfp8_quant_dest,
+    _check_no_aliasing,
     _physical_mxfp8_k,
+    _scratch_plan,
     _source_2d,
 )
 from .._shared.wo_mxfp8 import (
     MXFP8Rows,
-    _check_mxfp8_rows_storage,
     empty_dense_gemm_mnl_view,
     empty_mxfp8_rows_bases,
     mxfp8_rows_from_bases,
@@ -114,6 +119,91 @@ def compile_block_fp8(query_payload, config_payload, ordinal, sm_count):
     )
 
 
+def _validate_raw_cuda_stream_device(raw_stream: int, device: torch.device) -> None:
+    import cuda.bindings.runtime as cudart
+
+    get_device = getattr(cudart, "cudaStreamGetDevice", None)
+    if get_device is None:
+        raise RuntimeError(
+            "cuda.bindings.runtime.cudaStreamGetDevice is required to validate "
+            "nonzero raw CUDA stream handles"
+        )
+    error, stream_device = get_device(cudart.cudaStream_t(raw_stream))
+    if error != cudart.cudaError_t.cudaSuccess:
+        raise ValueError(f"invalid block-FP8 CUDA stream handle: {error.name}")
+    device_index = (
+        torch.cuda.current_device() if device.index is None else int(device.index)
+    )
+    if int(stream_device) != device_index:
+        raise ValueError(
+            f"block-FP8 stream device cuda:{int(stream_device)} differs from "
+            f"prepared device cuda:{device_index}"
+        )
+
+
+def _record_stream_tensors(
+    torch_stream: torch.cuda.Stream | None, tensors: Iterable[torch.Tensor | None]
+) -> None:
+    if torch_stream is None or (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    seen_storages: set[int] = set()
+    for tensor in tensors:
+        if tensor is not None and tensor.is_cuda:
+            storage_ptr = int(tensor.untyped_storage().data_ptr())
+            if storage_ptr in seen_storages:
+                continue
+            seen_storages.add(storage_ptr)
+            tensor.record_stream(torch_stream)
+
+
+@contextmanager
+def _execution_context(device: torch.device, stream: object | None):
+    """Enter the target CUDA device and optional explicit stream context.
+
+    Raw handles 0 and 1 (cudaStreamLegacy) select the device's default stream.
+    Keep external streams alive until every tensor recorded on them (including
+    persistent weights) is freed.
+    """
+    torch_stream = None
+    with ExitStack() as stack:
+        if device.type == "cuda":
+            stack.enter_context(torch.cuda.device(device))
+            if stream is not None:
+                if isinstance(stream, torch.cuda.Stream):
+                    if stream.device != device:
+                        raise ValueError(
+                            "block-FP8 stream device differs from prepared device"
+                        )
+                    if getattr(stream, "cuda_stream", None) == 2:
+                        raise ValueError(
+                            "block-FP8 does not support cudaStreamPerThread"
+                        )
+                    torch_stream = stream
+                else:
+                    if isinstance(stream, bool):
+                        raise TypeError("block-FP8 stream cannot be a bool")
+                    raw_stream = cuda_stream_to_int(stream)
+                    if raw_stream is not None and raw_stream < 0:
+                        raise ValueError(
+                            f"block-FP8 stream handle must be nonnegative, got {raw_stream}"
+                        )
+                    if raw_stream == 2:
+                        raise ValueError(
+                            "block-FP8 does not support cudaStreamPerThread"
+                        )
+                    if raw_stream is None or raw_stream in (0, 1):
+                        torch_stream = torch.cuda.default_stream(device)
+                    else:
+                        _validate_raw_cuda_stream_device(raw_stream, device)
+                        torch_stream = torch.cuda.ExternalStream(
+                            raw_stream, device=device
+                        )
+                stack.enter_context(torch.cuda.stream(torch_stream))
+        yield torch_stream
+
+
 @dataclass(frozen=True)
 class _BlockFP8ExecutionState:
     query: BlockFp8LinearQuery
@@ -130,15 +220,17 @@ class _BlockFP8ExecutionState:
             or source_2d.dtype != _dtype(self.query.source_dtype)
             or source_2d.shape[0] > self.query.max_tokens
             or source_2d.shape[1] != self.query.in_features
-            or not source_2d.is_contiguous()
         ):
             raise ValueError("block-FP8 source differs from prepared capacity")
         return source_2d
 
-    def quantize_input(
-        self, source, *, out: MXFP8Rows | None = None, _initialize_scales=True
-    ):
-        source_2d = self._check_source(source)
+    def _quantize_in_context(
+        self,
+        source_2d: torch.Tensor,
+        *,
+        out: MXFP8Rows | None,
+        _initialize_scales: bool,
+    ) -> MXFP8Rows:
         physical_k = _physical_mxfp8_k(self.query.in_features)
         if out is None:
             bases = empty_mxfp8_rows_bases(
@@ -154,17 +246,43 @@ class _BlockFP8ExecutionState:
                 physical_k,
                 num_groups=1,
             )
-        _check_mxfp8_rows_storage(
-            out,
-            m=source_2d.shape[0],
-            k=physical_k,
-            num_groups=1,
-        )
         self.quantize(source_2d, out.values, out.scale_rows, out.scale_mma)
         return out
 
-    def _run(self, source, packed_weight, x_q, output, workspace, bias, stream):
+    def quantize_input(
+        self,
+        source,
+        *,
+        out: MXFP8Rows | None = None,
+        _initialize_scales=True,
+        stream=None,
+    ):
         source_2d = self._check_source(source)
+        physical_k = _physical_mxfp8_k(self.query.in_features)
+        if out is not None:
+            _check_mxfp8_quant_dest(
+                out,
+                m=source_2d.shape[0],
+                k=physical_k,
+                device=self.device,
+            )
+            _check_no_aliasing(
+                (out.values, out.scale_rows, out.scale_mma), (source_2d,)
+            )
+        with _execution_context(self.device, stream) as torch_stream:
+            external: tuple[torch.Tensor | None, ...] = (source_2d,)
+            if out is not None:
+                external += (out.values, out.scale_rows, out.scale_mma)
+            _record_stream_tensors(torch_stream, external)
+            return self._quantize_in_context(
+                source_2d,
+                out=out,
+                _initialize_scales=_initialize_scales,
+            )
+
+    def _validate_run_inputs(
+        self, source_2d, packed_weight, x_q, output, workspace, bias
+    ):
         if (
             not isinstance(packed_weight, BlockFP8LinearWeight)
             or packed_weight.in_features != self.query.in_features
@@ -173,14 +291,76 @@ class _BlockFP8ExecutionState:
         ):
             raise ValueError("block-FP8 weight geometry differs from preparation")
         weight = packed_weight.weight
+        m = int(source_2d.shape[0])
         physical_k = _physical_mxfp8_k(self.query.in_features)
+        out_dtype = _dtype(self.query.output_dtype)
+        _module__lib_dense_gemm_preparation._require_dense_value(
+            output,
+            (m, self.query.out_features, 1),
+            out_dtype,
+            self.device,
+            "block-FP8 output",
+        )
+        policy = self.dense.lowering.policy
         if (
-            output.shape != (source_2d.shape[0], self.query.out_features, 1)
-            or output.dtype != _dtype(self.query.output_dtype)
-            or output.device != self.device
+            policy.split_k_slices > 1
+            and not policy.split_k_atomic_bf16
+            and workspace is not None
         ):
-            raise ValueError("block-FP8 output differs from prepared capacity")
-        x_q = self.quantize_input(source_2d, out=x_q, _initialize_scales=False)
+            if (
+                workspace.dtype != torch.float32
+                or workspace.device != self.device
+                or not workspace.is_contiguous()
+                or workspace.data_ptr() % 16
+                or workspace.numel()
+                < policy.split_k_slices * m * self.query.out_features
+            ):
+                raise ValueError(
+                    "split-K workspace must be aligned contiguous FP32 storage "
+                    "with sufficient capacity"
+                )
+        if x_q is not None:
+            _check_mxfp8_quant_dest(
+                x_q,
+                m=m,
+                k=physical_k,
+                device=self.device,
+            )
+        _check_linear_buffers(source_2d, weight, x_q, output, workspace, bias)
+        return weight, physical_k
+
+    def _execute_in_context(
+        self,
+        source,
+        source_2d,
+        weight,
+        physical_k,
+        *,
+        x_q,
+        output,
+        workspace,
+        bias,
+        torch_stream,
+        stream,
+    ):
+        external: tuple[torch.Tensor | None, ...] = (
+            source_2d,
+            weight.values,
+            weight.scale_rows,
+            weight.scale_mma,
+            weight.values_tiled,
+            output,
+            workspace,
+            bias,
+        )
+        if x_q is not None:
+            external += (x_q.values, x_q.scale_rows, x_q.scale_mma)
+        _record_stream_tensors(torch_stream, external)
+        x_q = self._quantize_in_context(
+            source_2d,
+            out=x_q,
+            _initialize_scales=False,
+        )
         self.dense.run(
             (x_q.values.view(source_2d.shape[0], physical_k, 1), x_q.scale_mma),
             (
@@ -193,12 +373,6 @@ class _BlockFP8ExecutionState:
         )
         result = output[:, :, 0]
         if bias is not None:
-            if (
-                bias.device != self.device
-                or bias.dtype != output.dtype
-                or bias.shape != (self.query.out_features,)
-            ):
-                raise ValueError("block-FP8 bias differs from prepared output")
             result += bias
         return result.view(*source.shape[:-1], self.query.out_features)
 
@@ -215,30 +389,63 @@ class _BlockFP8ExecutionState:
             and require_prepared(binding.plan, "gemm.block_fp8_linear") is not self
         ):
             raise ValueError("binding belongs to another prepared block-FP8 plan")
-        return self._run(
-            binding.source,
+        source_2d = self._check_source(binding.source)
+        weight, physical_k = self._validate_run_inputs(
+            source_2d,
             binding.packed_weight,
             binding.x_q,
             binding.output,
             binding.workspace,
             binding.bias,
-            stream,
         )
+        with _execution_context(self.device, stream) as torch_stream:
+            return self._execute_in_context(
+                binding.source,
+                source_2d,
+                weight,
+                physical_k,
+                x_q=binding.x_q,
+                output=binding.output,
+                workspace=binding.workspace,
+                bias=binding.bias,
+                torch_stream=torch_stream,
+                stream=stream,
+            )
 
     def run(self, source, packed_weight, *, bias=None, workspace=None, stream=None):
         if self.query.output_mode != "functional":
             raise ValueError(
                 "prepared block-FP8 plan requires caller-provided output binding"
             )
-        self._check_source(source)
-        output = empty_dense_gemm_mnl_view(
-            _source_2d(source).shape[0],
-            self.query.out_features,
-            1,
-            device=self.device,
-            dtype=_dtype(self.query.output_dtype),
-        )
-        return self._run(source, packed_weight, None, output, workspace, bias, stream)
+        source_2d = self._check_source(source)
+        with _execution_context(self.device, stream) as torch_stream:
+            output = empty_dense_gemm_mnl_view(
+                source_2d.shape[0],
+                self.query.out_features,
+                1,
+                device=self.device,
+                dtype=_dtype(self.query.output_dtype),
+            )
+            weight, physical_k = self._validate_run_inputs(
+                source_2d,
+                packed_weight,
+                None,
+                output,
+                workspace,
+                bias,
+            )
+            return self._execute_in_context(
+                source,
+                source_2d,
+                weight,
+                physical_k,
+                x_q=None,
+                output=output,
+                workspace=workspace,
+                bias=bias,
+                torch_stream=torch_stream,
+                stream=stream,
+            )
 
 
 def plan(
