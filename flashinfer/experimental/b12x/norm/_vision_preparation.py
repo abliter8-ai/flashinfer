@@ -27,10 +27,15 @@ class VisionQuery:
     def __post_init__(self):
         if self.operation not in {"gelu", "merge", "rope"}:
             raise ValueError("unknown native vision operation")
-        if self.channels <= 0 or self.heads <= 0 or self.ratio <= 0:
-            raise ValueError("vision geometry must be positive")
+        if any(
+            type(n) is not int or n <= 0
+            for n in (self.channels, self.heads, self.ratio)
+        ):
+            raise ValueError("vision geometry must be positive integers")
         if self.operation != "rope" and self.heads != 1:
             raise ValueError("only rope has a head specialization")
+        if self.operation == "rope" and self.channels % (4 * self.heads):
+            raise ValueError("rope head dimension must be a positive multiple of four")
 
 
 TUNING = make_fixed_contract(

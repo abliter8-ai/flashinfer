@@ -134,10 +134,8 @@ def _check(source, weight, output, eps):
     if not math.isfinite(eps) or eps < 0:
         raise ValueError("RMSNorm epsilon must be finite and nonnegative")
     a, b, w = source.data_ptr(), output.data_ptr(), weight.data_ptr()
-    if (
-        (a != b and a < b + output.nbytes and b < a + source.nbytes)
-        or w < b + output.nbytes
-        and b < w + weight.nbytes
+    if (a != b and a < b + output.nbytes and b < a + source.nbytes) or (
+        w < b + output.nbytes and b < w + weight.nbytes
     ):
         raise ValueError(
             "RMSNorm output may alias its input exactly, but not partially or overlap weights"
@@ -157,10 +155,11 @@ def _run_state(state, source, weight, output, eps):
         make_ptr(BFloat16, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=8)
         for tensor in (source, weight, output)
     ]
-    run_compiled(
-        state.compiled,
-        (*pointers, Int32(source.shape[0]), Float32(eps), current_cuda_stream()),
-    )
+    with torch.cuda.device(source.device):
+        run_compiled(
+            state.compiled,
+            (*pointers, Int32(source.shape[0]), Float32(eps), current_cuda_stream()),
+        )
     return output
 
 
