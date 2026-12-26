@@ -514,3 +514,99 @@ def test_raw_timer_does_not_normalize_requested_capture_repetitions(monkeypatch)
     )
     assert timer.repetitions == 1
     assert timer.samples() == (250.0,)
+
+
+@pytest.mark.parametrize(
+    (
+        "latency_us",
+        "sample_count",
+        "expected_cold_per_round",
+        "expected_warm_per_round",
+    ),
+    [
+        (2.0, 2, 4, 64),
+        (5.0, 2, 4, 26),
+        (40.0, 2, 4, 4),
+        (150.0, 2, 1, 1),
+        (2.0, 4, 2, 32),
+        (2.0, 16, 1, 8),
+    ],
+)
+def test_cold_eviction_caps_adaptive_repeats_while_preserving_warm_budget(
+    host_timing,
+    monkeypatch,
+    latency_us,
+    sample_count,
+    expected_cold_per_round,
+    expected_warm_per_round,
+):
+    monkeypatch.setattr(_measurement, "ROUND_BUDGET_US", 256.0)
+    monkeypatch.setattr(_measurement, "COLD_ROUND_MAX_SAMPLES", 8)
+
+    cold_timer = _Timer(latency_us)
+    cold_prepared = PreparedRace((cold_timer,), lambda: None, sample_count)
+    cold_result = _measure(cold_prepared, rounds=3, eliminate=False)
+    assert cold_result.latencies_us == (latency_us,)
+    assert cold_timer.replays == 3 * expected_cold_per_round
+
+    warm_timer = _Timer(latency_us)
+    warm_prepared = PreparedRace((warm_timer,), None, sample_count)
+    warm_result = _measure(warm_prepared, rounds=3, eliminate=False)
+    assert warm_result.latencies_us == (latency_us,)
+    assert warm_timer.replays == 3 * expected_warm_per_round
+
+
+def test_cold_eviction_cap_applies_to_confirmation_and_collective_exchange(
+    host_timing, monkeypatch
+):
+    monkeypatch.setattr(_measurement, "ROUND_BUDGET_US", 256.0)
+    monkeypatch.setattr(_measurement, "COLD_ROUND_MAX_SAMPLES", 8)
+
+    # Confirmation recalibrates replays under the same cold sample cap.
+    stale = _Timer(12.0, 12.0, 12.0, 12.0, 2.0)
+    leader = _Timer(
+        10.0, 10.0, 10.0, 10.0, 14.0, 14.0, 14.0, 14.0, 14.0, 14.0, 14.0, 14.0, 8.0
+    )
+    observed = []
+    result = _measure(
+        PreparedRace((stale, leader), lambda: None, 2),
+        rounds=7,
+        eliminate=True,
+        sample_observer=lambda index, turn, repetition, samples: observed.append(
+            (index, turn)
+        ),
+    )
+    assert result.scoring_start_round == 3
+    for turn in range(3, 6):
+        assert observed.count((0, turn)) == 4
+        assert observed.count((1, turn)) == 4
+
+    # Collective sample exchange keeps deterministic, rank-identical cold schedules.
+    schedules, counts = [], []
+    for rank in range(2):
+        timers = (_Timer(1.0 if rank == 0 else 4.0), _Timer(2.0 if rank == 0 else 3.0))
+        schedule = []
+
+        def exchange(indices, turn, repetition, samples):
+            schedule.append((indices, turn, repetition))
+            yield "exchange"
+            return tuple((4.0 if index == 0 else 2.0,) for index in indices)
+
+        prepared = PreparedRace(timers, lambda: None, 2)
+        steps = measure_race_steps(
+            prepared,
+            device_ordinal=0,
+            rounds=7,
+            eliminate=True,
+            sample_exchange=exchange,
+        )
+        while True:
+            try:
+                next(steps)
+            except StopIteration as finished:
+                assert finished.value.latencies_us == (4.0, 2.0)
+                break
+        schedules.append(schedule)
+        counts.append(tuple(timer.replays for timer in timers))
+    assert schedules[0] == schedules[1]
+    assert counts[0] == counts[1] == (4, 12)

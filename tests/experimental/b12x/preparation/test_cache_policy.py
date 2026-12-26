@@ -140,3 +140,41 @@ def test_l2_flush_fn_reclaims_cached_vram_and_retries_same_size_on_oom(monkeypat
     monkeypatch.setattr(torch, "ones", always_oom)
     with pytest.raises(torch.OutOfMemoryError, match="CUDA out of memory"):
         _measurement._l2_flush_fn("cpu", enabled=True)
+
+
+@pytest.mark.parametrize(
+    ("l2_bytes", "expected_flush_bytes"),
+    [
+        (24 << 20, 48 << 20),
+        (32 << 20, 64 << 20),
+        (48 << 20, 96 << 20),
+        (96 << 20, 192 << 20),
+        (128 << 20, 256 << 20),
+        (0, 32 << 20),
+    ],
+)
+def test_l2_flush_fn_sizes_to_twice_l2_with_32_mib_floor(
+    monkeypatch, l2_bytes, expected_flush_bytes
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(L2_cache_size=l2_bytes),
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (4 << 30, 8 << 30))
+    real_ones = torch.ones
+    allocated_shapes = []
+
+    def spy_ones(shape, *args, **kwargs):
+        allocated_shapes.append(shape)
+        return real_ones(1, dtype=torch.float32)
+
+    monkeypatch.setattr(torch, "ones", spy_ones)
+    assert _measurement._l2_flush_fn("cpu", enabled=False) is None
+    assert allocated_shapes == []
+
+    flush = _measurement._l2_flush_fn("cpu", enabled=True)
+    assert flush is not None
+    assert allocated_shapes == [(expected_flush_bytes + 3) // 4]

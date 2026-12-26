@@ -341,7 +341,9 @@ def test_varlen_retains_dense_n_axis_and_kernel_legality(device):
     # Accumulator register budget: tile_m=64 stays spill-free at tile_n=304,
     # while tile_m=128 at tile_n=304 spills >256 FP32 regs/thread and is pruned
     # at default effort (still accessible via audit or explicit override).
-    assert module.TUNING.lower(query, device, {"tile_m": 64, "tile_n": 304}).tile_n == 304
+    assert (
+        module.TUNING.lower(query, device, {"tile_m": 64, "tile_n": 304}).tile_n == 304
+    )
     spill = {"tile_m": 128, "tile_n": 304}
     with pytest.raises(ValueError, match="efficiency predicates"):
         module.TUNING.lower(query, device, spill)
@@ -409,6 +411,8 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
                 "graph_ctas_per_sm": 5,
                 "force_split_kv": False,
                 "apply_chunk_efficiency_policy": True,
+                "extend_bf16_wide_tile": None,
+                "extend_fp8_pv_repack": None,
             }
         )
     module.TUNING.parameter_space(
@@ -418,6 +422,8 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
             "graph_ctas_per_sm": 5,
             "force_split_kv": False,
             "apply_chunk_efficiency_policy": True,
+            "extend_bf16_wide_tile": None,
+            "extend_fp8_pv_repack": None,
         }
     )
     explicit = replace(query, requested_graph_ctas_per_sm=5, force_split_kv=True)
@@ -429,6 +435,8 @@ def test_gqa_retains_residency_endpoints_and_explicit_controls(device):
             "graph_ctas_per_sm": 5,
             "force_split_kv": True,
             "apply_chunk_efficiency_policy": True,
+            "extend_bf16_wide_tile": None,
+            "extend_fp8_pv_repack": None,
         }
     ]
 

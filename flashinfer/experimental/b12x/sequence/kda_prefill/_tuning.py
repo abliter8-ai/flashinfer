@@ -216,18 +216,15 @@ def _tuning_parameters(query: KdaPrefillQuery, device):
             query.heads,
             query.max_tokens,
             query.max_seqs,
+            window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+        ),
+        default_window_tiles(
+            query.heads,
+            query.max_tokens,
+            query.max_seqs,
             window_bytes_budget=_window_bytes_budget(query, device),
         ),
     }
-    if getattr(device, "compute_capability", None) == (12, 1):
-        windows |= {
-            default_window_tiles(
-                query.heads,
-                query.max_tokens,
-                query.max_seqs,
-                window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
-            ),
-        }
     return ParameterSpace.create(
         TUNING.knobs,
         values={"window_tiles": range(1, capacity + 1)},
@@ -268,7 +265,7 @@ TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     parameters=_tuning_parameters,
 )
 

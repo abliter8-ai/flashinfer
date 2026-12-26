@@ -33,7 +33,8 @@ Pure-torch semantics live in ``reference.py`` and ``msa_reference.py``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import importlib
+from typing import TYPE_CHECKING, Any
 
 from ..._lib.meta import OpMeta, Provenance, install_lazy_api
 
@@ -65,6 +66,7 @@ META = OpMeta(
         "INDEX_HEAD_DIM",
         "PAGED_INDEX_PAGE_SIZE",
         "write_glm_pool",
+        "glm_unpooled",
         "is_supported",
         "clear_caches",
     ),
@@ -79,14 +81,28 @@ META = OpMeta(
     test_path="tests/experimental/b12x/attention/test_dsa_indexer.py",
     since="0.7.0",
     notes=(
-        "SM121 (48 SMs) FP8 host dispatch caps top-k-512 fused decode at 6 rows "
-        "and top-k-2048 fused decode at 12 rows, uses wave-aligned per-row CTA "
-        "counts in the streamed paged_tiled scorer, and enables prefill block_k=512 "
-        "from 384 query rows for 32-head and 64-head packed-contiguous prefill."
+        "With --autotune-effort off, SM121 (48 SMs) FP8 host dispatch caps "
+        "top-k-512 fused decode at 6 rows and top-k-2048 fused decode at 12 rows, "
+        "uses wave-aligned per-row CTA counts in the streamed paged_tiled scorer, "
+        "and enables prefill block_k=512 from 384 query rows for 32-head and "
+        "64-head packed-contiguous prefill. With --autotune-effort default/audit, "
+        "preparation races fp8_route (paged_fused/paged_tiled or "
+        "packed_contiguous/prefill_fused) and fp8_ctas_per_group on SM120/SM121."
     ),
 )
 
 if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
+    from . import glm_unpooled as glm_unpooled  # noqa: F401
     from .api import *  # noqa: F401,F403
 
 install_lazy_api(globals(), META)
+
+_BASE_GETATTR = __getattr__  # noqa: F821
+
+
+def __getattr__(name: str) -> Any:
+    if name == "glm_unpooled":
+        value = importlib.import_module(".glm_unpooled", __name__)
+        globals()[name] = value
+        return value
+    return _BASE_GETATTR(name)

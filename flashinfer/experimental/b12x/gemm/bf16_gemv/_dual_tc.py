@@ -15,13 +15,18 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    create_l2_evict_first_policy,
+    ld_global_evict_v4_u32,
+    ld_global_evict_v8_u32,
+    ld_global_nc_noalloc_evict_first_v4_u32,
+    ld_global_nc_noalloc_evict_first_v8_b32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
@@ -108,6 +113,7 @@ class DualBf16TCGemvKernel:
         use_pdl: bool = False,
         use_dsmem: bool = False,
         out_a_fp32: bool = False,
+        w_aligned32: bool = True,
     ):
         if k <= 0 or k % 64 != 0:
             raise ValueError(
@@ -127,6 +133,7 @@ class DualBf16TCGemvKernel:
         self.use_pdl = bool(use_pdl)
         self.use_dsmem = bool(use_dsmem)
         self.out_a_fp32 = bool(out_a_fp32)
+        self.w_aligned32 = bool(w_aligned32)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -202,6 +209,22 @@ class DualBf16TCGemvKernel:
                 use_pdl=self.use_pdl,
             )
 
+    @cute.jit
+    def _load_w8(self, ptr: Int64, policy: Uint64):
+        if cutlass.const_expr(self.use_pdl):
+            if cutlass.const_expr(self.w_aligned32):
+                return ld_global_evict_v8_u32(ptr)
+            w0, w1, w2, w3 = ld_global_evict_v4_u32(ptr)
+            w4, w5, w6, w7 = ld_global_evict_v4_u32(ptr + Int64(16))
+            return (w0, w1, w2, w3, w4, w5, w6, w7)
+        if cutlass.const_expr(self.w_aligned32):
+            return ld_global_nc_noalloc_evict_first_v8_b32(ptr)
+        w0, w1, w2, w3 = ld_global_nc_noalloc_evict_first_v4_u32(ptr, policy)
+        w4, w5, w6, w7 = ld_global_nc_noalloc_evict_first_v4_u32(
+            ptr + Int64(16), policy
+        )
+        return (w0, w1, w2, w3, w4, w5, w6, w7)
+
     @cute.kernel
     def kernel(
         self,
@@ -243,6 +266,11 @@ class DualBf16TCGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
+        w_policy = (
+            create_l2_evict_first_policy()
+            if cutlass.const_expr(not self.use_pdl and not self.w_aligned32)
+            else Uint64(0)
+        )
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         for step in cutlass.range_constexpr(self.chunks_per_warp):
@@ -250,18 +278,8 @@ class DualBf16TCGemvKernel:
             offset = Int64(chunk * 128 + quad * 32)
             pa = w_base + Int64(row_a) * w_stride * 2 + offset
             pb = w_base + Int64(row_b) * w_stride * 2 + offset
-            if cutlass.const_expr(self.use_pdl):
-                wa0, wa1, wa2, wa3 = ld_global_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = ld_global_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = ld_global_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = ld_global_v4_u32(pb + Int64(16))
-            else:
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-            wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-            wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+            wa = self._load_w8(pa, w_policy)
+            wb = self._load_w8(pb, w_policy)
             for mt in cutlass.range_constexpr(self.max_m_tiles):
                 token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                 px = x_base + Int64(token) * x_stride * 2 + offset
@@ -584,6 +602,9 @@ class DualBf16TCGemvKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+_DUAL_TC_KERNEL_VERSION = 7
+
+
 @program_cache
 def _compile_dual_tc_projection_cached(
     ordinal: int,
@@ -602,16 +623,6 @@ def _compile_dual_tc_projection_cached(
     out_a_fp32 = bool(out_a_fp32)
     oa_ctype = Float32 if out_a_fp32 else BFloat16
     oa_align = 4 if out_a_fp32 else 2
-    kernel = DualBf16TCGemvKernel(
-        n_a,
-        n_b,
-        k,
-        max_rows=max_m_tiles * 8,
-        split_k=split_k,
-        use_pdl=use_pdl,
-        use_dsmem=use_dsmem,
-        out_a_fp32=out_a_fp32,
-    )
     key = (
         max_m_tiles,
         int(split_k),
@@ -623,18 +634,30 @@ def _compile_dual_tc_projection_cached(
         out_a_fp32,
     )
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    fake_wa = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    fake_wb = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_wa_a16 = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_wb_a16 = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+    fake_wa_a32 = make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=32)
+    fake_wb_a32 = make_ptr(BFloat16, 32, cute.AddressSpace.gmem, assumed_align=32)
     fake_oa = make_ptr(oa_ctype, 16, cute.AddressSpace.gmem, assumed_align=oa_align)
     fake_ob = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4)
     fake_sc = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_fl = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
     with torch.cuda.device(ordinal):
-        raw = b12x_compile(
-            kernel,
+        raw_a16 = b12x_compile(
+            DualBf16TCGemvKernel(
+                n_a,
+                n_b,
+                k,
+                max_rows=max_m_tiles * 8,
+                split_k=split_k,
+                use_pdl=use_pdl,
+                use_dsmem=use_dsmem,
+                out_a_fp32=out_a_fp32,
+                w_aligned32=False,
+            ),
             fake_x,
-            fake_wa,
-            fake_wb,
+            fake_wa_a16,
+            fake_wb_a16,
             fake_oa,
             fake_ob,
             fake_sc,
@@ -647,7 +670,41 @@ def _compile_dual_tc_projection_cached(
             Int64(n_b),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.dual_tc_multirow", 6, key
+                "gemm.bf16_projection.dual_tc_multirow",
+                _DUAL_TC_KERNEL_VERSION,
+                (*key, False),
+            ),
+        )
+        raw_a32 = b12x_compile(
+            DualBf16TCGemvKernel(
+                n_a,
+                n_b,
+                k,
+                max_rows=max_m_tiles * 8,
+                split_k=split_k,
+                use_pdl=use_pdl,
+                use_dsmem=use_dsmem,
+                out_a_fp32=out_a_fp32,
+                w_aligned32=True,
+            ),
+            fake_x,
+            fake_wa_a32,
+            fake_wb_a32,
+            fake_oa,
+            fake_ob,
+            fake_sc,
+            fake_fl,
+            Int32(1),
+            Int64(k),
+            Int64(k),
+            Int64(k),
+            Int64(n_a),
+            Int64(n_b),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "gemm.bf16_projection.dual_tc_multirow",
+                _DUAL_TC_KERNEL_VERSION,
+                (*key, True),
             ),
         )
 
@@ -656,6 +713,16 @@ def _compile_dual_tc_projection_cached(
             raise ValueError(
                 "split_k > 1 without DSMEM requires scratch and flags buffers"
             )
+        wa_stride = int(w_a.stride(0))
+        wb_stride = int(w_b.stride(0))
+        use_a32 = (
+            (w_a.data_ptr() & 31) == 0
+            and (w_b.data_ptr() & 31) == 0
+            and (wa_stride & 15) == 0
+            and (wb_stride & 15) == 0
+        )
+        target = raw_a32 if use_a32 else raw_a16
+        w_align = 32 if use_a32 else 16
         sc_ptr = (
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
@@ -674,7 +741,7 @@ def _compile_dual_tc_projection_cached(
         )
         with torch.cuda.device(ordinal):
             run_compiled(
-                raw,
+                target,
                 (
                     make_ptr(
                         BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
@@ -683,13 +750,13 @@ def _compile_dual_tc_projection_cached(
                         BFloat16,
                         w_a.data_ptr(),
                         cute.AddressSpace.gmem,
-                        assumed_align=16,
+                        assumed_align=w_align,
                     ),
                     make_ptr(
                         BFloat16,
                         w_b.data_ptr(),
                         cute.AddressSpace.gmem,
-                        assumed_align=16,
+                        assumed_align=w_align,
                     ),
                     make_ptr(
                         oa_ctype,
@@ -707,8 +774,8 @@ def _compile_dual_tc_projection_cached(
                     fl_ptr,
                     Int32(x.shape[0]),
                     Int64(x.stride(0)),
-                    Int64(w_a.stride(0)),
-                    Int64(w_b.stride(0)),
+                    Int64(wa_stride),
+                    Int64(wb_stride),
                     Int64(out_a.stride(0)),
                     Int64(out_b.stride(0)),
                     current_cuda_stream(),
@@ -716,7 +783,7 @@ def _compile_dual_tc_projection_cached(
             )
 
     run.use_dsmem = use_dsmem
-    return attach_programs(run, raw)
+    return attach_programs(run, raw_a32, raw_a16)
 
 
 def _dual_tc_warps(k: int, split_k: int) -> int:

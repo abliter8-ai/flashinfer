@@ -113,6 +113,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="moe.decode",
+        contract_ref="b12x.decode._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="moe.ep_moe",
         contract_ref="b12x.moe.ep_moe._tuning:TUNING",
         variant="default",

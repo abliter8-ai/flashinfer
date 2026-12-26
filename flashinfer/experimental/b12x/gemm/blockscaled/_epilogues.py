@@ -27,6 +27,7 @@ from b12x._lib.quant.mxfp8_rows import (
 )
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import cuda_stream_to_int, get_active_sm_count
+from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x._lib.utils.dtypes import get_cutlass_dtype
 from b12x.preparation import (
     BackendConfig,
@@ -526,8 +527,16 @@ def prepare_tc_gemv_rope(
     head_dim: int,
     rope_dim: int = 64,
     flags: torch.Tensor | None = None,
+    rhs_prefetch_ready: bool | None = None,
 ) -> TcGemvRopeRunner | None:
-    """Compile a fused-RoPE MXFP8 TC-GEMV runner if ``plan`` selected ``tc_gemv``."""
+    """Compile a fused-RoPE MXFP8 TC-GEMV runner if ``plan`` selected ``tc_gemv``.
+
+    When ``rhs_prefetch_ready`` is ``None``, inherits ``plan.query.rhs_prefetch_ready``
+    (default ``False``). Set ``rhs_prefetch_ready=True`` only when RHS weights and
+    scales are ready before a dependent launch and remain unchanged until completion.
+    """
+    if rhs_prefetch_ready is not None and type(rhs_prefetch_ready) is not bool:
+        raise TypeError("RHS prefetch readiness must be a boolean or None")
     prepared = getattr(plan, "prepared", None) or getattr(plan, "_prepared", None)
     if prepared is None:
         return None
@@ -547,6 +556,13 @@ def prepare_tc_gemv_rope(
     head_dim, rope_dim = int(head_dim), int(rope_dim)
     if head_dim < 128 or (head_dim & (head_dim - 1)) != 0 or rope_dim != 64:
         return None
+    if rhs_prefetch_ready is None:
+        query_rhs = getattr(query, "rhs_prefetch_ready", False)
+        if type(query_rhs) is not bool:
+            raise TypeError("RHS prefetch readiness must be a boolean")
+        resolved_rhs_prefetch = query_rhs
+    else:
+        resolved_rhs_prefetch = rhs_prefetch_ready
     device = state.device
     if flags is not None and flags.device != device:
         raise ValueError("packed flags must reside on the prepared device")
@@ -561,6 +577,7 @@ def prepare_tc_gemv_rope(
         config.tile_n or 16,
         head_dim=head_dim,
         rope_dim=rope_dim,
+        rhs_prefetch_ready=resolved_rhs_prefetch,
         use_dsmem=config.tc_gemv_dsmem,
     )
     load_programs(runner)
@@ -708,6 +725,7 @@ def _resolve_swiglu_down_policy(
     sm_count: int,
     *,
     tactic: str = "cutedsl",
+    l2_cache_bytes: int | None = None,
 ):
     import cutlass
 
@@ -718,12 +736,20 @@ def _resolve_swiglu_down_policy(
         sm_count,
         is_mxfp8=True,
         expected_m=rows,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if tactic in _SWIGLU_DOWN_TACTIC_SPECS:
         tiler_mn, tile_k = _SWIGLU_DOWN_TACTIC_SPECS[tactic]
         default_plan = _dc_replace(default_plan, mma_tiler_mn=tiler_mn, swap_ab=False)
     else:
-        tile_k = _select_mxfp8_tile_k(rows, out_features, padded_k, rows, sm_count)
+        tile_k = _select_mxfp8_tile_k(
+            rows,
+            out_features,
+            padded_k,
+            rows,
+            sm_count,
+            l2_cache_bytes=l2_cache_bytes,
+        )
         if default_plan.mma_tiler_mn[0] != 128 and padded_k % 128 == 0:
             tile_k = 128
     _validate_mxfp8_bk64_plan(
@@ -747,6 +773,7 @@ def _resolve_swiglu_down_policy(
         expected_m=rows,
         generalize_mxfp8_split_k=prefill_mxfp8,
         allow_bf16_atomic_reduction=False,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if prefill_mxfp8 and policy.split_k_slices != 1:
         policy = _dc_replace(policy, split_k_slices=1)
@@ -790,9 +817,16 @@ def supports_swiglu_down_policy(
             sm_count = int(get_active_sm_count(device))
         else:
             sm_count = 170
+    l2_cache_bytes = (
+        get_l2_cache_size(device) if getattr(device, "type", None) == "cuda" else None
+    )
     try:
         _, _, policy = _resolve_swiglu_down_policy(
-            int(rows), int(out_features), int(padded_k), int(sm_count)
+            int(rows),
+            int(out_features),
+            int(padded_k),
+            int(sm_count),
+            l2_cache_bytes=l2_cache_bytes,
         )
     except ValueError:
         return False
@@ -1117,8 +1151,14 @@ def compile_swiglu_down(
     query = SwiGLUDownQuery(**dict(query_payload))
     ordinal = int(device_ordinal)
     sm_count = int(sm_count)
+    l2_cache_bytes = get_l2_cache_size(ordinal)
     default_plan, tile_k, policy = _resolve_swiglu_down_policy(
-        query.rows, query.out_features, query.padded_k, sm_count, tactic=tactic
+        query.rows,
+        query.out_features,
+        query.padded_k,
+        sm_count,
+        tactic=tactic,
+        l2_cache_bytes=l2_cache_bytes,
     )
     if policy.split_k_slices != 1:
         raise ValueError(
@@ -1171,6 +1211,9 @@ def compile_swiglu_down(
             "alpha_is_one": True,
             "device_ordinal": ordinal,
             "prefill_streamk": False if tactic in _SWIGLU_DOWN_DP_TACTICS else None,
+            "l2_cache_bytes": (
+                l2_cache_bytes if default_plan.mma_tiler_mn == (128, 256) else None
+            ),
         }
         if common["prefill_streamk"] is None and default_plan.mma_tiler_mn == (
             128,

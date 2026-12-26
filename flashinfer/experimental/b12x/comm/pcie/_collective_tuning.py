@@ -17,6 +17,7 @@ from b12x.preparation import (
 )
 from b12x.preparation._efficiency import capture_autotune_effort
 
+from ._oneshot_transports import _PAYLOAD_READY_TRANSPORTS
 from ._tuning import (
     PAIRWISE_THREADS,
     PAIRWISE_BLOCKS,
@@ -37,15 +38,6 @@ ISLAND_VARIANTS = {
     "island_allpush_rsag": (True, True, False, True),
 }
 
-_PAYLOAD_READY_TRANSPORTS = frozenset(
-    (
-        "remote_push_full",
-        "remote_push_rsag",
-        "tp8_island2_oneshot",
-        "tp8_island2_rsag",
-        "tp8_topo224_rsag",
-    )
-)
 _PLAIN_STAGED_TRANSPORTS = (
     frozenset(
         (

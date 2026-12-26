@@ -81,7 +81,10 @@ def _lower_query(query, device, constraints):
     if device is None:
         raise ValueError("dense preparation requires a device SM count")
     from b12x._lib.dense_gemm.preparation import _lower_dense_gemm
+    from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 
+    identity = getattr(device, "identity", None)
+    sm_source = identity if identity is not None else device
     lhs, rhs, out, alpha, options = _metadata_operands(query)
     return _lower_dense_gemm(
         lhs,
@@ -93,7 +96,8 @@ def _lower_query(query, device, constraints):
         expected_m=query.expected_m,
         allow_bf16_atomic_reduction=query.allow_bf16_atomic_reduction,
         strided_a=query.strided_a,
-        sm_count=query.sm_count if query.sm_count is not None else device.sm_count,
+        sm_count=query.sm_count if query.sm_count is not None else sm_source.sm_count,
+        l2_cache_bytes=resolve_l2_cache_bytes(device),
         **constraints,
     )
 
@@ -211,9 +215,9 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
     lowered = {}
 
     def lower(config, device):
-        key = (config, device.identity)
+        key = (config, device.identity, getattr(device, "l2_cache_size", None))
         if key not in lowered:
-            lowered[key] = _configured_lowering(query, config, device.identity)
+            lowered[key] = _configured_lowering(query, config, device)
         return lowered[key]
 
     def memory(config, device):

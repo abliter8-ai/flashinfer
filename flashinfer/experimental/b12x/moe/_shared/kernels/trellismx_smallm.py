@@ -647,9 +647,11 @@ def compile_smallm_programs(
         topk=top_k,
         bucket_tokens=False,
     )[2]
+    from b12x._lib.utils.device import get_active_sm_count
+
     with torch.cuda.device(device):
         props = torch.cuda.get_device_properties(device)
-        sms = int(props.multi_processor_count)
+        sms = int(get_active_sm_count(device))
         max_shared_mem = int(
             getattr(props, "shared_memory_per_block_optin", _DEFAULT_MAX_SHARED_MEM)
         )
@@ -934,13 +936,15 @@ class TrellisMxSmallM:
                 f"{_ARM_WEIGHT_LAYOUT} record; got weight_layout="
                 f"{weight_layout!r} is_gated={bool(prepared.is_gated)}"
             )
+        from b12x._lib.utils.device import get_active_sm_count
+
         layout = smallm_scratch_layout(
             hidden_size=hidden,
             intermediate_size=intermediate,
             num_experts=num_experts,
             top_k=top_k,
             max_tokens=max_tokens,
-            sms=int(torch.cuda.get_device_properties(device).multi_processor_count),
+            sms=int(get_active_sm_count(device)),
             weight_layout=weight_layout,
             is_gated=bool(prepared.is_gated),
         )

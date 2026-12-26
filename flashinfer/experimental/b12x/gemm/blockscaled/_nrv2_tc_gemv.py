@@ -21,12 +21,16 @@ Fine-grained G=16 scales stay packed in two 32-bit registers until each pair of
 quarter-chunks consumes them, and warp partials transpose through bank-conflict-free
 shared memory for parallel reduction and coalesced global BF16 stores.
 
+Multi-chunk K=256 loops software-pipeline seed and scale loads one K=256 step
+ahead of BF16 dequantization and Tensor-Core MMA to hide global memory latency.
 2D warp tiling (``warps_n = tile_n // 16`` x ``warps_k``) lets multiple N-warps
 share the same K=256 activation slice in L1 for multi-row decode (M > 8) while
 keeping per-warp accumulator register pressure constant.  When ``split_k > 1``,
 K=256 blocks are partitioned evenly across CTAs (supporting arbitrary K % 256 ==
-0, including non-power-of-two K such as 5376 = 21 x 256) and reduced inside the
-same launch via L2-coherent loads and an atomic arrival counter reset by the
+0, including non-power-of-two K such as 5376 = 21 x 256) and reduced either
+through SM120/SM121 Distributed Shared Memory (DSMEM) clusters
+(``cluster=(1, split_k, 1)``, zero scratch workspace and zero flag memset) or
+via L2-coherent global scratch loads and an atomic arrival counter reset by the
 last CTA before exit (CUDA-graph safe).
 """
 
@@ -42,10 +46,12 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_f32,
     ld_global_nc_v4_u32,
+    shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
@@ -53,7 +59,16 @@ from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
     cuda_stream_from_int_or_current,
     current_cuda_stream,
+    require_min_compute_sms,
     zero_u32_async,
+)
+from b12x._lib.utils.dsmem import (
+    SM120_DSMEM_CLUSTER_SIZES,
+    SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM,
+    estimate_dsmem_ctas_per_sm,
+    sm120_dsmem_auto_policy,
+    sm120_dsmem_cluster_feasible,
+    validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pointers import make_ptr
 
@@ -99,6 +114,27 @@ def effective_nrv2_tc_gemv_warps(padded_k: int, split_k: int, warps_k: int) -> i
     kb_total = int(padded_k) // 256
     max_chunks_per_split = (kb_total + int(split_k) - 1) // int(split_k)
     return max(1, min(int(warps_k), max_chunks_per_split))
+
+
+def nrv2_tc_gemv_dynamic_smem_bytes(
+    max_rows: int,
+    tile_n: int,
+    padded_k: int,
+    split_k: int,
+    warps_k: int,
+    *,
+    use_dsmem: bool = False,
+) -> int:
+    """Return dynamic shared-memory bytes required by ``NRV2MultiRowTCGemvKernel``."""
+    max_m_tiles = (int(max_rows) + 7) // 8
+    warps_n = int(tile_n) // 16
+    eff_warps_k = effective_nrv2_tc_gemv_warps(padded_k, split_k, warps_k)
+    tile_elems = max_m_tiles * 128
+    warp_stride = tile_elems + 1
+    raw_partials_bytes = warps_n * eff_warps_k * warp_stride * 4
+    if use_dsmem:
+        return align_up(raw_partials_bytes, 16) + warps_n * tile_elems * 4
+    return align_up(raw_partials_bytes + 4, 16)
 
 
 @dsl_user_op
@@ -607,6 +643,7 @@ class NRV2MultiRowTCGemvKernel:
         source_contiguous: bool = True,
         group_size: int = 128,
         has_global_scale: bool = False,
+        use_dsmem: bool = False,
     ):
         self.n = int(n)
         self.k = int(k)
@@ -617,6 +654,7 @@ class NRV2MultiRowTCGemvKernel:
         self.source_contiguous = bool(source_contiguous)
         self.group_size = int(group_size)
         self.has_global_scale = bool(has_global_scale)
+        self.use_dsmem = bool(use_dsmem)
         if self.group_size not in (16, 32, 64, 128):
             raise ValueError(
                 f"NRV2 TC-GEMV group_size={self.group_size} must be 16, 32, 64, or 128"
@@ -640,23 +678,56 @@ class NRV2MultiRowTCGemvKernel:
         self.warps = self.warps_n * self.warps_k
         if self.warps > 16:
             raise ValueError("NRV2 TC-GEMV supports at most 16 warps per CTA")
+        if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
+            raise ValueError(
+                f"NRV2 TC-GEMV DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
+            )
+        max_chunks_per_split = (self.kb_total + self.split_k - 1) // self.split_k
+        self.max_chunks_per_warp = (
+            max_chunks_per_split + self.warps_k - 1
+        ) // self.warps_k
+        self.pipeline_k256 = self.max_chunks_per_warp >= 4 and (
+            self.group_size in (16, 32) or self.max_m_tiles >= 2
+        )
         self.tile_elems = self.max_m_tiles * 128
         # Odd stride avoids 32-bank shared-memory conflicts during parallel warp reduction.
         self.warp_stride = self.tile_elems + 1
+        self.dynamic_smem_bytes = nrv2_tc_gemv_dynamic_smem_bytes(
+            self.max_m_tiles * 8,
+            self.tile_n,
+            self.k,
+            self.split_k,
+            self.warps_k,
+            use_dsmem=self.use_dsmem,
+        )
 
     def _shared_storage_cls(self):
         class SharedStorage:
             pass
 
-        SharedStorage.__annotations__ = {
-            "partials": cute.struct.Align[
-                cute.struct.MemRange[
-                    Float32, self.warps_n * self.warps_k * self.warp_stride
+        if self.use_dsmem:
+            SharedStorage.__annotations__ = {
+                "partials": cute.struct.Align[
+                    cute.struct.MemRange[
+                        Float32, self.warps_n * self.warps_k * self.warp_stride
+                    ],
+                    16,
                 ],
-                16,
-            ],
-            "last": cute.struct.Align[cute.struct.MemRange[Uint32, 1], 4],
-        }
+                "dsmem_partials": cute.struct.Align[
+                    cute.struct.MemRange[Float32, self.warps_n * self.tile_elems],
+                    16,
+                ],
+            }
+        else:
+            SharedStorage.__annotations__ = {
+                "partials": cute.struct.Align[
+                    cute.struct.MemRange[
+                        Float32, self.warps_n * self.warps_k * self.warp_stride
+                    ],
+                    16,
+                ],
+                "last": cute.struct.Align[cute.struct.MemRange[Uint32, 1], 4],
+            }
         return cute.struct(SharedStorage)
 
     @cute.jit
@@ -674,8 +745,7 @@ class NRV2MultiRowTCGemvKernel:
         stream: cuda.CUstream,
     ):
         n_tiles = (self.n + self.tile_n - 1) // self.tile_n
-        grid = (self.split_k, n_tiles, 1) if self.split_k > 1 else (n_tiles, 1, 1)
-        self.kernel(
+        launch_call = self.kernel(
             cute.make_tensor(x, cute.make_layout((Int64(1) << Int64(50),))),
             v_u8,
             s_u8,
@@ -685,11 +755,21 @@ class NRV2MultiRowTCGemvKernel:
             global_scale,
             rows,
             x_stride_elems,
-        ).launch(
-            grid=grid,
-            block=(self.warps * _LANES, 1, 1),
-            stream=stream,
         )
+        if cutlass.const_expr(self.use_dsmem):
+            launch_call.launch(
+                grid=(n_tiles, self.split_k, 1),
+                block=(self.warps * _LANES, 1, 1),
+                cluster=(1, self.split_k, 1),
+                stream=stream,
+            )
+        else:
+            grid = (self.split_k, n_tiles, 1) if self.split_k > 1 else (n_tiles, 1, 1)
+            launch_call.launch(
+                grid=grid,
+                block=(self.warps * _LANES, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def _issue_k256_chunk(
@@ -703,6 +783,7 @@ class NRV2MultiRowTCGemvKernel:
         policy: Uint64,
         kb: Int32,
     ):
+        kb = cutlass.min(kb, Int32(self.kb_total - 1))
         va_addr = va_0 + Int64(kb) * kb_v_stride
         sa_addr = sa_0 + Int64(kb) * kb_s_stride
         if cutlass.const_expr(self.group_size == 16):
@@ -830,7 +911,10 @@ class NRV2MultiRowTCGemvKernel:
     ):
         tid, _, _ = cute.arch.thread_idx()
         bx, by, _ = cute.arch.block_idx()
-        if cutlass.const_expr(self.split_k > 1):
+        if cutlass.const_expr(self.use_dsmem):
+            n_tile = Int32(bx)
+            k_split = Int32(by)
+        elif cutlass.const_expr(self.split_k > 1):
             k_split = Int32(bx)
             n_tile = Int32(by)
         else:
@@ -910,11 +994,15 @@ class NRV2MultiRowTCGemvKernel:
             for e in cutlass.range_constexpr(4):
                 acc[mt, e] = Float32(0.0)
 
-        if cutlass.const_expr(self.split_k == 1 and self.warps_k == self.kb_total):
+        if cutlass.const_expr(
+            self.kb_total % self.split_k == 0
+            and (self.kb_total // self.split_k) == self.warps_k
+        ):
+            kb_only = k_split * Int32(self.warps_k) + wk
             cur = self._issue_k256_chunk(
-                va_0, vb_0, sa_0, sb_0, kb_v_stride, kb_s_stride, policy, wk
+                va_0, vb_0, sa_0, sb_0, kb_v_stride, kb_s_stride, policy, kb_only
             )
-            self._compute_k256_chunk(acc, wk, *cur, x_row_ptrs)
+            self._compute_k256_chunk(acc, kb_only, *cur, x_row_ptrs)
         elif cutlass.const_expr(
             self.split_k == 1
             and self.group_size in (16, 32)
@@ -931,7 +1019,7 @@ class NRV2MultiRowTCGemvKernel:
             if cutlass.const_expr(rem_k > 0):
                 if wk < Int32(rem_k):
                     kb_tail = wk + Int32(full_steps * self.warps_k)
-                    cur = self._issue_k256_chunk(
+                    tail = self._issue_k256_chunk(
                         va_0,
                         vb_0,
                         sa_0,
@@ -941,7 +1029,7 @@ class NRV2MultiRowTCGemvKernel:
                         policy,
                         kb_tail,
                     )
-                    self._compute_k256_chunk(acc, kb_tail, *cur, x_row_ptrs)
+                    self._compute_k256_chunk(acc, kb_tail, *tail, x_row_ptrs)
         else:
             if cutlass.const_expr(self.split_k == 1):
                 start_kb = Int32(0)
@@ -952,12 +1040,67 @@ class NRV2MultiRowTCGemvKernel:
                 start_kb = k_split * base_c + cutlass.min(k_split, rem_c)
                 end_kb = start_kb + base_c + (Int32(1) if k_split < rem_c else Int32(0))
             kb = start_kb + wk
-            while kb < end_kb:
-                cur = self._issue_k256_chunk(
-                    va_0, vb_0, sa_0, sb_0, kb_v_stride, kb_s_stride, policy, kb
-                )
-                self._compute_k256_chunk(acc, kb, *cur, x_row_ptrs)
-                kb += Int32(self.warps_k)
+            if cutlass.const_expr(self.pipeline_k256):
+                if kb < end_kb:
+                    cur_buf = cute.make_rmem_tensor((10,), Uint32)
+                    c0 = self._issue_k256_chunk(
+                        va_0, vb_0, sa_0, sb_0, kb_v_stride, kb_s_stride, policy, kb
+                    )
+                    for ci in cutlass.range_constexpr(10):
+                        cur_buf[ci] = c0[ci]
+                    next_kb = kb + Int32(self.warps_k)
+                    while next_kb < end_kb:
+                        nxt = self._issue_k256_chunk(
+                            va_0,
+                            vb_0,
+                            sa_0,
+                            sb_0,
+                            kb_v_stride,
+                            kb_s_stride,
+                            policy,
+                            next_kb,
+                        )
+                        self._compute_k256_chunk(
+                            acc,
+                            kb,
+                            cur_buf[0],
+                            cur_buf[1],
+                            cur_buf[2],
+                            cur_buf[3],
+                            cur_buf[4],
+                            cur_buf[5],
+                            cur_buf[6],
+                            cur_buf[7],
+                            cur_buf[8],
+                            cur_buf[9],
+                            x_row_ptrs,
+                        )
+                        for ci in cutlass.range_constexpr(10):
+                            cur_buf[ci] = nxt[ci]
+                        kb = next_kb
+                        next_kb = kb + Int32(self.warps_k)
+                    self._compute_k256_chunk(
+                        acc,
+                        kb,
+                        cur_buf[0],
+                        cur_buf[1],
+                        cur_buf[2],
+                        cur_buf[3],
+                        cur_buf[4],
+                        cur_buf[5],
+                        cur_buf[6],
+                        cur_buf[7],
+                        cur_buf[8],
+                        cur_buf[9],
+                        x_row_ptrs,
+                    )
+            else:
+                while kb < end_kb:
+                    cur = self._issue_k256_chunk(
+                        va_0, vb_0, sa_0, sb_0, kb_v_stride, kb_s_stride, policy, kb
+                    )
+                    self._compute_k256_chunk(acc, kb, *cur, x_row_ptrs)
+                    kb += Int32(self.warps_k)
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
@@ -997,6 +1140,66 @@ class NRV2MultiRowTCGemvKernel:
                         BFloat16
                     )
                 elem = elem + Int32(self.warps_k * _LANES)
+        elif cutlass.const_expr(self.use_dsmem):
+            dsmem_partials = storage.dsmem_partials.get_tensor(
+                cute.make_layout((self.warps_n * self.tile_elems,))
+            )
+            elem4 = (wk * Int32(_LANES) + lane) * Int32(4)
+            while elem4 < Int32(self.tile_elems):
+                t0 = Float32(0.0)
+                t1 = Float32(0.0)
+                t2 = Float32(0.0)
+                t3 = Float32(0.0)
+                for wi in cutlass.range_constexpr(self.warps_k):
+                    bi = wn_smem_base + Int32(wi * self.warp_stride) + elem4
+                    t0 = t0 + partials[bi]
+                    t1 = t1 + partials[bi + Int32(1)]
+                    t2 = t2 + partials[bi + Int32(2)]
+                    t3 = t3 + partials[bi + Int32(3)]
+                dst = wn * Int32(self.tile_elems) + elem4
+                dsmem_partials[dst] = t0
+                dsmem_partials[dst + Int32(1)] = t1
+                dsmem_partials[dst + Int32(2)] = t2
+                dsmem_partials[dst + Int32(3)] = t3
+                elem4 = elem4 + Int32(self.warps_k * _LANES * 4)
+            cute.arch.sync_threads()
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if Int32(k_split) == Int32(0):
+                gs = (
+                    ld_global_f32(Int64(global_scale.toint()))
+                    if cutlass.const_expr(self.has_global_scale)
+                    else Float32(1.0)
+                )
+                dsm_base = shared_ptr_to_u32(storage.dsmem_partials.data_ptr())
+                elem4 = (wk * Int32(_LANES) + lane) * Int32(4)
+                while elem4 < Int32(self.tile_elems):
+                    lane_off = wn * Int32(self.tile_elems) + elem4
+                    dsm_off = dsm_base + lane_off * Int32(4)
+                    s0, s1, s2, s3 = ld_dsm_v4_f32(dsm_off, Int32(0))
+                    for sp in cutlass.range_constexpr(1, self.split_k):
+                        v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(sp))
+                        s0 = s0 + v0
+                        s1 = s1 + v1
+                        s2 = s2 + v2
+                        s3 = s3 + v3
+                    if cutlass.const_expr(self.has_global_scale):
+                        s0 = s0 * gs
+                        s1 = s1 * gs
+                        s2 = s2 * gs
+                        s3 = s3 * gs
+                    local_row = elem4 // Int32(16)
+                    local_col = elem4 % Int32(16)
+                    feature = first_n + local_col
+                    if feature < Int32(self.n) and local_row < rows:
+                        row_base = Int64(local_row) * Int64(self.n) + Int64(feature)
+                        out[row_base] = s0.to(BFloat16)
+                        out[row_base + Int64(1)] = s1.to(BFloat16)
+                        out[row_base + Int64(2)] = s2.to(BFloat16)
+                        out[row_base + Int64(3)] = s3.to(BFloat16)
+                    elem4 = elem4 + Int32(self.warps_k * _LANES * 4)
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
         else:
             tile_elems_cta = self.warps_n * self.tile_elems
             scratch_base = Int64(scratch.toint())
@@ -1065,7 +1268,7 @@ class NRV2MultiRowTCGemvKernel:
 
 
 @program_cache
-def compile_nrv2_tc_gemv(
+def _compile_nrv2_tc_gemv_cached(
     ordinal: int,
     n: int,
     k: int,
@@ -1076,12 +1279,40 @@ def compile_nrv2_tc_gemv(
     source_contiguous: bool = True,
     group_size: int = 128,
     has_global_scale: bool = False,
+    use_dsmem: bool = False,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     eff_warps_k = effective_nrv2_tc_gemv_warps(k, split_k, warps_k)
     src_contig = bool(source_contiguous)
     group_size = int(group_size)
     has_gs = bool(has_global_scale)
+    use_dsmem = bool(use_dsmem)
+    kernel_a32 = NRV2MultiRowTCGemvKernel(
+        n,
+        k,
+        max_m_tiles,
+        tile_n=tile_n,
+        split_k=split_k,
+        warps_k=eff_warps_k,
+        x_aligned32=True,
+        source_contiguous=src_contig,
+        group_size=group_size,
+        has_global_scale=has_gs,
+        use_dsmem=use_dsmem,
+    )
+    kernel_a16 = NRV2MultiRowTCGemvKernel(
+        n,
+        k,
+        max_m_tiles,
+        tile_n=tile_n,
+        split_k=split_k,
+        warps_k=eff_warps_k,
+        x_aligned32=False,
+        source_contiguous=src_contig,
+        group_size=group_size,
+        has_global_scale=has_gs,
+        use_dsmem=use_dsmem,
+    )
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1093,25 +1324,14 @@ def compile_nrv2_tc_gemv(
     )
     with torch.cuda.device(ordinal):
         raw_a32 = b12x_compile(
-            NRV2MultiRowTCGemvKernel(
-                n,
-                k,
-                max_m_tiles,
-                tile_n=tile_n,
-                split_k=split_k,
-                warps_k=eff_warps_k,
-                x_aligned32=True,
-                source_contiguous=src_contig,
-                group_size=group_size,
-                has_global_scale=has_gs,
-            ),
+            kernel_a32,
             *fake,
             Int32(1),
             Int64(k),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.blockscaled.nrv2_tc_gemv",
-                6,
+                7,
                 (
                     int(n),
                     int(k),
@@ -1123,29 +1343,19 @@ def compile_nrv2_tc_gemv(
                     src_contig,
                     group_size,
                     has_gs,
+                    use_dsmem,
                 ),
             ),
         )
         raw_a16 = b12x_compile(
-            NRV2MultiRowTCGemvKernel(
-                n,
-                k,
-                max_m_tiles,
-                tile_n=tile_n,
-                split_k=split_k,
-                warps_k=eff_warps_k,
-                x_aligned32=False,
-                source_contiguous=src_contig,
-                group_size=group_size,
-                has_global_scale=has_gs,
-            ),
+            kernel_a16,
             *fake,
             Int32(1),
             Int64(k),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.blockscaled.nrv2_tc_gemv",
-                6,
+                7,
                 (
                     int(n),
                     int(k),
@@ -1157,6 +1367,7 @@ def compile_nrv2_tc_gemv(
                     src_contig,
                     group_size,
                     has_gs,
+                    use_dsmem,
                 ),
             ),
         )
@@ -1170,20 +1381,29 @@ def compile_nrv2_tc_gemv(
     def run(
         source, values, scale_bytes, output, scratch, flags, stream, global_scale=None
     ):
+        if source.shape[0] == 0:
+            return
         cu_stream = cuda_stream_from_int_or_current(stream)
         if has_gs and global_scale is None:
             raise ValueError("NRV2 TC-GEMV requires a global_scale tensor")
-        if split_k > 1:
+        if use_dsmem:
+            require_min_compute_sms(
+                split_k,
+                device=ordinal,
+                stream=cu_stream,
+                owner="NRV2 TC-GEMV DSMEM cluster",
+            )
+        elif split_k > 1:
             if scratch is None:
                 raise ValueError(
-                    "split_k > 1 requires scratch and flags buffers "
+                    "split_k > 1 without DSMEM requires scratch and flags buffers "
                     "(or a combined workspace)"
                 )
             if flags is None:
                 scratch_u8 = scratch.view(-1).view(torch.uint8)
                 if scratch_u8.numel() < required_workspace:
                     raise ValueError(
-                        "split_k > 1 requires scratch and flags buffers "
+                        "split_k > 1 without DSMEM requires scratch and flags buffers "
                         f"(or a combined workspace of {required_workspace} bytes, got {scratch_u8.numel()})"
                     )
                 flags = scratch_u8[partials_bytes : partials_bytes + flags_bytes].view(
@@ -1194,14 +1414,14 @@ def compile_nrv2_tc_gemv(
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
             )
-            if scratch is not None
+            if (scratch is not None and not use_dsmem)
             else make_ptr(
                 Float32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
             )
         )
         fl_ptr = (
             make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
-            if flags is not None
+            if (flags is not None and not use_dsmem)
             else make_ptr(
                 Uint32, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
             )
@@ -1255,4 +1475,181 @@ def compile_nrv2_tc_gemv(
             ),
         )
 
+    run.use_dsmem = use_dsmem
+    run.dynamic_smem_bytes = kernel_a32.dynamic_smem_bytes
     return attach_programs(run, raw_a32, raw_a16)
+
+
+def prq_dsmem_single_wave_eligible(
+    *,
+    compute_capability: tuple[int, int] | None,
+    active_sm_count: int,
+    n: int,
+    k: int,
+    max_rows: int,
+    tile_n: int,
+    split_k: int,
+    warps_k: int,
+    base_regs: int,
+    smem_bytes: int,
+    allowed_split_k: tuple[int, ...] = (2, 4),
+    env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
+    env_override: bool | None = None,
+    global_env_override: bool | None = None,
+    smem_per_sm: int = 102400,
+    regs_per_sm: int = 65536,
+) -> bool:
+    """Device-free single-wave SM12x DSMEM eligibility predicate for PRQ2/PRQ3 TC-GEMV.
+
+    Compact PRQ CTAs sustain 4-10 CTAs/SM unclustered, whereas clustered launches
+    cap at ``SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM`` (2 CTAs/SM). Bounding DSMEM
+    candidates to a single hardware cluster wave on both SM120 and SM121 avoids
+    turning a 1-wave unclustered launch into a 2-wave clustered launch.
+    """
+    split_k = int(split_k)
+    if split_k not in allowed_split_k:
+        return False
+    tile_n = int(tile_n)
+    warps_n = max(1, tile_n // 16)
+    n_blocks = (int(n) + tile_n - 1) // tile_n
+    eff_warps_k = effective_nrv2_tc_gemv_warps(k, split_k, warps_k)
+    total_warps = warps_n * eff_warps_k
+    max_m_tiles = (int(max_rows) + 7) // 8
+    est_regs = int(base_regs) + 16 * max_m_tiles
+    if not sm120_dsmem_auto_policy(
+        compute_capability=compute_capability,
+        active_sm_count=active_sm_count,
+        physical_sm_count=active_sm_count,
+        n_blocks=n_blocks,
+        split_k=split_k,
+        warps=total_warps,
+        max_rows=max_rows,
+        n_tiles=warps_n,
+        estimated_regs_per_thread=est_regs,
+        max_rows_for_split4=None,
+        env_var=env_var,
+        env_override=env_override,
+        global_env_override=global_env_override,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
+    ):
+        return False
+    ctas_per_sm = estimate_dsmem_ctas_per_sm(
+        None,
+        threads_per_block=total_warps * _LANES,
+        smem_bytes=smem_bytes,
+        estimated_regs_per_thread=est_regs,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
+    )
+    if ctas_per_sm < 1:
+        return False
+    max_clusters_per_wave = (int(active_sm_count) // split_k) * min(
+        ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM
+    )
+    return n_blocks <= max_clusters_per_wave
+
+
+def nrv2_tc_gemv_dsmem_single_wave_eligible(
+    *,
+    compute_capability: tuple[int, int] | None,
+    active_sm_count: int,
+    n: int,
+    k: int,
+    max_rows: int,
+    tile_n: int,
+    split_k: int,
+    warps_k: int,
+    env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
+    env_override: bool | None = None,
+    global_env_override: bool | None = None,
+    smem_per_sm: int = 102400,
+    regs_per_sm: int = 65536,
+) -> bool:
+    """Device-free single-wave SM12x DSMEM eligibility predicate for NRV2 TC-GEMV."""
+    smem_bytes = nrv2_tc_gemv_dynamic_smem_bytes(
+        max_rows, tile_n, k, split_k, warps_k, use_dsmem=True
+    )
+    return prq_dsmem_single_wave_eligible(
+        compute_capability=compute_capability,
+        active_sm_count=active_sm_count,
+        n=n,
+        k=k,
+        max_rows=max_rows,
+        tile_n=tile_n,
+        split_k=split_k,
+        warps_k=warps_k,
+        base_regs=48,
+        smem_bytes=smem_bytes,
+        allowed_split_k=(2, 4),
+        env_var=env_var,
+        env_override=env_override,
+        global_env_override=global_env_override,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
+    )
+
+
+def compile_nrv2_tc_gemv(
+    ordinal: int,
+    n: int,
+    k: int,
+    max_rows: int,
+    tile_n: int,
+    split_k: int,
+    warps_k: int,
+    source_contiguous: bool = True,
+    group_size: int = 128,
+    has_global_scale: bool = False,
+    *,
+    use_dsmem: bool | None = False,
+):
+    """Compile NRV2 TC-GEMV; defaults to GMEM split-K unless ``use_dsmem=True`` is requested."""
+    resolved_dsmem = bool(use_dsmem)
+    if resolved_dsmem and not sm120_dsmem_cluster_feasible(ordinal, num_splits=split_k):
+        raise ValueError(
+            f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+        )
+    launcher = _compile_nrv2_tc_gemv_cached(
+        ordinal,
+        n,
+        k,
+        max_rows,
+        tile_n,
+        split_k,
+        warps_k,
+        source_contiguous,
+        group_size,
+        has_global_scale,
+        resolved_dsmem,
+    )
+    if resolved_dsmem:
+        eff_warps_k = effective_nrv2_tc_gemv_warps(k, split_k, warps_k)
+        warps_n = max(1, int(tile_n) // 16)
+        n_blocks = (int(n) + int(tile_n) - 1) // int(tile_n)
+        dynamic_smem = getattr(
+            launcher,
+            "dynamic_smem_bytes",
+            nrv2_tc_gemv_dynamic_smem_bytes(
+                max_rows, tile_n, k, split_k, warps_k, use_dsmem=True
+            ),
+        )
+        if not validate_launcher_dsmem_cluster(
+            launcher,
+            grid_x=n_blocks,
+            cluster_size=split_k,
+            threads_per_block=warps_n * eff_warps_k * _LANES,
+            dynamic_smem_bytes=dynamic_smem,
+            require_single_wave=False,
+            ordinal=ordinal,
+        ):
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
+                f"Compiled NRV2MultiRowTCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
+            )
+    return launcher
+
+
+compile_nrv2_tc_gemv.cache_clear = _compile_nrv2_tc_gemv_cached.cache_clear
+compile_nrv2_tc_gemv.cache_info = _compile_nrv2_tc_gemv_cached.cache_info

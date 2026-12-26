@@ -214,7 +214,7 @@ def _compile_w4a16_small_m_direct(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_facts(
             "moe.w4a16.small_m_direct",
-            3,
+            4,
             ("m", int(m)),
             ("hidden_size", int(hidden_size)),
             ("intermediate_size", int(intermediate_size)),

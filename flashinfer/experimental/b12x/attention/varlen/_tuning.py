@@ -92,11 +92,6 @@ def _clamp_default_to_accum_budget(
     return 64, 16
 
 
-# GB10 (SM121) has 48 SMs; a tile_m=64 launch with at most 48 CTAs executes in
-# one wave without spilling into a second wave.
-_SM121_SINGLE_WAVE_CTAS = 48
-
-
 def _is_sm121_device(device: DeviceIdentity | None) -> bool:
     return device is not None and device.compute_capability == (12, 1)
 
@@ -112,27 +107,28 @@ def _is_sm121_aligned_causal_dims(query: VarlenAttentionQuery) -> bool:
 
 def _default_config(
     query: VarlenAttentionQuery,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> VarlenAttentionConfig:
     if query.block_sparse and query.block_tile_m:
         return VarlenAttentionConfig(
             tile_m=query.block_tile_m, tile_n=query.block_tile_n
         )
-    is_sm121 = _is_sm121_device(_device)
+    is_sm121 = _is_sm121_device(device)
     is_sm121_flash = is_sm121 and not query.block_sparse and query.math_mode == "flash"
-    # On SM121 (GB10, 48 SMs), a causal flash query whose tile_m=64 grid fits
-    # inside a single 48-SM wave either eliminates >= 64 padded Q rows
-    # (max_seqlen_q <= 64) or doubles active SM parallelism without adding a
-    # second wave (cta_128 <= 24), while halving causal diagonal waste.
+    # On SM121, a causal flash query whose tile_m=64 grid fits inside a single
+    # wave of active SMs either eliminates >= 64 padded Q rows (max_seqlen_q <= 64)
+    # or doubles active SM parallelism without adding a second wave, while
+    # halving causal diagonal waste.
     sm121_single_wave_causal = (
         is_sm121_flash
+        and device is not None
         and query.causal
         and _is_sm121_aligned_causal_dims(query)
         and query.batch_size > 0
         and query.q_heads > 0
         and query.max_seqlen_q > 0
         and query.batch_size * query.q_heads * ((query.max_seqlen_q + 63) // 64)
-        <= _SM121_SINGLE_WAVE_CTAS
+        <= device.sm_count
     )
     if query.q_head_dim <= 64:
         if sm121_single_wave_causal:
@@ -289,6 +285,8 @@ def _tuning_parameters(
             values={"tile_m": (query.block_tile_m,), "tile_n": (query.block_tile_n,)},
             autotune_effort=query.autotune_effort,
         )
+    # ContiguousAttentionForwardKernel.can_implement and __call__ bound shared
+    # memory to SM120 capacity; keep parameter-space bounds aligned with it.
     capacity = utils.get_smem_capacity_in_bytes("sm_120")
     q_width = (query.q_head_dim + 15) // 16 * 16
     v_width = (query.v_head_dim + 15) // 16 * 16

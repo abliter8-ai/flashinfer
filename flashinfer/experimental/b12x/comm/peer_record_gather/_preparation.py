@@ -92,7 +92,6 @@ class _State:
     device: torch.device
     launcher: object
     word_mode: int = 0
-    grid: int = 0
     tile: int = 8
 
     def run(self, peer_bases, owners, slots, counts, out):
@@ -102,8 +101,12 @@ class _State:
         q = self.query
         with torch.cuda.device(self.device):
             if self.word_mode == 1:
+                from b12x._lib.utils.device import get_active_sm_count
+
                 words = q.record_bytes // 4
-                self.launcher[(self.grid, 1, 1)](
+                waves = int(get_active_sm_count(self.device))
+                grid = min(triton.cdiv(q.rows * q.topk, self.tile), 4 * waves)
+                self.launcher[(grid, 1, 1)](
                     peer_bases.view(torch.int64),
                     owners,
                     slots,
@@ -163,8 +166,10 @@ def compile_gather(payload, ordinal):
         if q.record_bytes % 4 == 0 and q.record_bytes <= 4096:
             words = q.record_bytes // 4
             tile = 8
+            from b12x._lib.utils.device import get_active_sm_count
+
             total = q.rows * q.topk
-            waves = torch.cuda.get_device_properties(device).multi_processor_count
+            waves = int(get_active_sm_count(device))
             grid = min(triton.cdiv(total, tile), 4 * waves)
             launcher = _gather_records_words.warmup(
                 torch.int64,
@@ -182,7 +187,7 @@ def compile_gather(payload, ordinal):
                 grid=(grid,),
                 num_warps=4,
             )
-            return attach_programs(_State(q, device, launcher, 1, grid, tile), launcher)
+            return attach_programs(_State(q, device, launcher, 1, tile), launcher)
         if q.record_bytes % 4 == 0:
             words = q.record_bytes // 4
             chunk = 4096
@@ -201,9 +206,7 @@ def compile_gather(payload, ordinal):
                 grid=(q.rows * q.topk, splits, 1),
                 num_warps=8,
             )
-            return attach_programs(
-                _State(q, device, launcher, 2, q.rows * q.topk, chunk), launcher
-            )
+            return attach_programs(_State(q, device, launcher, 2, chunk), launcher)
         launcher = _gather_records.warmup(
             torch.int64,
             torch.int32,

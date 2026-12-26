@@ -143,7 +143,7 @@ def _reference_attention(
 
 
 def _prepare(decl, device):
-    with PreparationSession(device=device) as session:
+    with PreparationSession(device=device, autotune=False) as session:
         session.prepare(
             (
                 decl.request(
@@ -964,7 +964,7 @@ def test_paged_nvfp4_caller_owned_placeholders_zero_seqlen_and_nan_tail(mode):
                 caller_owned_placeholders=True,
             )
         )
-    with PreparationSession(device=device) as session:
+    with PreparationSession(device=device, autotune=False) as session:
         session.prepare(
             (
                 writer.request(
@@ -2014,8 +2014,12 @@ def test_paged_nvfp4_sm121_default_stages_cpu():
         assert default_config(plain_query, sm120).num_stages == 4
         assert default_config(plain_query, None).num_stages == 4
 
+        off_query = _replace(plain_query, autotune_effort="off")
+        off_eligible = TUNING.eligible_plan(off_query, sm121)
+        assert [c.num_stages for _, c in off_eligible.candidates] == [3]
+
         default_eligible = TUNING.eligible_plan(plain_query, sm121)
-        assert [c.num_stages for _, c in default_eligible.candidates] == [3]
+        assert [c.num_stages for _, c in default_eligible.candidates] == [2, 3, 4]
 
         audit_query = _replace(plain_query, autotune_effort="audit")
         audit_eligible = TUNING.eligible_plan(audit_query, sm121)
@@ -2024,8 +2028,12 @@ def test_paged_nvfp4_sm121_default_stages_cpu():
         rel_query = _replace(plain_query, has_factored_relative_bias=True)
         assert default_config(rel_query, sm121).num_stages == 4
         assert default_config(rel_query, sm120).num_stages == 4
+        rel_off_eligible = TUNING.eligible_plan(
+            _replace(rel_query, autotune_effort="off"), sm121
+        )
+        assert [c.num_stages for _, c in rel_off_eligible.candidates] == [4]
         rel_eligible = TUNING.eligible_plan(rel_query, sm121)
-        assert [c.num_stages for _, c in rel_eligible.candidates] == [4]
+        assert [c.num_stages for _, c in rel_eligible.candidates] == [2, 3, 4]
 
 
 @pytest.mark.parametrize("has_sinks", [False, True])
@@ -2275,17 +2283,18 @@ def test_paged_nvfp4_sm121_d256_split_relbias_default_stages_cpu():
             assert cfg_other in [cfg for _, cfg in TUNING.choices(q, dev)]
 
         # Contract invariants across all autotune efforts.
+        all_pairs = [(stages, split) for stages in (2, 3, 4) for split in (False, True)]
         for effort, expected in (
-            ("off", [3]),
-            ("default", [3]),
-            ("audit", [2, 3, 4]),
+            ("off", [(3, True)]),
+            ("default", all_pairs),
+            ("audit", all_pairs),
         ):
             eq = _replace(q, autotune_effort=effort)
             cfg_eq = default_config(eq, sm121)
             TUNING.validate_config(eq, cfg_eq, sm121)
             assert cfg_eq in [cfg for _, cfg in TUNING.choices(eq, sm121)]
             elig = TUNING.eligible_plan(eq, sm121)
-            assert [c.num_stages for _, c in elig.candidates] == expected
+            assert [(c.num_stages, c.split_kv) for _, c in elig.candidates] == expected
 
     # Guarded exclusions on SM121 that must remain at 4 stages:
     # 1. D=256 split-KV factored relative bias with row-layout sinks AND sliding window.
@@ -2550,3 +2559,240 @@ def test_paged_nvfp4_sm121_d256_split_relbias_default_matches_4stage_and_referen
         (out_default.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
     ).item()
     assert rel_l2 < 4e-2, f"unexpected rel_l2={rel_l2}"
+
+
+def test_paged_nvfp4_tunable_stages_and_split_kv_parity_and_cuda_graph(tmp_path):
+    """Materialized (num_stages in (3, 4), split_kv in (False, True)) pairs match FP32 reference under frozen replay and autotune."""
+    from b12x.attention.paged_nvfp4._tuning import TUNING
+    from b12x.preparation import FrozenMapping, autotune_effort
+
+    from ..conftest import require_b12x
+
+    device = require_b12x()
+    torch.manual_seed(20261221)
+
+    hq, hkv, d, page_size = 12, 2, 128, 128
+    ctx, qlen = 1024, 256
+    tot = ctx + qlen
+    num_pages = (tot + page_size - 1) // page_size
+
+    writer = _prepare_kv_writer(hkv, d, page_size, device)
+    k_cache = torch.empty(
+        (num_pages, page_size, hkv, d // 2), dtype=torch.uint8, device=device
+    )
+    v_cache = torch.empty(
+        (num_pages, page_size, hkv, d // 2), dtype=torch.uint8, device=device
+    )
+    k_scales = torch.empty(
+        (num_pages, page_size, hkv, d // 16),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    v_scales = torch.empty(
+        (num_pages, page_size, hkv, d // 16),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    k_raw = (torch.randn(tot, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    v_raw = (torch.randn(tot, hkv, d, device=device) * 0.5).to(torch.bfloat16)
+    slots = torch.arange(tot, dtype=torch.int64, device=device)
+    paged_kv_write.run(
+        writer,
+        key=k_raw,
+        value=v_raw,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        slot_mapping=slots,
+    )
+
+    q = (torch.randn(qlen, hq, d, device=device) * 0.5).to(torch.bfloat16)
+    page_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
+    cache_seqlens = torch.tensor([tot], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, qlen], dtype=torch.int32, device=device)
+    sinks = torch.randn((qlen, hq), dtype=torch.float32, device=device) * 0.5
+    rel_factors = (torch.randn((qlen, hq, 16), device=device) * 0.1).to(torch.bfloat16)
+    rel_proj = (torch.randn((tot, 16), device=device) * 0.1).to(torch.bfloat16)
+
+    caps = paged_nvfp4.Caps(
+        device=device,
+        kv_format="nvfp4_4o6k",
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=d,
+        head_dim_vo=d,
+        page_size=page_size,
+        max_batch=1,
+        max_q_per_req=qlen,
+        window_left=-1,
+        has_sinks=True,
+        sink_layout="row",
+        has_factored_relative_bias=True,
+    )
+
+    pairs = [(3, False), (3, True), (4, False), (4, True)]
+    outputs: dict[tuple[int, bool], torch.Tensor] = {}
+
+    with PreparationSession(device=device, autotune=False, compile_workers=0) as sess:
+        base_plan = paged_nvfp4.plan(caps)
+        plans = {
+            (stages, split): paged_nvfp4.plan(
+                caps,
+                override=TUNING.lower(
+                    base_plan.query,
+                    sess.device.identity,
+                    FrozenMapping({"num_stages": stages, "split_kv": split}),
+                ),
+            )
+            for stages, split in pairs
+        }
+        sess.prepare(
+            tuple(
+                plan.request(
+                    name=f"s{stages}_split{int(split)}",
+                    prepare_call=lambda _s: PreparedCall(run=lambda: None),
+                )
+                for (stages, split), plan in plans.items()
+            )
+        )
+        sess.freeze()
+
+        for (stages, split), plan in plans.items():
+            assert plan.selection.config.num_stages == stages
+            assert plan.selection.config.split_kv is split
+            scratch = _alloc_scratch(plan, device)
+            assert len(scratch) == (2 if split else 0)
+            out = torch.full_like(q, float("nan"))
+            binding = paged_nvfp4.bind(
+                plan,
+                q=q,
+                k_cache=k_cache,
+                k_scales=k_scales,
+                v_cache=v_cache,
+                v_scales=v_scales,
+                output=out,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                attention_sink_bias=sinks,
+                relative_bias_factors=rel_factors,
+                relative_bias_projection=rel_proj,
+                scratch=scratch,
+            )
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                paged_nvfp4.run(binding)
+            out.fill_(float("nan"))
+            for buf in scratch:
+                buf.fill_(0x7F)
+            graph.replay()
+            torch.cuda.synchronize()
+            graph.reset()
+            assert torch.isfinite(out).all()
+            outputs[(stages, split)] = out
+
+    k_deq = _dequant_nvfp4_block16(k_cache, k_scales)
+    v_deq = _dequant_nvfp4_block16(v_cache, v_scales)
+    ref = _reference_attention(
+        q,
+        k_deq,
+        v_deq,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        sinks=sinks,
+        rel_factors=rel_factors,
+        rel_proj=rel_proj,
+    )
+    ref_norm = ref.float().norm().clamp_min(1e-6)
+    for key, out in outputs.items():
+        rel_l2 = ((out.float() - ref.float()).norm() / ref_norm).item()
+        assert rel_l2 < 4e-2, f"{key} rel_l2={rel_l2}"
+
+    torch.testing.assert_close(outputs[(3, False)], outputs[(4, False)], rtol=0, atol=0)
+    torch.testing.assert_close(outputs[(3, True)], outputs[(4, True)], rtol=0, atol=0)
+    split_delta = (
+        (outputs[(3, True)].float() - outputs[(3, False)].float()).norm() / ref_norm
+    ).item()
+    split_cos = torch.nn.functional.cosine_similarity(
+        outputs[(3, True)].float().flatten(),
+        outputs[(3, False)].float().flatten(),
+        dim=0,
+    ).item()
+    assert split_delta < 4e-2, f"split vs non-split rel_l2={split_delta}"
+    assert split_cos > 0.9990, f"split vs non-split cos={split_cos}"
+
+    # Verify live default-effort autotuning races > 1 candidate and matches reference.
+    with autotune_effort("default"):
+        tuned_plan = paged_nvfp4.plan(caps)
+
+    def _bench_call(state):
+        sc = [
+            torch.empty(sp.nbytes, dtype=torch.uint8, device=sp.device)
+            for sp in state.scratch_specs()
+        ]
+        out_tmp = torch.empty_like(q)
+        binding = state.bind(
+            plan=tuned_plan,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_tmp,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            attention_sink_bias=sinks,
+            relative_bias_factors=rel_factors,
+            relative_bias_projection=rel_proj,
+            scratch=sc,
+        )
+        return PreparedCall(
+            run=lambda b=binding: state.run(b),
+            output=out_tmp,
+            produce=lambda o=out_tmp: o.zero_(),
+            owners=(out_tmp, *sc),
+        )
+
+    with PreparationSession(
+        device=device, autotune=True, compile_workers=0, cache_dir=tmp_path
+    ) as sess:
+        eligible = TUNING.eligible_plan(tuned_plan.query, sess.device.identity)
+        assert len(eligible.candidates) == 6
+        sess.prepare(
+            (
+                tuned_plan.request(
+                    name="paged_nvfp4_autotune",
+                    prepare_call=_bench_call,
+                    benchmark_call=_bench_call,
+                ),
+            )
+        )
+        assert tuned_plan.selection.config in [cfg for _, cfg in eligible.candidates]
+        sess.freeze()
+        out_tuned = torch.full_like(q, float("nan"))
+        sc_tuned = _alloc_scratch(tuned_plan, device)
+        b_tuned = paged_nvfp4.bind(
+            tuned_plan,
+            q=q,
+            k_cache=k_cache,
+            k_scales=k_scales,
+            v_cache=v_cache,
+            v_scales=v_scales,
+            output=out_tuned,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            attention_sink_bias=sinks,
+            relative_bias_factors=rel_factors,
+            relative_bias_projection=rel_proj,
+            scratch=sc_tuned,
+        )
+        paged_nvfp4.run(b_tuned)
+        torch.cuda.synchronize()
+
+    assert torch.isfinite(out_tuned).all()
+    tuned_rel_l2 = ((out_tuned.float() - ref.float()).norm() / ref_norm).item()
+    assert tuned_rel_l2 < 4e-2, f"autotuned rel_l2={tuned_rel_l2}"

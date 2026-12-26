@@ -34,15 +34,21 @@ from b12x._lib.utils.pointers import make_ptr
 from ._weight import (
     BF12_CHUNK_BYTES,
     BF12_CHUNK_K,
+    BF12_MAX_STATIC_SMEM_BYTES,
+    BF12_MAX_WARPS_PER_CTA,
+    BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP,
     BF12_TILE_N,
     BF12CSRWeight,
     MAX_SINGLE_LAUNCH_M,
+    effective_schedule,
     pack_exp_lut_u32,
+    schedule_smem_bytes,
     select_schedule,
+    stage1_reduction_groups,
     validate_weight_geometry,
 )
 
-_MAX_WARPS_PER_CTA = 32
+_MAX_WARPS_PER_CTA = BF12_MAX_WARPS_PER_CTA
 _SUPPORTED_OUTPUT_DTYPES = {
     "bfloat16": (torch.bfloat16, BFloat16, 2),
     "float32": (torch.float32, Float32, 4),
@@ -118,7 +124,7 @@ def _ld_global_nc_bf16_as_f32(ptr: Int64, *, loc=None, ip=None) -> Float32:
             "{ .reg .u16 h; .reg .u32 t; ld.global.nc.u16 h, [$1]; "
             "cvt.u32.u16 t, h; shl.b32 t, t, 16; mov.b32 $0, t; }",
             "=f,l",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -135,7 +141,7 @@ def _ld_global_nc_i32(ptr: Int64, *, loc=None, ip=None) -> Int32:
             [Int64(ptr).ir_value(loc=loc, ip=ip)],
             "ld.global.nc.s32 $0, [$1];",
             "=r,l",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -277,7 +283,9 @@ class BF12CSRGemvKernel:
     - ``warps_per_n`` warps split ``K`` per 16-row ``N``-tile (``warps_per_n == 1``
       skips shared-memory reduction).
     - ``n_groups`` 16-row ``N``-tiles per CTA share L1 activation loads across warps.
-    - Warp 0 accumulates FP32 CSR outliers once before shared-memory warp reduction.
+    - All ``warps_per_n`` warps in each tile group stride across CSR outlier lists
+      in FP32 before a bank-conflict-free one-stage (``warps_per_n <= 4``) or
+      two-stage (``warps_per_n > 4``) shared-memory reduction.
     - When ``const_lut`` is provided, the 16-byte exponent LUT is folded into
       immediate ``prmt.b32`` operands; when ``const_lut`` is ``None``, the LUT is
       read from four runtime ``Uint32`` kernel arguments.
@@ -307,7 +315,17 @@ class BF12CSRGemvKernel:
         self.warps_per_n = min(warps_per_n, self.chunks)
         self.n_groups = n_groups
         self.total_warps = self.warps_per_n * self.n_groups
-        self.smem_m_tiles = min(smem_m_tiles, self.max_m_tiles)
+        self.smem_m_tiles = (
+            1 if self.warps_per_n == 1 else min(smem_m_tiles, self.max_m_tiles)
+        )
+        smem_bytes = schedule_smem_bytes(
+            self.max_rows, self.k, self.warps_per_n, self.n_groups, self.smem_m_tiles
+        )
+        if smem_bytes > BF12_MAX_STATIC_SMEM_BYTES:
+            raise ValueError(
+                f"schedule {(warps_per_n, n_groups, smem_m_tiles)!r} requires "
+                f"{smem_bytes} bytes of static SMEM, exceeding {BF12_MAX_STATIC_SMEM_BYTES}"
+            )
         self.const_lut = (
             None if const_lut is None else tuple(int(v) & 0xFFFFFFFF for v in const_lut)
         )
@@ -321,9 +339,15 @@ class BF12CSRGemvKernel:
             if self.warps_per_n > 1
             else 1
         )
-        SharedStorage.__annotations__ = {
+        annotations: dict[str, object] = {
             "partials": cute.struct.Align[cute.struct.MemRange[Float32, sz], 16],
         }
+        if self.warps_per_n > 1 and stage1_reduction_groups(self.warps_per_n) > 1:
+            rp_sz = self.n_groups * BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP
+            annotations["row_ptrs"] = cute.struct.Align[
+                cute.struct.MemRange[Int32, rp_sz], 16
+            ]
+        SharedStorage.__annotations__ = annotations
         return cute.struct(SharedStorage)
 
     @cute.jit
@@ -463,80 +487,108 @@ class BF12CSRGemvKernel:
                     acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = d0, d1, d2, d3
             chunk += Int32(self.warps_per_n)
 
-        # Accumulate CSR outliers once in warp 0 before warp reduction.
+        # CSR outlier accumulation and epilogue writeback / SMEM reduction.
+        # - warps_per_n <= 4 (direct writeback or 1-stage SMEM): all warps_per_n
+        #   warps stride directly over csr_row_ptr/csr_col_val once before reduction.
+        # - warps_per_n > 4 (2-stage SMEM): warp 0 lanes 0..16 load the 17 row_ptr
+        #   boundaries per N-tile once into SMEM before Sync 1 (eliminating redundant
+        #   global row_ptr loads across up to 32 warps); Stage-1 warps 0..G-1 then
+        #   stride CSR outliers in parallel using the SMEM-cached boundaries.
         f_lo = first + group
         f_hi = first + group + Int32(8)
-        if (
-            warp == Int32(0)
-            and valid_tile
-            and csr_nnz > Int32(0)
-            and quad * Int32(2) < rows
-        ):
-            s_lo = cutlass.max(
-                Int32(0),
-                cutlass.min(
-                    _ld_global_nc_i32(row_ptr_base + Int64(f_lo) * Int64(4)),
-                    csr_nnz,
-                ),
-            )
-            e_lo = cutlass.max(
-                s_lo,
-                cutlass.min(
-                    _ld_global_nc_i32(row_ptr_base + Int64(f_lo + Int32(1)) * Int64(4)),
-                    csr_nnz,
-                ),
-            )
-            idx = s_lo
-            while idx < e_lo:
-                entry = ld_global_nc_u32(col_val_base + Int64(idx) * Int64(4))
-                col = Int64(entry & Uint32(0xFFFF))
-                if col < Int64(self.k):
-                    val = _u32_high_bf16_to_f32(entry)
-                    for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        r0 = Int32(mt * 8) + quad * Int32(2)
-                        r1 = r0 + Int32(1)
-                        if r0 < rows:
-                            acc[mt, 0] = acc[mt, 0] + val * _ld_global_nc_bf16_as_f32(
-                                x_base + Int64(r0) * x_stride_bytes + col * Int64(2)
-                            )
-                        if r1 < rows:
-                            acc[mt, 1] = acc[mt, 1] + val * _ld_global_nc_bf16_as_f32(
-                                x_base + Int64(r1) * x_stride_bytes + col * Int64(2)
-                            )
-                idx += Int32(1)
+        stage1_groups = stage1_reduction_groups(self.warps_per_n)
 
-            s_hi = cutlass.max(
-                Int32(0),
-                cutlass.min(
-                    _ld_global_nc_i32(row_ptr_base + Int64(f_hi) * Int64(4)),
-                    csr_nnz,
-                ),
-            )
-            e_hi = cutlass.max(
-                s_hi,
-                cutlass.min(
-                    _ld_global_nc_i32(row_ptr_base + Int64(f_hi + Int32(1)) * Int64(4)),
-                    csr_nnz,
-                ),
-            )
-            idx2 = s_hi
-            while idx2 < e_hi:
-                entry = ld_global_nc_u32(col_val_base + Int64(idx2) * Int64(4))
-                col = Int64(entry & Uint32(0xFFFF))
-                if col < Int64(self.k):
-                    val = _u32_high_bf16_to_f32(entry)
-                    for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        r0 = Int32(mt * 8) + quad * Int32(2)
-                        r1 = r0 + Int32(1)
-                        if r0 < rows:
-                            acc[mt, 2] = acc[mt, 2] + val * _ld_global_nc_bf16_as_f32(
-                                x_base + Int64(r0) * x_stride_bytes + col * Int64(2)
-                            )
-                        if r1 < rows:
-                            acc[mt, 3] = acc[mt, 3] + val * _ld_global_nc_bf16_as_f32(
-                                x_base + Int64(r1) * x_stride_bytes + col * Int64(2)
-                            )
-                idx2 += Int32(1)
+        if cutlass.const_expr(stage1_groups == 1):
+            if valid_tile and csr_nnz > Int32(0) and quad * Int32(2) < rows:
+                s_lo = cutlass.max(
+                    Int32(0),
+                    cutlass.min(
+                        _ld_global_nc_i32(row_ptr_base + Int64(f_lo) * Int64(4)),
+                        csr_nnz,
+                    ),
+                )
+                e_lo = cutlass.max(
+                    s_lo,
+                    cutlass.min(
+                        _ld_global_nc_i32(
+                            row_ptr_base + Int64(f_lo + Int32(1)) * Int64(4)
+                        ),
+                        csr_nnz,
+                    ),
+                )
+                if s_lo < e_lo:
+                    idx = Int64(s_lo) + Int64(warp)
+                    end_lo = Int64(e_lo)
+                    while idx < end_lo:
+                        entry = ld_global_nc_u32(col_val_base + idx * Int64(4))
+                        col = Int64(entry & Uint32(0xFFFF))
+                        if col < Int64(self.k):
+                            val = _u32_high_bf16_to_f32(entry)
+                            for mt in cutlass.range_constexpr(self.max_m_tiles):
+                                r0 = Int32(mt * 8) + quad * Int32(2)
+                                r1 = r0 + Int32(1)
+                                if r0 < rows:
+                                    acc[mt, 0] = acc[
+                                        mt, 0
+                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                        x_base
+                                        + Int64(r0) * x_stride_bytes
+                                        + col * Int64(2)
+                                    )
+                                if r1 < rows:
+                                    acc[mt, 1] = acc[
+                                        mt, 1
+                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                        x_base
+                                        + Int64(r1) * x_stride_bytes
+                                        + col * Int64(2)
+                                    )
+                        idx += Int64(self.warps_per_n)
+
+                s_hi = cutlass.max(
+                    Int32(0),
+                    cutlass.min(
+                        _ld_global_nc_i32(row_ptr_base + Int64(f_hi) * Int64(4)),
+                        csr_nnz,
+                    ),
+                )
+                e_hi = cutlass.max(
+                    s_hi,
+                    cutlass.min(
+                        _ld_global_nc_i32(
+                            row_ptr_base + Int64(f_hi + Int32(1)) * Int64(4)
+                        ),
+                        csr_nnz,
+                    ),
+                )
+                if s_hi < e_hi:
+                    idx2 = Int64(s_hi) + Int64(warp)
+                    end_hi = Int64(e_hi)
+                    while idx2 < end_hi:
+                        entry = ld_global_nc_u32(col_val_base + idx2 * Int64(4))
+                        col = Int64(entry & Uint32(0xFFFF))
+                        if col < Int64(self.k):
+                            val = _u32_high_bf16_to_f32(entry)
+                            for mt in cutlass.range_constexpr(self.max_m_tiles):
+                                r0 = Int32(mt * 8) + quad * Int32(2)
+                                r1 = r0 + Int32(1)
+                                if r0 < rows:
+                                    acc[mt, 2] = acc[
+                                        mt, 2
+                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                        x_base
+                                        + Int64(r0) * x_stride_bytes
+                                        + col * Int64(2)
+                                    )
+                                if r1 < rows:
+                                    acc[mt, 3] = acc[
+                                        mt, 3
+                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                        x_base
+                                        + Int64(r1) * x_stride_bytes
+                                        + col * Int64(2)
+                                    )
+                        idx2 += Int64(self.warps_per_n)
 
         if cutlass.const_expr(self.warps_per_n == 1):
             if valid_tile:
@@ -566,54 +618,293 @@ class BF12CSRGemvKernel:
                     (self.n_groups * self.warps_per_n * 32 * 4 * self.smem_m_tiles,)
                 )
             )
-            ng_stride = self.warps_per_n * 32 * 4 * self.smem_m_tiles
+            # SoA layout across (ng, lm, warp, e, lane) keeps lane l on bank l
+            # (zero SMEM bank conflicts across all 32 lanes).
+            lm_stride = self.warps_per_n * 128
+            ng_stride = self.smem_m_tiles * lm_stride
             num_passes = (self.max_m_tiles + self.smem_m_tiles - 1) // self.smem_m_tiles
+
+            if cutlass.const_expr(stage1_groups > 1):
+                row_ptrs = storage.row_ptrs.get_tensor(
+                    cute.make_layout(
+                        (self.n_groups * BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP,)
+                    )
+                )
+                if (
+                    warp == Int32(0)
+                    and lane < Int32(BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP)
+                    and valid_tile
+                    and csr_nnz > Int32(0)
+                ):
+                    row_ptrs[ng * Int32(BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP) + lane] = (
+                        cutlass.max(
+                            Int32(0),
+                            cutlass.min(
+                                _ld_global_nc_i32(
+                                    row_ptr_base + Int64(first + lane) * Int64(4)
+                                ),
+                                csr_nnz,
+                            ),
+                        )
+                    )
+
             for p_idx in cutlass.range_constexpr(num_passes):
                 mt_start = p_idx * self.smem_m_tiles
-                for lm in cutlass.range_constexpr(self.smem_m_tiles):
-                    mt = mt_start + lm
-                    if cutlass.const_expr(mt < self.max_m_tiles):
-                        base = (
-                            ng * Int32(ng_stride)
-                            + ((lm * self.warps_per_n + warp) * 32 + lane) * 4
-                        )
-                        for e in cutlass.range_constexpr(4):
-                            partials[base + e] = acc[mt, e]
-                cute.arch.sync_threads()
-
-                for lm in cutlass.range_constexpr(self.smem_m_tiles):
-                    mt = mt_start + lm
-                    if cutlass.const_expr(mt < self.max_m_tiles):
-                        if warp == Int32(lm % self.warps_per_n) and valid_tile:
-                            t0 = Float32(0.0)
-                            t1 = Float32(0.0)
-                            t2 = Float32(0.0)
-                            t3 = Float32(0.0)
-                            for w in cutlass.range_constexpr(self.warps_per_n):
-                                pbase = (
+                if cutlass.const_expr(stage1_groups == 1):
+                    # Single-stage reduction for warps_per_n <= 4 (1 barrier).
+                    for lm in cutlass.range_constexpr(self.smem_m_tiles):
+                        mt = mt_start + lm
+                        if cutlass.const_expr(mt < self.max_m_tiles):
+                            owner = lm % self.warps_per_n
+                            if warp != Int32(owner):
+                                base = (
                                     ng * Int32(ng_stride)
-                                    + ((lm * self.warps_per_n + w) * 32 + lane) * 4
+                                    + Int32(lm * lm_stride)
+                                    + warp * Int32(128)
+                                    + lane
                                 )
-                                t0 = t0 + partials[pbase + 0]
-                                t1 = t1 + partials[pbase + 1]
-                                t2 = t2 + partials[pbase + 2]
-                                t3 = t3 + partials[pbase + 3]
-                            r0 = Int32(mt * 8) + quad * Int32(2)
-                            r1 = r0 + Int32(1)
-                            if r0 < rows:
-                                output[Int64(r0) * output_stride + Int64(f_lo)] = t0.to(
-                                    result_dtype
+                                for e in cutlass.range_constexpr(4):
+                                    partials[base + Int32(e * 32)] = acc[mt, e]
+                    cute.arch.sync_threads()
+
+                    for lm in cutlass.range_constexpr(self.smem_m_tiles):
+                        mt = mt_start + lm
+                        if cutlass.const_expr(mt < self.max_m_tiles):
+                            owner = lm % self.warps_per_n
+                            if warp == Int32(owner) and valid_tile:
+                                t0 = acc[mt, 0]
+                                t1 = acc[mt, 1]
+                                t2 = acc[mt, 2]
+                                t3 = acc[mt, 3]
+                                for sw in cutlass.range_constexpr(self.warps_per_n):
+                                    if cutlass.const_expr(sw != owner):
+                                        pbase = (
+                                            ng * Int32(ng_stride)
+                                            + Int32(lm * lm_stride + sw * 128)
+                                            + lane
+                                        )
+                                        t0 = t0 + partials[pbase + Int32(0)]
+                                        t1 = t1 + partials[pbase + Int32(32)]
+                                        t2 = t2 + partials[pbase + Int32(64)]
+                                        t3 = t3 + partials[pbase + Int32(96)]
+                                r0 = Int32(mt * 8) + quad * Int32(2)
+                                r1 = r0 + Int32(1)
+                                if r0 < rows:
+                                    output[Int64(r0) * output_stride + Int64(f_lo)] = (
+                                        t0.to(result_dtype)
+                                    )
+                                    output[Int64(r0) * output_stride + Int64(f_hi)] = (
+                                        t2.to(result_dtype)
+                                    )
+                                if r1 < rows:
+                                    output[Int64(r1) * output_stride + Int64(f_lo)] = (
+                                        t1.to(result_dtype)
+                                    )
+                                    output[Int64(r1) * output_stride + Int64(f_hi)] = (
+                                        t3.to(result_dtype)
+                                    )
+                else:
+                    # Two-stage parallel reduction for warps_per_n > 4 (2 barriers):
+                    # Stage 1 folds warp slots [stage1_groups, warps_per_n) and
+                    # Stage-1-distributed CSR outliers into warps [0, stage1_groups);
+                    # Stage 2 folds [0, stage1_groups) into owner.
+                    # Stage 1 reads only partials slots >= stage1_groups and writes
+                    # only slots < stage1_groups, so no intermediate WAR barrier is needed.
+                    if warp >= Int32(stage1_groups):
+                        for lm in cutlass.range_constexpr(self.smem_m_tiles):
+                            mt = mt_start + lm
+                            if cutlass.const_expr(mt < self.max_m_tiles):
+                                base = (
+                                    ng * Int32(ng_stride)
+                                    + Int32(lm * lm_stride)
+                                    + warp * Int32(128)
+                                    + lane
                                 )
-                                output[Int64(r0) * output_stride + Int64(f_hi)] = t2.to(
-                                    result_dtype
-                                )
-                            if r1 < rows:
-                                output[Int64(r1) * output_stride + Int64(f_lo)] = t1.to(
-                                    result_dtype
-                                )
-                                output[Int64(r1) * output_stride + Int64(f_hi)] = t3.to(
-                                    result_dtype
-                                )
+                                for e in cutlass.range_constexpr(4):
+                                    partials[base + Int32(e * 32)] = acc[mt, e]
+                    cute.arch.sync_threads()
+
+                    max_steps = (self.warps_per_n - 1) // stage1_groups
+                    if warp < Int32(stage1_groups):
+                        if (
+                            valid_tile
+                            and csr_nnz > Int32(0)
+                            and Int32(mt_start * 8) + quad * Int32(2) < rows
+                        ):
+                            rp_base = ng * Int32(BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP)
+                            s_lo = row_ptrs[rp_base + group]
+                            e_lo = cutlass.max(
+                                s_lo, row_ptrs[rp_base + group + Int32(1)]
+                            )
+                            if s_lo < e_lo:
+                                idx = Int64(s_lo) + Int64(warp)
+                                end_lo = Int64(e_lo)
+                                while idx < end_lo:
+                                    entry = ld_global_nc_u32(
+                                        col_val_base + idx * Int64(4)
+                                    )
+                                    col = Int64(entry & Uint32(0xFFFF))
+                                    if col < Int64(self.k):
+                                        val = _u32_high_bf16_to_f32(entry)
+                                        for lm in cutlass.range_constexpr(
+                                            self.smem_m_tiles
+                                        ):
+                                            mt = mt_start + lm
+                                            if cutlass.const_expr(
+                                                mt < self.max_m_tiles
+                                            ):
+                                                r0 = Int32(mt * 8) + quad * Int32(2)
+                                                r1 = r0 + Int32(1)
+                                                if r0 < rows:
+                                                    acc[mt, 0] = acc[
+                                                        mt, 0
+                                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                                        x_base
+                                                        + Int64(r0) * x_stride_bytes
+                                                        + col * Int64(2)
+                                                    )
+                                                if r1 < rows:
+                                                    acc[mt, 1] = acc[
+                                                        mt, 1
+                                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                                        x_base
+                                                        + Int64(r1) * x_stride_bytes
+                                                        + col * Int64(2)
+                                                    )
+                                    idx += Int64(stage1_groups)
+
+                            s_hi = row_ptrs[rp_base + group + Int32(8)]
+                            e_hi = cutlass.max(
+                                s_hi, row_ptrs[rp_base + group + Int32(9)]
+                            )
+                            if s_hi < e_hi:
+                                idx2 = Int64(s_hi) + Int64(warp)
+                                end_hi = Int64(e_hi)
+                                while idx2 < end_hi:
+                                    entry = ld_global_nc_u32(
+                                        col_val_base + idx2 * Int64(4)
+                                    )
+                                    col = Int64(entry & Uint32(0xFFFF))
+                                    if col < Int64(self.k):
+                                        val = _u32_high_bf16_to_f32(entry)
+                                        for lm in cutlass.range_constexpr(
+                                            self.smem_m_tiles
+                                        ):
+                                            mt = mt_start + lm
+                                            if cutlass.const_expr(
+                                                mt < self.max_m_tiles
+                                            ):
+                                                r0 = Int32(mt * 8) + quad * Int32(2)
+                                                r1 = r0 + Int32(1)
+                                                if r0 < rows:
+                                                    acc[mt, 2] = acc[
+                                                        mt, 2
+                                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                                        x_base
+                                                        + Int64(r0) * x_stride_bytes
+                                                        + col * Int64(2)
+                                                    )
+                                                if r1 < rows:
+                                                    acc[mt, 3] = acc[
+                                                        mt, 3
+                                                    ] + val * _ld_global_nc_bf16_as_f32(
+                                                        x_base
+                                                        + Int64(r1) * x_stride_bytes
+                                                        + col * Int64(2)
+                                                    )
+                                    idx2 += Int64(stage1_groups)
+
+                        for lm in cutlass.range_constexpr(self.smem_m_tiles):
+                            mt = mt_start + lm
+                            if cutlass.const_expr(mt < self.max_m_tiles):
+                                s0 = acc[mt, 0]
+                                s1 = acc[mt, 1]
+                                s2 = acc[mt, 2]
+                                s3 = acc[mt, 3]
+                                for step in cutlass.range_constexpr(1, max_steps + 1):
+                                    src_w = warp + Int32(step * stage1_groups)
+                                    if cutlass.const_expr(
+                                        step < max_steps
+                                        or self.warps_per_n % stage1_groups == 0
+                                    ):
+                                        pbase = (
+                                            ng * Int32(ng_stride)
+                                            + Int32(lm * lm_stride)
+                                            + src_w * Int32(128)
+                                            + lane
+                                        )
+                                        s0 = s0 + partials[pbase + Int32(0)]
+                                        s1 = s1 + partials[pbase + Int32(32)]
+                                        s2 = s2 + partials[pbase + Int32(64)]
+                                        s3 = s3 + partials[pbase + Int32(96)]
+                                    else:
+                                        if src_w < Int32(self.warps_per_n):
+                                            pbase = (
+                                                ng * Int32(ng_stride)
+                                                + Int32(lm * lm_stride)
+                                                + src_w * Int32(128)
+                                                + lane
+                                            )
+                                            s0 = s0 + partials[pbase + Int32(0)]
+                                            s1 = s1 + partials[pbase + Int32(32)]
+                                            s2 = s2 + partials[pbase + Int32(64)]
+                                            s3 = s3 + partials[pbase + Int32(96)]
+                                owner = lm % stage1_groups
+                                if warp == Int32(owner):
+                                    acc[mt, 0] = s0
+                                    acc[mt, 1] = s1
+                                    acc[mt, 2] = s2
+                                    acc[mt, 3] = s3
+                                else:
+                                    wbase = (
+                                        ng * Int32(ng_stride)
+                                        + Int32(lm * lm_stride)
+                                        + warp * Int32(128)
+                                        + lane
+                                    )
+                                    partials[wbase + Int32(0)] = s0
+                                    partials[wbase + Int32(32)] = s1
+                                    partials[wbase + Int32(64)] = s2
+                                    partials[wbase + Int32(96)] = s3
+                    cute.arch.sync_threads()
+
+                    for lm in cutlass.range_constexpr(self.smem_m_tiles):
+                        mt = mt_start + lm
+                        if cutlass.const_expr(mt < self.max_m_tiles):
+                            owner = lm % stage1_groups
+                            if warp == Int32(owner) and valid_tile:
+                                t0 = acc[mt, 0]
+                                t1 = acc[mt, 1]
+                                t2 = acc[mt, 2]
+                                t3 = acc[mt, 3]
+                                for sw in cutlass.range_constexpr(stage1_groups):
+                                    if cutlass.const_expr(sw != owner):
+                                        pbase = (
+                                            ng * Int32(ng_stride)
+                                            + Int32(lm * lm_stride + sw * 128)
+                                            + lane
+                                        )
+                                        t0 = t0 + partials[pbase + Int32(0)]
+                                        t1 = t1 + partials[pbase + Int32(32)]
+                                        t2 = t2 + partials[pbase + Int32(64)]
+                                        t3 = t3 + partials[pbase + Int32(96)]
+                                r0 = Int32(mt * 8) + quad * Int32(2)
+                                r1 = r0 + Int32(1)
+                                if r0 < rows:
+                                    output[Int64(r0) * output_stride + Int64(f_lo)] = (
+                                        t0.to(result_dtype)
+                                    )
+                                    output[Int64(r0) * output_stride + Int64(f_hi)] = (
+                                        t2.to(result_dtype)
+                                    )
+                                if r1 < rows:
+                                    output[Int64(r1) * output_stride + Int64(f_lo)] = (
+                                        t1.to(result_dtype)
+                                    )
+                                    output[Int64(r1) * output_stride + Int64(f_hi)] = (
+                                        t3.to(result_dtype)
+                                    )
+
                 if cutlass.const_expr(p_idx + 1 < num_passes):
                     cute.arch.sync_threads()
 
@@ -674,7 +965,7 @@ def _compile_bf12_csr_gemv_cached(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.bf12_csr_gemv",
-                3,
+                4,
                 (
                     int(n),
                     int(k),
@@ -828,6 +1119,15 @@ def compile_bf12_csr_gemv(
         if schedule is None
         else validate_schedule(schedule)
     )
+    eff_wpn, eff_ng, eff_smt = effective_schedule(
+        capped_rows, k, warps_per_n, n_groups, smem_m_tiles
+    )
+    smem_bytes = schedule_smem_bytes(capped_rows, k, eff_wpn, eff_ng, eff_smt)
+    if smem_bytes > BF12_MAX_STATIC_SMEM_BYTES:
+        raise ValueError(
+            f"schedule {(warps_per_n, n_groups, smem_m_tiles)!r} requires "
+            f"{smem_bytes} bytes of static SMEM, exceeding {BF12_MAX_STATIC_SMEM_BYTES}"
+        )
     if device is None:
         ordinal = torch.cuda.current_device()
     elif isinstance(device, int):
@@ -843,9 +1143,9 @@ def compile_bf12_csr_gemv(
         k,
         max_m_tiles,
         dtype_name,
-        warps_per_n,
-        n_groups,
-        smem_m_tiles,
+        eff_wpn,
+        eff_ng,
+        eff_smt,
         const_lut,
     )
 

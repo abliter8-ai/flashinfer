@@ -61,9 +61,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             rate.symbol_bits not in (2, 3, 4, 5)
             and rate != TrellisRateDescriptor.pair25()
         ):
-            raise ValueError(
-                "coupled P8 FC2 supports K2, K3, K4, K5 or p25 streams"
-            )
+            raise ValueError("coupled P8 FC2 supports K2, K3, K4, K5 or p25 streams")
         super().__init__(
             scale_sandwich=True,
             full_coupled=True,
@@ -72,7 +70,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         )
         if (self.tile_m, self.tile_n, self.source_tile_m) != (32, 128, 32):
             raise ValueError("coupled P8 prefill FC2 requires exact M32/N128")
-        # 3 stages at K4 occupy 38,784 B (<= 48 KiB at 2 CTAs/SM = 376 CTAs),
+        # 3 stages at K4 occupy 38,784 B (<= 48 KiB at 2 CTAs/SM),
         # enabling 3-stage single-barrier cp.async across all four expert rates.
         self.shared_bytes = max(
             self.shared_bytes,
@@ -104,8 +102,11 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        """Extend the 16-argument parent launch ABI with scale_component."""
+        """Launch persistent M32/N128 FC2 at 2 CTAs per active cluster."""
 
+        sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
         self.kernel(
             intermediate_u32,
             down_rp,
@@ -125,7 +126,7 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
             intermediate_tiles,
             packed_output_tiles,
         ).launch(
-            grid=(1, 1, 376),
+            grid=(1, 1, sm_budget * Int32(2)),
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=2,
             preferred_smem_carveout=100,

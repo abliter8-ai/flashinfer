@@ -613,3 +613,325 @@ def test_tp3_twoshot_capacity_capped_at_4mib(monkeypatch):
         single_channel=True,
     )
     assert seen == {"max_rows": (4 << 20) // 16, "row_elems": 8}
+
+
+def _make_cpu_oneshot_channel(
+    world_size: int,
+    *,
+    include_tagged_storage: bool,
+    sentinel_supported: bool = True,
+    capacity: int = 16384,
+) -> oneshot.PCIeOneshotAllReduce:
+    policy = oneshot._transport_policy_contract(
+        include_tagged_storage=include_tagged_storage
+    )
+    shards = oneshot._eager_storage_shards(
+        world_size, policy, sentinel=sentinel_supported
+    )
+    slab_bytes = shards * capacity
+
+    class _CpuOneshotBackend(oneshot._CuTeOneshotBackend):
+        @staticmethod
+        def _device_index(device: torch.device) -> int:
+            return 0 if device.index is None else int(device.index)
+
+        def init_custom_ar(self, signal_ptrs, rank_data, rank):
+            state = oneshot._CuTeOneshotState(
+                rank=rank,
+                world_size=len(signal_ptrs),
+                signal_ptrs=tuple(int(ptr) for ptr in signal_ptrs),
+                rank_data=rank_data,
+                signal_table_address=0,
+                next_table_offset=128,
+                registered_tables={},
+            )
+            self._states[1] = state
+            return 1
+
+    backend = _CpuOneshotBackend()
+    ptrs0 = tuple(0x100000 * (r + 1) for r in range(world_size))
+    ptrs1 = tuple(p + slab_bytes for p in ptrs0)
+    channel = object.__new__(oneshot.PCIeOneshotAllReduce)
+    channel._initialize_prepared_state(
+        rank=0,
+        world_size=world_size,
+        device=torch.device("cpu"),
+        signal_ptrs=tuple(100 + r for r in range(world_size)),
+        eager_buffer_ptrs0=ptrs0,
+        eager_buffer_ptrs1=ptrs1,
+        eager_buffer_bytes=capacity,
+        transport_policy=policy,
+        owned_buffers=(
+            oneshot._OwnedSharedBuffer(
+                local_ptr=ptrs0[0],
+                peer_ptrs=ptrs0,
+                remote_ptrs=ptrs0[1:],
+                nbytes=2 * slab_bytes,
+            ),
+        ),
+        exchange_group=None,
+        ipc=None,
+        max_size=capacity,
+        rank_data_bytes=1024,
+        ext_module=backend,
+        stream_affine=False,
+        sentinel_supported=sentinel_supported,
+    )
+    assert channel._initialize_native_runtime() is None
+    return channel
+
+
+def test_pcie_allreduce_forwards_and_validates_include_tagged_storage(monkeypatch):
+    captured = []
+    runtime = SimpleNamespace(
+        rank=0,
+        world_size=3,
+        max_size=8 << 20,
+        device=torch.device("cpu"),
+        include_tagged_storage=False,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: 3)
+    monkeypatch.setattr(
+        dispatch.PCIeOneshotAllReducePool,
+        "from_exchange_group",
+        lambda **kwargs: (captured.append(kwargs), runtime)[1],
+    )
+    monkeypatch.setattr(
+        dispatch.PCIeAllReduce, "_maybe_island_rs", lambda **kwargs: None
+    )
+    monkeypatch.setattr(dispatch, "_bf16_twoshot_supported", lambda **kwargs: False)
+
+    ar = dispatch.PCIeAllReduce.from_process_group(
+        process_group=object(),
+        device="cpu",
+        max_size=8 << 20,
+        single_channel=True,
+        include_tagged_storage=False,
+    )
+    assert ar.include_tagged_storage is False
+    assert captured[-1]["include_tagged_storage"] is False
+
+    # Oneshot worlds defer validation into PCIeOneshotAllReducePool.from_exchange_group
+    # so invalid single-rank input aborts collectively instead of deadlocking peers.
+    dispatch.PCIeAllReduce.from_exchange_group(
+        exchange_group=object(),
+        device="cpu",
+        max_size=8 << 20,
+        single_channel=True,
+        include_tagged_storage=0,  # type: ignore[arg-type]
+    )
+    assert captured[-1]["include_tagged_storage"] == 0
+
+    # Hierarchical wrapper never reports tagged storage even if a stub runtime sets it.
+    hier = dispatch.PCIeAllReduce(
+        SimpleNamespace(
+            rank=0,
+            world_size=12,
+            device=torch.device("cpu"),
+            include_tagged_storage=True,
+        ),
+        "hierarchical",
+    )
+    assert hier.include_tagged_storage is False
+
+    # Hierarchical worlds still reject non-bool values immediately with TypeError.
+    monkeypatch.setattr(dispatch.dist, "get_world_size", lambda group: 12)
+    with pytest.raises(TypeError, match="include_tagged_storage"):
+        dispatch.PCIeAllReduce.from_exchange_group(
+            exchange_group=object(),
+            device="cpu",
+            max_size=8 << 20,
+            include_tagged_storage=0,  # type: ignore[arg-type]
+        )
+
+
+def test_recommended_max_bytes_honors_include_tagged_storage(monkeypatch):
+    monkeypatch.delenv("B12X_PCIE_ALLREDUCE_ALGORITHM", raising=False)
+    monkeypatch.setenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH", "1")
+    assert (
+        dispatch.recommended_max_bytes(2, default=65536, include_tagged_storage=False)
+        == 65536
+    )
+    assert (
+        dispatch.recommended_max_bytes(2, default=65536, include_tagged_storage=None)
+        == dispatch.TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_BYTES
+    )
+
+    monkeypatch.setenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH", "0")
+    assert (
+        dispatch.recommended_max_bytes(2, default=65536, include_tagged_storage=True)
+        == dispatch.TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_BYTES
+    )
+    assert (
+        dispatch.recommended_max_bytes(2, default=65536, include_tagged_storage=None)
+        == 65536
+    )
+
+    with pytest.raises(TypeError, match="include_tagged_storage"):
+        dispatch.recommended_max_bytes(2, include_tagged_storage="no")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("world", (2, 3, 4, 6, 8, 10))
+def test_plan_excludes_tagged_alternatives_when_tagged_storage_disabled(
+    monkeypatch, world
+):
+    for env_name in (
+        "B12X_PCIE_ONESHOT_PUSH",
+        "B12X_PCIE_TP2_REMOTE_PUSH",
+        "B12X_PCIE_TP2_PLAIN_REMOTE_PUSH",
+        "B12X_PCIE_TP4_REMOTE_PUSH",
+        "B12X_PCIE_TP8_OWNER_REDUCE",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    channel = _make_cpu_oneshot_channel(
+        world, include_tagged_storage=False, sentinel_supported=True
+    )
+    pool = oneshot.PCIeOneshotAllReducePool(
+        rank=0,
+        world_size=world,
+        device=torch.device("cpu"),
+        eager_buffer_bytes=16384,
+        max_size=16384,
+        single_channel=True,
+        include_tagged_storage=False,
+        channel_factory=lambda _stream_key: channel,
+    )
+    manager = dispatch.PCIeAllReduce(pool, "oneshot")
+
+    with pool.capture():
+        plan = manager.plan(torch.empty((4, 32), dtype=torch.bfloat16))
+    expected = {"pull", "remote_push_full", "remote_push_rsag"}
+    if world == 8:
+        expected |= {"tp8_island2_oneshot", "tp8_island2_rsag", "tp8_topo224_rsag"}
+    assert set(plan.query.alternatives) == expected
+    assert not (
+        {
+            "remote_push_ll",
+            "remote_push_simple",
+            "tp2_remote_push",
+            "tp2_remote_push_simple",
+        }
+        & set(plan.query.alternatives)
+    )
+
+
+def test_oneshot_preparation_plan_and_run_prepared_plain_fail_closed(monkeypatch):
+    from dataclasses import replace
+
+    from b12x.comm.pcie import _oneshot_preparation
+    from b12x.preparation import FrozenMapping
+
+    for env_name in (
+        "B12X_PCIE_ONESHOT_PUSH",
+        "B12X_PCIE_TP2_REMOTE_PUSH",
+        "B12X_PCIE_TP2_PLAIN_REMOTE_PUSH",
+        "B12X_PCIE_TP4_REMOTE_PUSH",
+        "B12X_PCIE_TP8_OWNER_REDUCE",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    inp = torch.empty((4, 32), dtype=torch.bfloat16)
+    out = torch.empty_like(inp)
+
+    # Channel without tagged storage (sentinel_supported=True -> payload-ready ok).
+    ch_no_tagged = _make_cpu_oneshot_channel(
+        3, include_tagged_storage=False, sentinel_supported=True
+    )
+    base_query = _oneshot_preparation.query_from_runtime(
+        ch_no_tagged,
+        surface="OneshotAllReduce.all_reduce",
+        call={"inp": inp},
+    )
+    # Valid pull & payload-ready plans succeed.
+    assert _oneshot_preparation.plan(base_query, runtime=ch_no_tagged) is not None
+    pr_query = replace(
+        base_query,
+        call=FrozenMapping({**base_query.call, "transport": "remote_push_full"}),
+    )
+    assert _oneshot_preparation.plan(pr_query, runtime=ch_no_tagged) is not None
+
+    # Forged tagged queries fail closed in plan() AND _run_prepared_plain().
+    state_no_tagged = ch_no_tagged._ext._state(ch_no_tagged._ptr)
+    state_no_tagged.plain_graph_plans[
+        ch_no_tagged._ext._plain_graph_plan_key(inp, has_live_rows=False)
+    ] = ch_no_tagged._ext._plain_graph_plan(state_no_tagged, inp)
+    dummy_launchers = {
+        (False, 0): lambda *a, **k: None,
+        (True, 0): lambda *a, **k: None,
+    }
+    assert state_no_tagged.eager_slot == 0
+    for forged_call, pattern in (
+        (
+            {"transport": "remote_push_ll", "remote_push_region_packs": 0},
+            "include_tagged_storage",
+        ),
+        (
+            {"transport": "remote_push_ll", "remote_push_region_packs": 1024},
+            "include_tagged_storage",
+        ),
+        (
+            {"transport": "remote_push_simple", "remote_push_region_packs": 1024},
+            "include_tagged_storage",
+        ),
+        (
+            {"transport": "tp2_remote_push", "remote_push_region_packs": 1024},
+            "include_tagged_storage",
+        ),
+        ({"eager_transport": "remote_push_ll"}, "eager transport"),
+    ):
+        forged_query = replace(
+            base_query, call=FrozenMapping({**base_query.call, **forged_call})
+        )
+        with pytest.raises(ValueError, match=pattern):
+            _oneshot_preparation.plan(forged_query, runtime=ch_no_tagged)
+        with pytest.raises(ValueError):
+            ch_no_tagged._run_prepared_plain(inp, out, forged_query, dummy_launchers)
+    unknown_query = replace(
+        base_query,
+        call=FrozenMapping({**base_query.call, "transport": "unknown_transport"}),
+    )
+    with pytest.raises(ValueError, match="unsupported plain oneshot transport"):
+        ch_no_tagged._run_prepared_plain(inp, out, unknown_query, dummy_launchers)
+    # Rejected eager calls must never advance eager_slot before failing closed.
+    assert state_no_tagged.eager_slot == 0
+
+    # Even with include_tagged_storage=True, mismatched remote_push_region_packs or
+    # non-TP2 tp2_remote_push fail closed in plan() and _run_prepared_plain().
+    ch_tagged = _make_cpu_oneshot_channel(
+        3, include_tagged_storage=True, sentinel_supported=False
+    )
+    tagged_base = _oneshot_preparation.query_from_runtime(
+        ch_tagged,
+        surface="OneshotAllReduce.all_reduce",
+        call={"inp": inp},
+    )
+    state_tagged = ch_tagged._ext._state(ch_tagged._ptr)
+    state_tagged.plain_graph_plans[
+        ch_tagged._ext._plain_graph_plan_key(inp, has_live_rows=False)
+    ] = ch_tagged._ext._plain_graph_plan(state_tagged, inp)
+    assert state_tagged.eager_slot == 0
+    for forged_call, pattern in (
+        (
+            {"transport": "remote_push_ll", "remote_push_region_packs": 99999},
+            "does not match",
+        ),
+        ({"transport": "tp2_remote_push"}, "world_size == 2"),
+        (
+            {"transport": "remote_push_full", "payload_ready_region_packs": 1024},
+            "does not match",
+        ),
+        (
+            {"transport": "remote_push_full", "payload_ready_region_packs": 0},
+            "positive payload_ready_region_packs",
+        ),
+    ):
+        forged_query = replace(
+            tagged_base, call=FrozenMapping({**tagged_base.call, **forged_call})
+        )
+        with pytest.raises(ValueError, match=pattern):
+            _oneshot_preparation.plan(forged_query, runtime=ch_tagged)
+        with pytest.raises(ValueError):
+            ch_tagged._run_prepared_plain(inp, out, forged_query, dummy_launchers)
+    assert state_tagged.eager_slot == 0

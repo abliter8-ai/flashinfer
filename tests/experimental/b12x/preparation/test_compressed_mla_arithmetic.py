@@ -127,14 +127,27 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
     configs = [
         config for _, config in TUNING.eligible_plan(implicit.query, DEVICE).candidates
     ]
-    expected = (
-        {("bf16", 16), ("fp8", 16)} if mode != "decode" else {("bf16", 16), ("fp8", 8)}
-    )
-    if mode == "decode" and heads % 16 == 0:
-        expected.add(("fp8", 16))
-    assert {
-        (config.v41_compute_mode, config.v41_heads_per_block) for config in configs
-    } == expected
+    split_configs = [config for config in configs if not config.single_pass]
+    single_pass_configs = [config for config in configs if config.single_pass]
+    if mode != "decode":
+        assert not split_configs
+        assert {
+            (config.v41_compute_mode, config.v41_heads_per_block)
+            for config in single_pass_configs
+        } == {("bf16", 16), ("fp8", 16)}
+    else:
+        expected_split = {("bf16", 16), ("fp8", 8)}
+        if heads % 16 == 0:
+            expected_split.add(("fp8", 16))
+        assert {
+            (config.v41_compute_mode, config.v41_heads_per_block)
+            for config in split_configs
+        } == expected_split
+        expected_sp = {("bf16", 16), ("fp8", 16)} if heads % 8 == 0 else set()
+        assert {
+            (config.v41_compute_mode, config.v41_heads_per_block)
+            for config in single_pass_configs
+        } == expected_sp
 
 
 @pytest.mark.parametrize("mode", ["decode", "extend", "verify", "draft_extend"])

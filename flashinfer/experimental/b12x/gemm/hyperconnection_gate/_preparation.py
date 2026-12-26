@@ -83,11 +83,13 @@ class State:
 
     def run(self, source, weight, normalized, out, workspace):
         import triton
-        from ._kernel import projection_gate
-        from ...norm.hyperconnection import _kernels as hc
         from ...norm.hyperconnection._impl import _overlaps
 
         q, c = self.query, self.config
+        if source.ndim != 2:
+            raise ValueError(
+                "hyperconnection gate requires aligned contiguous BF16 operands of the prepared shapes"
+            )
         rows = source.shape[0]
         if not 0 <= rows <= q.max_rows:
             raise ValueError("hyperconnection gate rows exceed prepared capacity")
@@ -131,33 +133,41 @@ class State:
             )
         if not rows:
             return
-        if c.implementation == "fused":
-            projection_gate[
-                (triton.cdiv(rows, c.tile_m), triton.cdiv(q.hidden_size, c.tile_h))
-            ](
-                source,
-                weight,
-                normalized,
-                out,
-                rows,
-                H=q.hidden_size,
-                S=q.streams,
-                R=q.rank,
-                BM=c.tile_m,
-                BH=c.tile_h,
-                BK=c.tile_k,
-                num_warps=c.num_warps,
-                num_stages=c.num_stages,
-            )
-        else:
-            logits = workspace[:rows]
-            if c.implementation == "torch":
-                torch.mm(source, weight.T, out=logits)
+        with torch.cuda.device(self.device):
+            if c.implementation == "fused":
+                grid = (
+                    triton.cdiv(rows, c.tile_m),
+                    triton.cdiv(q.hidden_size, c.tile_h),
+                    1,
+                )
+                self.programs["fused"][grid](
+                    source,
+                    weight,
+                    normalized,
+                    out,
+                    rows,
+                    q.hidden_size,
+                    q.streams,
+                    q.rank,
+                    c.tile_m,
+                    c.tile_h,
+                    c.tile_k,
+                )
             else:
-                self.programs["gemv"](source, weight, logits)
-            hc._gate_mean_launch(
-                normalized, logits, out, q.streams, q.hidden_size, c.gate_block
-            )
+                logits = workspace[:rows]
+                if c.implementation == "torch":
+                    torch.mm(source, weight.T, out=logits)
+                else:
+                    self.programs["gemv"](source, weight, logits)
+                grid = (rows, triton.cdiv(q.hidden_size, c.gate_block), 1)
+                self.programs["gate"][grid](
+                    normalized,
+                    logits,
+                    out,
+                    q.hidden_size,
+                    q.streams,
+                    c.gate_block,
+                )
 
 
 def plan(query, *, invocation=FrozenMapping(), override=None):
@@ -165,16 +175,16 @@ def plan(query, *, invocation=FrozenMapping(), override=None):
         raise ValueError("hyperconnection gate invocation belongs in Query")
 
     def materialize(selection, device):
-        programs = compile_gate(
-            TUNING.encode_query(query),
-            TUNING.encode_config(selection.config),
-            device.ordinal,
-        )
-        load_programs(programs)
+        target = torch.device("cuda", device.ordinal)
+        with torch.cuda.device(target):
+            programs = compile_gate(
+                TUNING.encode_query(query),
+                TUNING.encode_config(selection.config),
+                device.ordinal,
+            )
+            load_programs(programs)
         return attach_programs(
-            State(
-                query, selection.config, torch.device("cuda", device.ordinal), programs
-            ),
+            State(query, selection.config, target, programs),
             programs,
         )
 

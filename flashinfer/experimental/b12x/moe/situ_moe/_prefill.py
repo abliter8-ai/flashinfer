@@ -45,8 +45,11 @@ from b12x._lib.intrinsics.mma import (
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
 
 from ._math import (
+    create_l2_evict_first_policy as _create_pure_l2_evict_first_policy,
+    ld_global_nc_l2evict_u8,
+    ld_global_nc_l2evict_u32,
     ld_global_nc_l2evict_v4_u32,
-    ld_global_nc_u8,
+    ld_global_nc_noalloc_l2evict_v4_u32,
     nvfp4_gain_ratio,
     shfl_up_i32,
     shfl_xor_f32,
@@ -642,6 +645,7 @@ class SituPrefillNVFP4Kernel:
         task = Int32(cute.arch.block_idx()[0])
         n_tile = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
+        l2_policy = _create_pure_l2_evict_first_policy()
 
         if const_expr(self.use_pdl and self.is_fc1):
             cute.arch.griddepcontrol_wait()
@@ -690,11 +694,14 @@ class SituPrefillNVFP4Kernel:
                         local_row = rem // Int32(words_per_row)
                         word_col = rem - local_row * Int32(words_per_row)
                         sp = fixed_base_ptr + Int64(local_slab) * Int64(slab_bytes)
-                        base_u8 = ld_global_nc_u8(sp + Int64(local_row))
-                        p = ld_global_nc_u32(
+                        base_u8 = ld_global_nc_l2evict_u8(
+                            sp + Int64(local_row), l2_policy
+                        )
+                        p = ld_global_nc_l2evict_u32(
                             sp
                             + Int64(16)
-                            + Int64(local_row * half_cols + word_col * Int32(4))
+                            + Int64(local_row * half_cols + word_col * Int32(4)),
+                            l2_policy,
                         )
                         b0 = (base_u8 + (p & Uint32(0xF))) & Uint32(0xFF)
                         b1 = (base_u8 + ((p >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
@@ -742,7 +749,9 @@ class SituPrefillNVFP4Kernel:
                 tile_flat_limit = Int32(self.tile_n * self.k_blocks)
                 pos = exc_start + tid
                 while pos < exc_end:
-                    rec = ld_global_nc_u32(get_ptr_as_int64(mExc, Int64(pos)))
+                    rec = ld_global_nc_l2evict_u32(
+                        get_ptr_as_int64(mExc, Int64(pos)), l2_policy
+                    )
                     flat = (rec & Uint32(0xFFFFFF)).to(Int32) - tile_flat_base
                     if flat >= Int32(0) and flat < tile_flat_limit:
                         val = ((rec >> Uint32(24)) & Uint32(0xFF)).to(Uint8)
@@ -782,7 +791,6 @@ class SituPrefillNVFP4Kernel:
             # Precompute thread addresses for 16B vectorized loads:
             #   BN=64, BK=256 (k_bytes=128): 8 lanes x 16B = 128B full cache line per row!
             #   BN=128, BK=128 (k_bytes=64): 4 lanes x 16B = 64B per row.
-            l2_policy = create_l2_evict_first_policy()
             vecs_per_row: cutlass.Constexpr = (
                 self.k_bytes // 16
             )  # 8 (BN=64) or 4 (BN=128)
@@ -888,11 +896,11 @@ class SituPrefillNVFP4Kernel:
                 if sfa_route >= Int32(0):
                     sv = ld_global_u32(sfa_row_ptr)
                 st_shared_u32(s_st0 + Int32(self.st_off_sfa) + tid * Int32(4), sv)
-            bv0, bv1, bv2, bv3 = ld_global_nc_l2evict_v4_u32(b0_ptr, l2_policy)
+            bv0, bv1, bv2, bv3 = ld_global_nc_noalloc_l2evict_v4_u32(b0_ptr, l2_policy)
             st_shared_v4_u32(
                 s_st0 + Int32(self.st_off_b) + tid * Int32(16), bv0, bv1, bv2, bv3
             )
-            bv4, bv5, bv6, bv7 = ld_global_nc_l2evict_v4_u32(b1_ptr, l2_policy)
+            bv4, bv5, bv6, bv7 = ld_global_nc_noalloc_l2evict_v4_u32(b1_ptr, l2_policy)
             st_shared_v4_u32(
                 s_st0 + Int32(self.st_off_b) + (tid + Int32(256)) * Int32(16),
                 bv4,
@@ -948,10 +956,10 @@ class SituPrefillNVFP4Kernel:
                             pa4, pa5, pa6, pa7 = ld_global_v4_u32(a1_row_ptr + nk_byte)
                     if tid < Int32(sfa_words) and sfa_route >= Int32(0):
                         psfa = ld_global_u32(sfa_row_ptr + nk_blk)
-                    pb0, pb1, pb2, pb3 = ld_global_nc_l2evict_v4_u32(
+                    pb0, pb1, pb2, pb3 = ld_global_nc_noalloc_l2evict_v4_u32(
                         b0_ptr + nk_byte, l2_policy
                     )
-                    pb4, pb5, pb6, pb7 = ld_global_nc_l2evict_v4_u32(
+                    pb4, pb5, pb6, pb7 = ld_global_nc_noalloc_l2evict_v4_u32(
                         b1_ptr + nk_byte, l2_policy
                     )
                     if const_expr(not self.has_csf):

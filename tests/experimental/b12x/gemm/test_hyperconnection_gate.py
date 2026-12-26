@@ -693,3 +693,334 @@ def test_sm121_promoted_defaults_match_reference_and_mutated_replay(
             finally:
                 g_def.reset()
                 g_leg.reset()
+
+
+def test_fused_smem_limit_excludes_out_of_resources_tiles():
+    from b12x.gemm.hyperconnection_gate._tuning import (
+        TUNING,
+        _SM120_MAX_SMEM_BYTES,
+        _fused_smem_bytes,
+    )
+
+    query = gate.Query(max_rows=64, hidden_size=256, streams=8, rank=128)
+    for bad_tile_m in (16, 32):
+        bad = gate.Config(
+            implementation="fused",
+            tile_m=bad_tile_m,
+            tile_h=64,
+            tile_k=64,
+            num_stages=3,
+        )
+        assert _fused_smem_bytes(8, bad_tile_m, 64, 64, 3) > _SM120_MAX_SMEM_BYTES
+        with pytest.raises(ValueError, match="shared memory"):
+            TUNING.validate_config(query, bad, None)
+
+    for streams in (1, 2, 4, 8):
+        q_s = gate.Query(max_rows=64, hidden_size=256, streams=streams, rank=128)
+        default_s = TUNING.default_config(q_s, None)
+        TUNING.validate_config(q_s, default_s, None)
+        all_choices = [cfg for _, cfg in TUNING.choices(q_s, None)]
+        assert default_s in all_choices
+        for cfg in all_choices:
+            TUNING.validate_config(q_s, cfg, None)
+            if cfg.implementation == "fused":
+                assert (
+                    _fused_smem_bytes(
+                        streams, cfg.tile_m, cfg.tile_h, cfg.tile_k, cfg.num_stages
+                    )
+                    <= _SM120_MAX_SMEM_BYTES
+                )
+
+    fused_choices = [
+        cfg for _, cfg in TUNING.choices(query, None) if cfg.implementation == "fused"
+    ]
+    assert fused_choices
+    # 2-stage and tile_k=32 variants stay within 101,376 B and remain admitted.
+    for valid in (
+        gate.Config(tile_m=16, tile_h=64, tile_k=64, num_stages=2),
+        gate.Config(tile_m=32, tile_h=64, tile_k=64, num_stages=2),
+        gate.Config(tile_m=16, tile_h=64, tile_k=32, num_stages=3),
+        gate.Config(tile_m=32, tile_h=64, tile_k=32, num_stages=3),
+    ):
+        assert valid in fused_choices
+
+
+def test_tuning_enforces_int32_grid_product_and_canonical_knobs():
+    from b12x.gemm.hyperconnection_gate._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+
+    # Fused 32x32 default overflows signed int32 grid product (2**20 * 2**11 == 2**31).
+    q_fused_overflow = gate.Query(
+        max_rows=33_554_432, hidden_size=65_536, streams=1, rank=16
+    )
+    with pytest.raises(ValueError, match="int32 grid product"):
+        TUNING.validate_config(q_fused_overflow, gate.Config(), sm120)
+    default_fused = TUNING.default_config(q_fused_overflow, sm120)
+    TUNING.validate_config(q_fused_overflow, default_fused, sm120)
+    assert default_fused in {cfg for _, cfg in TUNING.choices(q_fused_overflow, sm120)}
+
+    # Separate gate_block=32 overflows signed int32 grid product (2**20 * 2**11 == 2**31).
+    q_gate_overflow = gate.Query(
+        max_rows=1_048_576, hidden_size=65_536, streams=1, rank=16
+    )
+    bad_gate = gate.Config(implementation="torch", gate_block=32)
+    with pytest.raises(ValueError, match="int32 grid product"):
+        TUNING.validate_config(q_gate_overflow, bad_gate, sm120)
+    assert bad_gate not in {cfg for _, cfg in TUNING.choices(q_gate_overflow, sm120)}
+    good_gate = gate.Config(implementation="torch", gate_block=64)
+    TUNING.validate_config(q_gate_overflow, good_gate, sm120)
+
+    # Extreme capacity where no fused tile fits int32 grid product falls back cleanly.
+    q_extreme = gate.Query(max_rows=2**30, hidden_size=65_536, streams=8, rank=16)
+    default_extreme = TUNING.default_config(q_extreme, sm120)
+    assert default_extreme.implementation != "fused"
+    TUNING.validate_config(q_extreme, default_extreme, sm120)
+    assert default_extreme in {cfg for _, cfg in TUNING.choices(q_extreme, sm120)}
+
+    # Reject non-int types and noncanonical inactive knobs.
+    q_small = gate.Query(max_rows=8, hidden_size=2560, streams=4, rank=320)
+    for bad in (
+        gate.Config(tile_m=32.0),  # type: ignore[arg-type]
+        gate.Config(implementation="torch", gate_block=True),  # type: ignore[arg-type]
+        gate.Config(implementation="fused", gate_block=32),
+        gate.Config(implementation="fused", rows_per_tile=4),
+        gate.Config(implementation="fused", block_threads=256),
+        gate.Config(implementation="torch", tile_m=16),
+    ):
+        with pytest.raises(ValueError):
+            TUNING.validate_config(q_small, bad, sm120)
+
+
+def test_state_run_and_materialize_guard_device_dispatch_retained_and_reject_0d(
+    monkeypatch,
+):
+    from contextlib import contextmanager
+
+    import b12x.gemm.hyperconnection_gate._preparation as prep
+
+    q = gate.Query(max_rows=4, hidden_size=32, streams=2, rank=16)
+    dev = torch.device("cpu")
+    events: list[tuple[object, ...]] = []
+
+    @contextmanager
+    def spy_cuda_device(target):
+        events.append(("enter", target))
+        try:
+            yield
+        finally:
+            events.append(("exit", target))
+
+    class FakeCompiledKernel:
+        def __init__(self, label):
+            self.label = label
+
+        def __getitem__(self, grid):
+            def launch(*args):
+                events.append(("launch", self.label, grid, args))
+
+            return launch
+
+    monkeypatch.setattr(torch.cuda, "device", spy_cuda_device)
+
+    # 1. 0-D scalar source raises ValueError (not IndexError).
+    fused_state = prep.State(
+        q, gate.Config(), dev, {"fused": FakeCompiledKernel("fused")}
+    )
+    scalar = torch.tensor(1.0, dtype=torch.bfloat16)
+    weight = torch.empty((64, 16), dtype=torch.bfloat16)
+    norm = torch.empty((2, 64), dtype=torch.bfloat16)
+    out = torch.empty((2, 32), dtype=torch.bfloat16)
+    ws = torch.empty((2, 64), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="prepared shapes"):
+        fused_state.run(scalar, weight, norm, out, ws)
+
+    # 2. Fused path switches device and launches retained CompiledKernel directly.
+    src = torch.empty((2, 16), dtype=torch.bfloat16)
+    events.clear()
+    fused_state.run(src, weight, norm, out, ws)
+    assert len(events) == 3
+    assert events[0] == ("enter", dev)
+    assert events[2] == ("exit", dev)
+    tag, label, grid, args = events[1]
+    assert (tag, label, grid) == ("launch", "fused", (1, 1, 1))
+    assert args[0] is src
+    assert args[1] is weight
+    assert args[2] is norm
+    assert args[3] is out
+    assert args[4:] == (2, 32, 2, 16, 32, 32, 64)
+
+    # 3. Separate path switches device and launches retained gemv + gate CompiledKernel.
+    def fake_gemv(s, w, dst):
+        events.append(("gemv", tuple(s.shape), tuple(w.shape), tuple(dst.shape)))
+
+    sep_cfg = gate.Config(implementation="simt", gate_block=32)
+    sep_state = prep.State(
+        q, sep_cfg, dev, {"gemv": fake_gemv, "gate": FakeCompiledKernel("gate")}
+    )
+    events.clear()
+    sep_state.run(src, weight, norm, out, ws)
+    assert len(events) == 4
+    assert events[0] == ("enter", dev)
+    assert events[1] == ("gemv", (2, 16), (64, 16), (2, 64))
+    assert events[3] == ("exit", dev)
+    tag, label, grid, args = events[2]
+    assert (tag, label, grid) == ("launch", "gate", (2, 1, 1))
+    assert args[0] is norm
+    assert args[1].data_ptr() == ws.data_ptr() and args[1].shape == (2, 64)
+    assert args[2] is out
+    assert args[3:] == (32, 2, 32)
+
+    # 4. materialize wraps both compile_gate and load_programs in torch.cuda.device(target).
+    fake_progs = {"fused": FakeCompiledKernel("fused")}
+    monkeypatch.setattr(
+        prep,
+        "compile_gate",
+        lambda qp, cp, ordinal: events.append(("compile", ordinal)) or fake_progs,
+    )
+    monkeypatch.setattr(
+        prep,
+        "load_programs",
+        lambda progs: events.append(("load", tuple(progs.keys()))),
+    )
+    monkeypatch.setattr(prep, "attach_programs", lambda obj, progs: obj)
+    events.clear()
+    p = prep.plan(q)
+    state = p._materialize(
+        SimpleNamespace(config=gate.Config()), SimpleNamespace(ordinal=3)
+    )
+    assert state.device == torch.device("cuda", 3)
+    assert events == [
+        ("enter", torch.device("cuda", 3)),
+        ("compile", 3),
+        ("load", ("fused",)),
+        ("exit", torch.device("cuda", 3)),
+    ]
+
+
+@pytest.mark.parametrize("implementation", ["fused", "simt", "torch"])
+def test_retained_triton_kernels_bypass_jit_under_frozen_capture(
+    monkeypatch, implementation
+):
+    from b12x.gemm.hyperconnection_gate import _kernel as gate_kernel
+    from b12x.norm.hyperconnection import _kernels as hc_kernels
+
+    device = require_b12x()
+    x, w, v, out, workspace = operands(8)
+    query = gate.Query(max_rows=8, hidden_size=2560, streams=4, rank=320)
+    plan = gate.plan(query, override=gate.Config(implementation=implementation))
+    with PreparationSession(
+        device=device, autotune=False, prime=False, compile_workers=1
+    ) as session:
+        with session.prepare(
+            (
+                plan.request(
+                    name=f"hc_retained_{implementation}",
+                    prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                ),
+            )
+        ):
+            session.freeze()
+
+            def _forbid_jit(*args, **kwargs):
+                raise AssertionError(
+                    "hyperconnection_gate must launch retained compiled programs directly"
+                )
+
+            monkeypatch.setattr(gate_kernel.projection_gate, "run", _forbid_jit)
+            monkeypatch.setattr(hc_kernels._gate_mean_kernel, "run", _forbid_jit)
+
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    gate.run(x, w, v, out=out, workspace=workspace, plan=plan)
+                out.fill_(float("nan"))
+                workspace.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize(device)
+                torch.testing.assert_close(
+                    out, gate.reference(x, w, v, streams=4), rtol=0.008, atol=0.002
+                )
+            finally:
+                graph.reset()
+
+            # Dynamic prefix rows also launch retained programs directly without JIT.
+            for rows in (1, 5):
+                out[:rows].fill_(float("nan"))
+                gate.run(
+                    x[:rows],
+                    w,
+                    v[:rows],
+                    out=out[:rows],
+                    workspace=workspace,
+                    plan=plan,
+                )
+                torch.testing.assert_close(
+                    out[:rows],
+                    gate.reference(x[:rows], w, v[:rows], streams=4),
+                    rtol=0.008,
+                    atol=0.002,
+                )
+
+
+def test_all_admitted_8stream_fused_candidates_compile_and_launch():
+    from b12x.gemm.hyperconnection_gate._preparation import State, compile_gate
+    from b12x.gemm.hyperconnection_gate._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    require_b12x()
+    x, w, v, out, workspace = operands(16, hidden=256, streams=8, rank=128)
+    device = x.device
+    cap = torch.cuda.get_device_capability(device)
+    props = torch.cuda.get_device_properties(device)
+    dev_id = DeviceIdentity("nvidia", cap, props.multi_processor_count, props.name)
+    query = gate.Query(max_rows=32, hidden_size=256, streams=8, rank=128)
+    expected = gate.reference(x, w, v, streams=8)
+
+    fused_configs = [
+        cfg for _, cfg in TUNING.choices(query, dev_id) if cfg.implementation == "fused"
+    ]
+    assert fused_configs
+    for cfg in fused_configs:
+        programs = compile_gate(
+            TUNING.encode_query(query), TUNING.encode_config(cfg), device.index
+        )
+        out.fill_(float("nan"))
+        State(query, cfg, device, programs).run(x, w, v, out, workspace)
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out, expected, rtol=0.008, atol=0.002)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 CUDA devices")
+@pytest.mark.parametrize("implementation", ["fused", "torch"])
+def test_non_current_cuda_device_execution(implementation):
+    require_b12x()
+    target = torch.device("cuda", 1)
+    torch.manual_seed(2154)
+    options = dict(device=target, dtype=torch.bfloat16)
+    x = torch.randn(8, 320, **options) * 0.125
+    w = torch.randn(4 * 2560, 320, **options) * 0.125
+    v = torch.randn(8, 4 * 2560, **options)
+    out = torch.empty(8, 2560, **options)
+    ws = torch.empty(8, 4 * 2560, **options)
+    query = gate.Query(max_rows=8, hidden_size=2560, streams=4, rank=320)
+    plan = gate.plan(query, override=gate.Config(implementation=implementation))
+    with torch.cuda.device(0):
+        with PreparationSession(
+            device=target, autotune=False, prime=False, compile_workers=0
+        ) as session:
+            with session.prepare(
+                (
+                    plan.request(
+                        name=f"hc_dev1_{implementation}",
+                        prepare_call=lambda _state: PreparedCall(run=lambda: None),
+                    ),
+                )
+            ):
+                out.fill_(float("nan"))
+                gate.run(x, w, v, out=out, workspace=ws, plan=plan)
+                torch.cuda.synchronize(target)
+                torch.testing.assert_close(
+                    out, gate.reference(x, w, v, streams=4), rtol=0.008, atol=0.002
+                )

@@ -213,6 +213,7 @@ def _initialize_worker(
     activity: Any,
     extra_initializers: tuple[str, ...] = (),
     physical_sm_count: int | None = None,
+    l2_cache_size: int | None = None,
 ):
     # Compiler children receive a complete target description from the parent.
     # Hiding devices before importing CUDA-aware libraries prevents an
@@ -271,6 +272,13 @@ def _initialize_worker(
         def synchronize(self):
             raise RuntimeError("compiler workers cannot synchronize CUDA")
 
+    from .utils.l2 import default_l2_cache_bytes_for_capability
+
+    resolved_l2_cache_size = (
+        default_l2_cache_bytes_for_capability(compute_capability)
+        if l2_cache_size is None
+        else int(l2_cache_size)
+    )
     properties = type(
         "OfflineCudaDeviceProperties",
         (),
@@ -281,6 +289,7 @@ def _initialize_worker(
             "shared_memory_per_block": max_shared_memory_per_block,
             "shared_memory_per_block_optin": max_shared_memory_per_block,
             "shared_memory_per_multiprocessor": max_shared_memory_per_multiprocessor,
+            "L2_cache_size": resolved_l2_cache_size,
             "name": product_name,
             "uuid": device_uuid,
         },
@@ -562,6 +571,7 @@ class CompilePool:
         max_shared_memory_per_multiprocessor: int,
         workers: int,
         physical_sm_count: int | None = None,
+        l2_cache_size: int | None = None,
     ):
         if type(device_ordinal) is not int or device_ordinal < 0:
             raise ValueError("compiler pool needs a nonnegative visible device ordinal")
@@ -598,6 +608,10 @@ class CompilePool:
             raise ValueError(
                 "compiler pool needs a positive multiprocessor shared-memory limit"
             )
+        if l2_cache_size is not None and (
+            type(l2_cache_size) is not int or l2_cache_size <= 0
+        ):
+            raise ValueError("compiler pool l2_cache_size must be a positive integer")
         self._started = time.monotonic()
         self._condition = Condition()
         self._plans: dict[bytes, CompilationPlan] = {}
@@ -642,6 +656,7 @@ class CompilePool:
                         self._activity,
                         initializers,
                         physical_sm_count,
+                        l2_cache_size,
                     ),
                 )
             self._workers = tuple(self._pool._pool)

@@ -31,6 +31,11 @@
 from typing import Optional
 from typing import Tuple
 from b12x._lib.dense_gemm import config as _dense_gemm_config
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    l2_working_set_threshold_bytes,
+    resolve_l2_cache_bytes,
+)
 from b12x._lib.dense_gemm.config import (
     _DenseGemmPlan,
     _DenseGemmPolicy,
@@ -326,6 +331,7 @@ def _use_low_sm_mxfp8_large_prefill_bk64(
     *,
     batch: int = 1,
     plain_fp8: bool = False,
+    l2_cache_bytes: Optional[int] = None,
 ) -> bool:
     """Select (128, 128) BK64 for low-SM Blackwell MXFP8 prefill.
 
@@ -356,7 +362,9 @@ def _use_low_sm_mxfp8_large_prefill_bk64(
         max_k = 17408 if expected_m >= 2048 else 10240
         if k > max_k or n < 1536 or n_tiles % 4 != 0:
             return False
-    if _use_low_sm_mxfp8_bk64_large_m_unroll(expected_m, n, k):
+    if _use_low_sm_mxfp8_bk64_large_m_unroll(
+        expected_m, n, k, l2_cache_bytes=l2_cache_bytes
+    ):
         return True
     if n_tiles % 2 != 0:
         return False
@@ -376,6 +384,7 @@ def _select_mxfp8_tile_k(
     *,
     batch: int = 1,
     plain_fp8: bool = False,
+    l2_cache_bytes: Optional[int] = None,
 ) -> int:
     if k % 128 != 0 and k % 64 == 0:
         return 64
@@ -383,7 +392,13 @@ def _select_mxfp8_tile_k(
     if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch):
         return 64
     if _use_low_sm_mxfp8_large_prefill_bk64(
-        expected_m, n, k, sm_count, batch=batch, plain_fp8=plain_fp8
+        expected_m,
+        n,
+        k,
+        sm_count,
+        batch=batch,
+        plain_fp8=plain_fp8,
+        l2_cache_bytes=l2_cache_bytes,
     ):
         return 64
     if (
@@ -515,6 +530,7 @@ def _select_default_dense_gemm_plan(
     select_swapped_output_storage: bool = False,
     allow_fp4_swap: bool = True,
     batch: int = 1,
+    l2_cache_bytes: Optional[int] = None,
 ) -> _DenseGemmPlan:
     tile = _select_default_mma_tiler_mn(
         m,
@@ -589,7 +605,13 @@ def _select_default_dense_gemm_plan(
         is_mxfp8
         and not block_fp8
         and _use_low_sm_mxfp8_large_prefill_bk64(
-            expected_m, n, k, sm_count, batch=batch, plain_fp8=plain_fp8
+            expected_m,
+            n,
+            k,
+            sm_count,
+            batch=batch,
+            plain_fp8=plain_fp8,
+            l2_cache_bytes=l2_cache_bytes,
         )
     ):
         tile = (128, 128)
@@ -697,7 +719,20 @@ def _select_default_dense_gemm_plan(
     return _DenseGemmPlan(swapped_tile, plan.load_path, True)
 
 
-_LOW_SM_NVFP4_L2_SPILL_BYTES = 16 * 1024 * 1024
+_LOW_SM_NVFP4_L2_SPILL_BYTES = l2_working_set_threshold_bytes(
+    DEFAULT_SM121_L2_CACHE_BYTES
+)
+
+
+def _nvfp4_l2_spill_bytes(l2_cache_bytes: Optional[int] = None) -> int:
+    """Return the NVFP4 L2 spill threshold ``(2 * l2) // 3`` in bytes."""
+    if l2_cache_bytes is None:
+        return _LOW_SM_NVFP4_L2_SPILL_BYTES
+    resolved_l2 = resolve_l2_cache_bytes(
+        compute_capability=(12, 1),
+        l2_cache_size=l2_cache_bytes,
+    )
+    return l2_working_set_threshold_bytes(resolved_l2)
 
 
 def _select_dense_swizzle_cap(
@@ -717,6 +752,7 @@ def _select_dense_swizzle_cap(
     plain_fp8: bool,
     is_mxfp6: bool,
     swap_ab: bool,
+    l2_cache_bytes: Optional[int] = None,
 ) -> int:
     """Select the N-raster swizzle cap for dense GEMM lowering and launch."""
     tiler_mn = tuple(mma_tiler_mn)
@@ -750,7 +786,7 @@ def _select_dense_swizzle_cap(
         and _use_low_sm_dense_tactics(sm_count)
         and _dense_gemm_config._DENSE_GEMM_OOB_TILE_SKIP
         and expected_m is not None
-        and expected_m * k * 9 > _LOW_SM_NVFP4_L2_SPILL_BYTES * 16
+        and expected_m * k * 9 > _nvfp4_l2_spill_bytes(l2_cache_bytes) * 16
         and n % 1024 != 0
         and (n + 127) // 128 >= 8
     ):

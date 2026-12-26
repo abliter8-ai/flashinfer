@@ -24,6 +24,7 @@ from ._tuning import (
     MhcQuery,
     TUNING,
     _DECODE_SPLIT_THREADS,
+    _MHC_MULT,
     _has_sm121_default_decode_splits,
     _native_decode_pinned,
     _parse_decode_splits,
@@ -84,6 +85,7 @@ class _NativeLaunch:
     block_m: int = 2
     tile_n: int = 24
     fused_pdl: bool = True
+    fused_res_cs_store: bool | None = None
 
 
 def _lower_native(query, config, device):
@@ -98,9 +100,22 @@ def _lower_native(query, config, device):
     capability = None if device.identity is None else device.identity.compute_capability
     route = query.operation
     if config.backend == "tf32_fused":
+        if config.fused_res_cs_store < 0:
+            from . import _fused_tf32
+
+            total_steps = hidden // 32
+            residual_bytes = int(tokens) * _MHC_MULT * int(hidden) * 2
+            fused_res_cs_store = _fused_tf32.mhc_default_res_cs_store(
+                residual_bytes,
+                is_decode=config.projection_k_splits == total_steps,
+                device=device.identity,
+            )
+        else:
+            fused_res_cs_store = bool(config.fused_res_cs_store)
         return _NativeLaunch(
             "tf32_fused",
             fused_pdl=controls.get("B12X_MHC_FUSED_PDL_RESOLVED", "1") != "0",
+            fused_res_cs_store=fused_res_cs_store,
         )
     if config.backend == "tf32_gram_proj":
         return _NativeLaunch("tf32_gram_proj")
@@ -396,11 +411,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
 
             mix = operands["mix"] if query.lagged_mix else None
             y = operands["y"] if query.lagged_mix else x
-            res_cs_store = (
-                None
-                if config.fused_res_cs_store < 0
-                else bool(config.fused_res_cs_store)
-            )
+            res_cs_store = native.fused_res_cs_store
             programs["partial"] = _fused_tf32.partial(
                 x=x,
                 residual=residual,
@@ -837,9 +848,7 @@ def _launchers(query, config, native, programs):
     if native.route == "tf32_fused":
         from . import _fused_tf32
 
-        res_cs_store = (
-            None if config.fused_res_cs_store < 0 else bool(config.fused_res_cs_store)
-        )
+        res_cs_store = native.fused_res_cs_store
         launchers = {
             "partial": attach_programs(
                 partial(

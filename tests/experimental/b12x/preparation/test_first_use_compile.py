@@ -1166,12 +1166,12 @@ def test_wo_a16_preparation_factories_separate_planning_from_live_cache(monkeypa
         woa_calls.append((args, fn, key))
         return fn
 
-    def fake_wob(*args):
+    def fake_wob(*args, **kwargs):
         key = ProgramKey("cute", f"{100 + len(wob_calls):064x}", "wob")
         program = compile_plan.CompiledCuTeProgram(lambda: None, key)
         fn = compile_plan.attach_programs(lambda *_a: None, program)
         fn.use_dsmem = False
-        wob_calls.append((args, fn, key))
+        wob_calls.append((args, kwargs, fn, key))
         return fn
 
     real_load = compile_plan.load_programs
@@ -1243,10 +1243,12 @@ def test_wo_a16_preparation_factories_separate_planning_from_live_cache(monkeypa
             assert len(wob_calls) == 2
             assert woa_calls[1][0] == woa_calls[0][0]
             assert wob_calls[1][0] == wob_calls[0][0]
+            assert wob_calls[0][1] == {"rhs_prefetch_ready": False}
+            assert wob_calls[1][1] == {"rhs_prefetch_ready": False}
             assert loaded == [live_a, live_b, live_a, live_b]
 
             live_woa_key = woa_calls[1][2]
-            live_wob_key = wob_calls[1][2]
+            live_wob_key = wob_calls[1][3]
             first_retained = set(
                 compile_plan.program_keys(tuple(first_owner.owners.values()))
             )

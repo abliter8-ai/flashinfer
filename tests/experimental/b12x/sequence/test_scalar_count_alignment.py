@@ -10,7 +10,11 @@ from b12x.sequence.gdn_decode import _preparation as gdn
 from b12x.sequence.gdn_decode._impl import Caps
 from b12x.sequence.gdn_decode._tuning import _OPERANDS as GDN_OPERANDS
 from b12x.sequence.short_conv import _preparation as conv
-from b12x.sequence.short_conv._tuning import OPERANDS as CONV_OPERANDS, ShortConvQuery
+from b12x.sequence.short_conv._tuning import (
+    OPERANDS as CONV_OPERANDS,
+    ShortConvQuery,
+    default_config as default_conv_config,
+)
 
 
 def _byte_view(shape, dtype, offset):
@@ -52,7 +56,9 @@ def _convolution(tensors=None):
     )
     return (
         tensors,
-        conv.PreparedShortConv(query, torch.device("cpu"), ()),
+        conv.PreparedShortConv(
+            query, torch.device("cpu"), (), config=default_conv_config(query)
+        ),
         CONV_OPERANDS,
     )
 

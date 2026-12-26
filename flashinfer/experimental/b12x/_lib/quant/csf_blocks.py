@@ -6,14 +6,19 @@ import cutlass
 import cutlass.cute as cute
 import numpy as np
 import torch
-from cutlass.cutlass_dsl import Boolean, Int32, Int64, Uint32, Uint64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import (
+    Boolean,
+    Int32,
+    Int64,
+    T,
+    Uint32,
+    Uint64,
+    dsl_user_op,
+)
 
 from b12x._lib.intrinsics.packed import byte_perm
 from b12x._lib.intrinsics.memory import (
-    ld_global_nc_u8,
-    ld_global_nc_u16,
-    ld_global_nc_u32,
-    ld_global_nc_u64,
     ld_global_u8,
     ld_global_u16,
     ld_global_u32,
@@ -71,6 +76,120 @@ class BlockStorageLayout:
         self.records = self.metadata + experts * self.groups * 32
 
 
+@dsl_user_op
+def _l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
+    """Synthesize an L2 evict-first cache descriptor for one-pass compressed scale reads.
+
+    Descriptor synthesis touches no memory, so keeping ``has_side_effects=False``
+    allows LLVM and ptxas to hoist and reuse a single uniform descriptor across
+    all compressed scale loads in a kernel.
+    """
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_evict_first_u8(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> cutlass.Uint8:
+    """Load 8 bits via the read-only path with an L2 cache policy (L1-cached for CTA reuse)."""
+    val_i32 = llvm.inline_asm(
+        T.i32(),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L2::cache_hint.u8 $0, [$1], $2;",
+        "=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint8(Uint32(val_i32))
+
+
+@dsl_user_op
+def _ld_global_nc_l2_evict_first_u16(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> cutlass.Uint16:
+    """Load 16 bits via the read-only path with an L2 cache policy (L1-cached for CTA reuse)."""
+    return cutlass.Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u16 $0, [$1], $2;",
+            "=h,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_evict_first_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 32 bits via the read-only path with an L2 cache policy (L1-cached for CTA reuse)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u32 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_evict_first_u64(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint64:
+    """Load 64 bits via the read-only path with an L2 cache policy (L1-cached for CTA reuse)."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u64 $0, [$1], $2;",
+            "=l,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def csf_group_bounds_nc(
     csf_base: Int64,
@@ -81,25 +200,33 @@ def csf_group_bounds_nc(
     offsets_off: cutlass.Constexpr,
     pages: cutlass.Constexpr,
     prefixes: cutlass.Constexpr,
+    cache_policy: Uint64 | None = None,
 ) -> tuple[Uint32, Uint32]:
     """Load half-open ``[first, end)`` exception record bounds for one CSF group."""
+    if cutlass.const_expr(cache_policy is None):
+        cache_policy = _l2_evict_first_policy()
     page = group >> Int32(5)
-    origin = ld_global_nc_u32(
+    origin = _ld_global_nc_l2_evict_first_u32(
         csf_base
         + Int64(page_bases_off)
-        + (Int64(eid) * Int64(pages) + Int64(page)) * Int64(4)
+        + (Int64(eid) * Int64(pages) + Int64(page)) * Int64(4),
+        cache_policy,
     )
     prefix_idx = Int64(eid) * Int64(prefixes) + Int64(group) + Int64(page)
     pair_addr = csf_base + Int64(offsets_off) + prefix_idx * Int64(2)
     first = Uint32(0)
     end = Uint32(0)
     if (pair_addr & Int64(3)) == Int64(0):
-        pair = ld_global_nc_u32(pair_addr)
+        pair = _ld_global_nc_l2_evict_first_u32(pair_addr, cache_policy)
         first = origin + (pair & Uint32(0xFFFF))
         end = origin + (pair >> Uint32(16))
     else:
-        first = origin + ld_global_nc_u16(pair_addr).to(Uint32)
-        end = origin + ld_global_nc_u16(pair_addr + Int64(2)).to(Uint32)
+        first = origin + _ld_global_nc_l2_evict_first_u16(pair_addr, cache_policy).to(
+            Uint32
+        )
+        end = origin + _ld_global_nc_l2_evict_first_u16(
+            pair_addr + Int64(2), cache_policy
+        ).to(Uint32)
     return first, end
 
 
@@ -502,7 +629,7 @@ def prepare_csf_block_metadata(scales, source):
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "quant.csf_block_group_metadata",
-                4,
+                5,
                 (scales.rows, scales.columns, scales.num_experts, scales.quantization),
             ),
         )
@@ -588,14 +715,15 @@ def _load(pointer, offset, *, coherent: cutlass.Constexpr = False):
         if cutlass.const_expr(width == 64):
             return ld_global_u64(addr)
     else:
+        cache_policy = _l2_evict_first_policy()
         if cutlass.const_expr(width == 8):
-            return ld_global_nc_u8(addr)
+            return _ld_global_nc_l2_evict_first_u8(addr, cache_policy)
         if cutlass.const_expr(width == 16):
-            return ld_global_nc_u16(addr)
+            return _ld_global_nc_l2_evict_first_u16(addr, cache_policy)
         if cutlass.const_expr(width == 32):
-            return ld_global_nc_u32(addr)
+            return _ld_global_nc_l2_evict_first_u32(addr, cache_policy)
         if cutlass.const_expr(width == 64):
-            return ld_global_nc_u64(addr)
+            return _ld_global_nc_l2_evict_first_u64(addr, cache_policy)
     return cute.make_tensor(pointer + offset, cute.make_layout(1))[0]
 
 
@@ -1265,7 +1393,9 @@ class CompactBlockStoragePlane:
             pair = (
                 ld_global_u32(pair_addr)
                 if cutlass.const_expr(coherent)
-                else ld_global_nc_u32(pair_addr)
+                else _ld_global_nc_l2_evict_first_u32(
+                    pair_addr, _l2_evict_first_policy()
+                )
             )
             first = origin + (pair & Uint32(0xFFFF))
             end = origin + (pair >> Uint32(16))

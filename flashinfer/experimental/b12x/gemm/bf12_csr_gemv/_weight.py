@@ -14,6 +14,12 @@ BF12_MAX_K = 65535
 BF12_LUT_SIZE = 16
 BF12_OUTLIER_CODE = 15
 MAX_SINGLE_LAUNCH_M = 128
+BF12_MAX_WARPS_PER_CTA = 32
+BF12_SMEM_BYTES_PER_WARP_M_TILE = 32 * 4 * 4
+BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP = 17
+BF12_MAX_STATIC_SMEM_BYTES = 49152
+_PACK_CHUNK_TARGET_ELEMENTS = 4 * 1024 * 1024
+
 VALID_SCHEDULES: tuple[tuple[int, int, int], ...] = (
     (24, 1, 2),
     (8, 1, 4),
@@ -24,7 +30,7 @@ VALID_SCHEDULES: tuple[tuple[int, int, int], ...] = (
 
 
 def select_schedule(max_rows: int) -> tuple[int, int, int]:
-    """Return ``(warps_per_n, n_groups, smem_m_tiles)`` for ``max_rows``."""
+    """Return default ``(warps_per_n, n_groups, smem_m_tiles)`` for ``max_rows``."""
     rows = min(int(max_rows), MAX_SINGLE_LAUNCH_M)
     if rows <= 16:
         return VALID_SCHEDULES[0]
@@ -35,6 +41,73 @@ def select_schedule(max_rows: int) -> tuple[int, int, int]:
     if rows <= 96:
         return VALID_SCHEDULES[3]
     return VALID_SCHEDULES[4]
+
+
+def effective_schedule(
+    max_rows: int,
+    in_features: int,
+    warps_per_n: int,
+    n_groups: int,
+    smem_m_tiles: int,
+) -> tuple[int, int, int]:
+    """Return the kernel-effective ``(warps_per_n, n_groups, smem_m_tiles)`` after clamping."""
+    capped_rows = min(int(max_rows), MAX_SINGLE_LAUNCH_M)
+    max_m_tiles = (capped_rows + 7) // 8
+    chunks = int(in_features) // BF12_CHUNK_K
+    eff_wpn = min(int(warps_per_n), chunks)
+    eff_smt = 1 if eff_wpn == 1 else min(int(smem_m_tiles), max_m_tiles)
+    return (eff_wpn, int(n_groups), eff_smt)
+
+
+def schedule_smem_bytes(
+    max_rows: int,
+    in_features: int,
+    warps_per_n: int,
+    n_groups: int,
+    smem_m_tiles: int,
+) -> int:
+    """Return shared-memory bytes required by ``BF12CSRGemvKernel``."""
+    eff_wpn, eff_ng, eff_smt = effective_schedule(
+        max_rows, in_features, warps_per_n, n_groups, smem_m_tiles
+    )
+    if eff_wpn <= 1:
+        return 0
+    partials_bytes = eff_ng * eff_wpn * eff_smt * BF12_SMEM_BYTES_PER_WARP_M_TILE
+    row_ptr_bytes = (
+        ((eff_ng * BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP * 4 + 15) // 16) * 16
+        if stage1_reduction_groups(eff_wpn) > 1
+        else 0
+    )
+    return partials_bytes + row_ptr_bytes
+
+
+def stage1_reduction_groups(warps_per_n: int) -> int:
+    """Return the Stage-1 warp group count for SMEM reduction over ``warps_per_n`` warps.
+
+    Returns ``1`` for ``warps_per_n <= 4`` (single-stage, one-barrier reduction).
+    For ``warps_per_n > 4``, selects ``G`` in ``[2, warps_per_n - 1]`` minimizing
+    the two-stage critical-path SMEM add count ``ceil(W / G) + G - 2``, preferring
+    exact divisors of ``W`` (no Stage-1 tail guard) and larger ``G`` (distinct
+    Stage-2 owner warps across ``smem_m_tiles``).
+    """
+    w = int(warps_per_n)
+    if w <= 4:
+        return 1
+    best_g = 2
+    best_key = (w, 1, 0)
+    for g in range(2, w):
+        cost = ((w + g - 1) // g - 1) + (g - 1)
+        key = (cost, 0 if w % g == 0 else 1, -g)
+        if key < best_key:
+            best_key = key
+            best_g = g
+    return best_g
+
+
+def _pack_chunk_rows(n: int, k: int) -> int:
+    """Return a ``BF12_TILE_N``-aligned row chunk size capping temporary packing RAM."""
+    target_tiles = max(1, _PACK_CHUNK_TARGET_ELEMENTS // (int(k) * BF12_TILE_N))
+    return min(int(n), target_tiles * BF12_TILE_N)
 
 
 _MAX_INT32 = (1 << 31) - 1
@@ -261,7 +334,9 @@ class BF12CSRWeight:
 def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
     """Losslessly pack a contiguous ``[N, K]`` BF16 weight into BF12 + CSR format.
 
-    Preserves every 16-bit BF16 pattern bit-for-bit on round-trip through
+    Streams in ``BF12_TILE_N``-aligned row chunks so peak temporary storage stays
+    bounded regardless of matrix size on both CPU and CUDA. Preserves every
+    16-bit BF16 pattern bit-for-bit on round-trip through
     :func:`unpack_bf12_csr_weight`, including ``+0.0``, ``-0.0``, subnormals,
     normals, infinities, and NaN payloads.
     """
@@ -276,16 +351,23 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
 
     n, k = validate_weight_geometry(weight.shape[0], weight.shape[1])
     device = weight.device
+    chunk_rows = _pack_chunk_rows(n, k)
 
-    u16 = weight.view(torch.uint16).to(torch.int32)
-    exps = (u16 >> 7) & 0xFF
-    pos_zero = u16 == 0
-
+    # Pass 1: accumulate exact exponent histogram over row chunks.
     # Code 15 with sm == 0 always decodes to +0.0 (exp_lut[15] == 0), so +0.0
-    # never needs a LUT slot or a CSR entry.  Non-+0.0 exponent-0 values
+    # never needs a LUT slot or a CSR entry. Non-+0.0 exponent-0 values
     # (-0.0 and subnormals) remain counted at exponent 0.
-    counts = torch.bincount(exps.flatten(), minlength=256)
-    counts[0] = counts[0] - pos_zero.sum()
+    counts = torch.zeros(256, dtype=torch.int64, device=device)
+    pos_zero_count = torch.zeros((), dtype=torch.int64, device=device)
+    for row_start in range(0, n, chunk_rows):
+        row_end = min(row_start + chunk_rows, n)
+        u16_chunk = weight[row_start:row_end].view(torch.uint16).to(torch.int32)
+        pos_zero_count += (u16_chunk == 0).sum()
+        u16_chunk.bitwise_right_shift_(7).bitwise_and_(0xFF)
+        counts += torch.bincount(u16_chunk.reshape(-1), minlength=256)
+        del u16_chunk
+
+    counts[0] = counts[0] - pos_zero_count
     _, top_idx = torch.sort(counts, descending=True, stable=True)
     top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
 
@@ -296,45 +378,87 @@ def pack_bf12_csr_weight(weight: torch.Tensor) -> BF12CSRWeight:
     inv = torch.full((256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
     inv[top15.to(torch.int64)] = torch.arange(15, dtype=torch.uint8, device=device)
 
-    codes = inv[exps]
-    outlier_code = torch.tensor(BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
-    codes = torch.where(pos_zero, outlier_code, codes)
-    is_outlier = (codes == BF12_OUTLIER_CODE) & (~pos_zero)
-
-    sign = ((u16 >> 15) & 1).to(torch.uint8)
-    mant = (u16 & 0x7F).to(torch.uint8)
-    sm = torch.where(is_outlier, torch.zeros_like(mant), (sign << 7) | mant)
-    exp_packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
-
-    out_rows, out_cols = torch.nonzero(is_outlier, as_tuple=True)
-    if out_rows.numel() > _MAX_INT32:
-        raise ValueError(
-            f"outlier count {out_rows.numel()} exceeds int32 CSR row_ptr capacity"
-        )
-    if out_rows.numel() > 0:
-        out_vals = u16[out_rows, out_cols].to(torch.int64)
-        col_val = (
-            ((out_vals << 16) | out_cols.to(torch.int64)).to(torch.uint32).contiguous()
-        )
-        row_counts = torch.bincount(out_rows, minlength=n)
-        row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
-        row_ptr[1:] = torch.cumsum(row_counts, dim=0).to(torch.int32)
-    else:
-        col_val = torch.empty((0,), dtype=torch.uint32, device=device)
-        row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
-
+    # Pass 2: stream dense packing directly into pre-allocated packed_dense and
+    # collect CSR outliers per chunk.
     nt = n // BF12_TILE_N
     kc = k // BF12_CHUNK_K
-    sm_t = sm.view(nt, 2, 8, kc, 4, 32).permute(0, 3, 1, 2, 4, 5).contiguous()
-    sm_lo = sm_t[:, :, 0].reshape(nt, kc, 1024)
-    sm_hi = sm_t[:, :, 1].reshape(nt, kc, 1024)
-    exp_lh = (
-        exp_packed.view(nt, 2, 8, kc, 4, 16)
-        .permute(0, 3, 2, 4, 1, 5)
-        .contiguous()
-        .reshape(nt, kc, 1024)
+    packed_dense = torch.empty(
+        (nt, kc, BF12_CHUNK_BYTES), dtype=torch.uint8, device=device
     )
-    packed_dense = torch.cat([sm_lo, sm_hi, exp_lh], dim=-1).contiguous()
+    row_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
+    outlier_code = torch.tensor(BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
+    col_val_chunks: list[torch.Tensor] = []
+    total_nnz = 0
+
+    for row_start in range(0, n, chunk_rows):
+        row_end = min(row_start + chunk_rows, n)
+        chunk_n = row_end - row_start
+        chunk_nt = chunk_n // BF12_TILE_N
+        tile_start = row_start // BF12_TILE_N
+        tile_end = row_end // BF12_TILE_N
+
+        u16 = weight[row_start:row_end].view(torch.uint16).to(torch.int32)
+        exps = (u16 >> 7) & 0xFF
+        pos_zero = u16 == 0
+
+        codes = inv[exps]
+        del exps
+        codes = torch.where(pos_zero, outlier_code, codes)
+        is_outlier = (codes == BF12_OUTLIER_CODE) & (~pos_zero)
+        del pos_zero
+
+        sign = ((u16 >> 15) & 1).to(torch.uint8)
+        mant = (u16 & 0x7F).to(torch.uint8)
+        sm = torch.where(is_outlier, torch.zeros_like(mant), (sign << 7) | mant)
+        del sign, mant
+
+        sm_t = sm.view(chunk_nt, 2, 8, kc, 4, 32).permute(0, 3, 1, 2, 4, 5)
+        packed_dense[tile_start:tile_end, :, :1024].view(chunk_nt, kc, 8, 4, 32).copy_(
+            sm_t[:, :, 0]
+        )
+        packed_dense[tile_start:tile_end, :, 1024:2048].view(
+            chunk_nt, kc, 8, 4, 32
+        ).copy_(sm_t[:, :, 1])
+        del sm, sm_t
+
+        exp_packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        del codes
+        packed_dense[tile_start:tile_end, :, 2048:].view(
+            chunk_nt, kc, 8, 4, 2, 16
+        ).copy_(exp_packed.view(chunk_nt, 2, 8, kc, 4, 16).permute(0, 3, 2, 4, 1, 5))
+        del exp_packed
+
+        out_rows, out_cols = torch.nonzero(is_outlier, as_tuple=True)
+        del is_outlier
+        chunk_nnz = int(out_rows.numel())
+        if chunk_nnz > 0:
+            if total_nnz + chunk_nnz > _MAX_INT32:
+                raise ValueError(
+                    f"outlier count {total_nnz + chunk_nnz} exceeds int32 CSR row_ptr capacity"
+                )
+            out_vals = u16[out_rows, out_cols].to(torch.int64)
+            col_val_chunks.append(
+                ((out_vals << 16) | out_cols.to(torch.int64))
+                .to(torch.uint32)
+                .contiguous()
+            )
+            row_counts = torch.bincount(out_rows, minlength=chunk_n)
+            row_ptr[row_start + 1 : row_end + 1] = (
+                torch.cumsum(row_counts, dim=0) + total_nnz
+            ).to(torch.int32)
+            total_nnz += chunk_nnz
+            del out_vals, row_counts
+        elif total_nnz > 0:
+            row_ptr[row_start + 1 : row_end + 1].fill_(total_nnz)
+        del u16, out_rows, out_cols
+
+    if not col_val_chunks:
+        col_val = torch.empty((0,), dtype=torch.uint32, device=device)
+    elif len(col_val_chunks) == 1:
+        col_val = col_val_chunks[0]
+    else:
+        col_val = torch.cat(col_val_chunks, dim=0).contiguous()
+    del col_val_chunks
 
     exp_lut = tuple(int(v) for v in lut.cpu().tolist())
     return BF12CSRWeight(
@@ -403,10 +527,17 @@ __all__ = [
     "BF12_CHUNK_K",
     "BF12_LUT_SIZE",
     "BF12_MAX_K",
+    "BF12_MAX_STATIC_SMEM_BYTES",
+    "BF12_MAX_WARPS_PER_CTA",
     "BF12_OUTLIER_CODE",
+    "BF12_ROW_PTR_SMEM_SLOTS_PER_GROUP",
+    "BF12_SMEM_BYTES_PER_WARP_M_TILE",
     "BF12_TILE_N",
+    "effective_schedule",
     "pack_bf12_csr_weight",
     "pack_exp_lut_u32",
+    "schedule_smem_bytes",
+    "stage1_reduction_groups",
     "unpack_bf12_csr_weight",
     "validate_weight_geometry",
 ]

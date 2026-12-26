@@ -25,10 +25,10 @@ is the minimum across experts. Intermediate scales remain per expert. Ordinary
 A4 weight preparation retains its per-expert scales.
 
 Supported weights use packed ModelOpt NVFP4 with ordinary or compressed
-NVFP4-CSF block scales, BF16 input/output, SiLU gating, hidden size divisible
+NVFP4-CSF block scales, BF16 input/output, SiLU or SiTU gating, hidden size divisible
 by 256, and intermediate size divisible by 64. FC1 masks the unused half of
 a final 128-channel intermediate tile and reads gate/up scale halves from
-native packed scale storage. A positive `swiglu_limit` uses
+native packed scale storage. For SiLU, a positive `swiglu_limit` uses
 the W4A16 activation contract: clamp the BF16 GEMM gate above the limit and the
 up input to the symmetric interval, round SiLU and up to BF16, multiply, then
 round the intermediate to BF16 before quantization. Expert maps, input router
@@ -97,7 +97,23 @@ expert for NVFP4 W4A4 and packed W4A16, and from 8 tokens through 32 routed
 rows per expert for noncompact MXFP4 W4A8. These density limits use total routed
 rows divided by the declared expert count. NVFP4 switches to M32 at 12 rows
 per expert and eligible materialized M128 at 48; noncompact MXFP4 uses M32
-from 16 rows per expert and retains its dense M64 crossover. These are untuned
+from 16 rows per expert and retains its dense M64 crossover. For SM120 MXFP4
+W4A8 `dynamic` `M64`/`M128` prefill above 32 routed rows per expert
+(`num_tokens < 3072`) across both compact-N64 and noncompact layouts, small
+expert tables (`num_experts <= 128`) whose total expanded UE8M0 scale-plane
+footprint fits within 48 MiB default to expanded CSF scales so avoiding
+repeated inline CSF unpacking inside the MMA loop outweighs per-call expansion
+while keeping the expanded planes L2-resident. Larger expert tables
+(`num_experts >= 129`) and wider `num_experts <= 128` shapes whose expanded
+scale planes exceed 48 MiB (for example `E=128, H=6144, I=768` at 54 MiB)
+retain inline CSF up to `dynamic_tile_m * num_experts` until the 3072-token
+full-inline suppression threshold. Compact-N64 BF16 MXFP4 W4A8
+(`intermediate_size % 128 == 64`, `prequantized_input=False`) promotes untuned
+SM120 prefill to grouped `dynamic` `dynamic_tile_m=128` at
+`routed_rows >= 32 * num_experts` and `num_tokens >= 2048` (`>= 3072` for CSF
+bundles, keeping `csf_inline_scales=False`), with `default` CSF wide-M searches
+pruning to `M128` via `sm120_wide_prefill_w4a8_search` and `audit` retaining
+`M16`/`M64`/`M128`. These are untuned
 defaults; autotuning retains both supported scale choices, including compact
 N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
 to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF
@@ -193,12 +209,20 @@ shards, large-batch M32 plans above `16 * num_experts`, non-SM121 devices, and
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.
 Resident-grid caps race a power-of-two ladder plus half, three-quarter,
-seven-eighth and full rungs up to the cooperative residency bound. The
-default effort omits caps below a quarter of the SMs and omits `micro`
-candidates for `w4a8_mx` launches at `num_tokens >= 512`; the audit effort
-races every rung and retains capability-legal `micro` candidates. `off` selects
-the heuristic configuration. Effort is captured in the tuning query and does
-not affect compiled program identities. Compact MXFP4 W4A8
+seven-eighth and full rungs up to the cooperative residency bound (including
+`(sm_count + 1) // 2` on the two-CTA/SM repacked W4A8 decode ladder). On SM121,
+untuned repacked non-`packed_m32` M16/M32 decode defaults to
+`max_active_clusters=(sm_count + 1) // 2` for `(E=256, K=6144, N=1024,
+24 <= routed_rows <= 48)`, and compact W4A8 micro defaults use SM-relative
+ladder rungs that remain valid across SM counts. The default effort omits caps
+below a quarter of the ladder maximum, restricts small-SM (`sm_count <= 64`,
+`num_tokens <= 8`) compact W4A8 micro searches to exact-divisor and wave-aligned
+SM-relative rungs, omits `micro` candidates for `w4a8_mx` launches at
+`num_tokens >= 512`, and applies SM120 wide-M (`num_tokens >= 3072`) CSF prefill
+pruning only when `sm_count >= 128`. The audit effort lifts these efficiency
+predicates, races every rung, and retains capability-legal candidates. `off`
+selects the heuristic configuration. Effort is captured in the tuning query and
+does not affect compiled program identities. Compact MXFP4 W4A8
 retains reconstructed K128 scale words across both K64 pipeline steps.
 
 Packed FP4 W4A16 execution searches FC1/FC2 tile pairs, route-block sizes,
@@ -217,13 +241,34 @@ the same BF16 boundary and MXFP8 scale calculation.
 Native compact N64 MXFP4 W4A8 uses `fp4_e8m0_k32` weights with intermediate
 width congruent to 64 modulo 128. Its micro FC1 tuning controls are
 `micro_fc1_tile_n` (64 or 128), `micro_fc1_max_copy_groups` (1 or 2 pending
-copy groups), and `micro_fc1_pipeline_stages` (1 or 2). One stage requires
-one pending copy group. N128 tiles pair gate/up projections when the prepared
-token capacity is 4 through 8. For these paired projections,
-`compact_fuse_input_quantization=True` quantizes the input inside FC1; it
-requires BF16 I/O, SiLU gating, and hidden size divisible by 256. `False`
-uses a separate input-quantization launch. Both support inline or expanded
-scales when the corresponding scale layout is available.
+copy groups), `micro_fc1_pipeline_stages` (1 or 2), and `micro_fc1_coalesced`
+(`None` for device-default eligibility, `False` for direct uncoalesced launch,
+or `True` for expert-coalesced launch when `num_tokens <= 170` and
+`routed_rows <= 1024`). Default-effort autotuning races `micro_fc1_coalesced=True`
+only when the device default is uncoalesced (such as `M=1` on small-SM devices),
+while `audit` effort and explicit overrides expose both `False` and `True`. One
+stage requires one pending copy group. N128 tiles pair gate/up projections when
+coalesced or when the prepared token capacity is 4 through 8. For these paired
+projections, `compact_fuse_input_quantization=True` quantizes the input inside
+FC1; it requires BF16 I/O, SiLU gating, and hidden size divisible by 256 (and
+capacity 4 through 8 when `micro_fc1_coalesced=False`). `False` uses a separate
+input-quantization launch. Both support inline or expanded scales when the
+corresponding scale layout is available.
+
+For grouped split-materialized W4A8 MX M128 and packed-M32 dynamic plans,
+`w4a8_p1_group_n` (`(4, 6, 12)`, default `12`) and `w4a8_p2_group_n`
+(`(4, 8, 10, 16, 20, 40)`, default `8`) control Phase 1 and Phase 2 L2 output
+strip grouping (packed into the dynamic launch-policy word alongside a 24-bit
+`max_active_clusters` field supporting caps up to `16,777,214`). Default-effort
+autotuning keeps the canonical `(12, 8)` defaults, while `audit` effort and
+explicit overrides explore the full Cartesian product across all token counts.
+
+For SM120+ `nvfp4_decode_tc` micro plans, `nvfp4_decode_tc_fc1_warps` (`None`
+for the largest legal divisor of `hidden_size // 256` in `(1, 2, 4, 5, 6, 8)`,
+or an explicit divisor) controls FC1 K-split warp count per CTA alongside
+`nvfp4_decode_tc_chunk_groups`. Default-effort autotuning keeps `None` (the
+largest legal divisor), while `audit` effort and explicit overrides explore all
+legal divisors.
 
 `materialized_fc1_cta_budget` sets the compiler's resident-CTA target per SM
 and the FC1 launch-grid multiplier to 2 (default) or 3. Three requires dynamic
@@ -413,7 +458,11 @@ configuration. A `P8LaunchConfig` passed to `plan_execution` pins the choice
 and skips the race. The resident-grid cap has one owner per value: a cap
 configuration `0` selects the runtime's `grid_policy`, and a runtime built with
 `mac_override` pins its cap, which wins over any raced cap (the race then keeps
-the cap axis at `0` and rejects a configuration that names another).
+the cap axis at `0` and rejects a configuration that names another). Under
+`default` autotune effort, devices with `sm_count <= 128` race SM-relative
+sub-grid caps (`sm_count // 2` and `3 * sm_count // 4`) alongside `0` and full
+residency; on `0 < sm_count <= 64`, `mac=0` and `mac=sm_count` clamp identically
+and are deduplicated across `default` and `audit` efforts.
 
 Each capacity declares the arms its calls reach: three for the serving tile
 policy, because 1 and 2 tokens take the same direct arm (`select_tile(1)[0]`

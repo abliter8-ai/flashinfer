@@ -48,7 +48,7 @@ from b12x._lib.utils.device import current_cuda_stream
 import cutlass.cute as cute
 import cutlass
 from b12x._lib.utils.dtypes import cutlass_to_torch_dtype
-from b12x._lib.utils.device import get_active_sm_count
+from b12x._lib.utils import device as _b12x_device
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -70,16 +70,19 @@ from b12x._lib.dense_gemm.config import (
     _tile_major_cluster_limit,
 )
 from b12x._lib.dense_gemm._prefill_128x256 import (
+    _EVICT_C_THRESHOLD_BYTES,
     STREAMK_LOCKS_WORDS,
     STREAMK_MIN_K_TILES,
     Prefill128x256Mxfp8Kernel,
     Prefill128x256SwiGLUQuantKernel,
+    evict_c_threshold_bytes,
     prefill_128x256_pdl_enabled,
-    require_streamk_min_compute_sms,
     split_streamk_workspace,
+    streamk_launch_sm_scope,
     streamk_rem_tiles,
     streamk_should_auto_enable,
 )
+from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 from b12x._lib.dense_gemm.kernel import DenseGemmKernel
 from b12x._lib.dense_gemm.policy import _select_default_dense_gemm_plan
 
@@ -106,6 +109,20 @@ def _launch_raster_swizzle(launch) -> int:
         launch._n,
         launch._k,
     )
+
+
+def _sm_version_to_capability(
+    sm_version: Optional[str],
+) -> Optional[Tuple[int, int]]:
+    if not isinstance(sm_version, str):
+        return None
+    suffix = sm_version.strip().lower()
+    if suffix.startswith("sm_"):
+        suffix = suffix[3:]
+    suffix = suffix.rstrip("af")
+    if len(suffix) >= 2 and suffix.isdigit():
+        return (int(suffix[:-1]), int(suffix[-1]))
+    return None
 
 
 class _DenseGemmLaunch:
@@ -160,6 +177,7 @@ class _DenseGemmLaunch:
         prefill_atom_241: Optional[bool] = None,
         prefill_streamk: Optional[bool] = None,
         prefill_streamk_pdl: Optional[bool] = None,
+        l2_cache_bytes: Optional[int] = None,
     ):
         self._weight_only = weight_only
         self._weight_codec = weight_codec
@@ -297,6 +315,19 @@ class _DenseGemmLaunch:
                 "dense_gemm (128, 256) tile requires unswapped MXFP8 BK64 TMA "
                 "without split-K, residual/RoPE, PDL, or evict-first"
             )
+        if self._use_prefill_128x256 and not self._quantize_c:
+            self._prefill_128x256_l2_cache_bytes: Optional[int] = (
+                resolve_l2_cache_bytes(
+                    compute_capability=_sm_version_to_capability(sm_version),
+                    l2_cache_size=l2_cache_bytes,
+                )
+            )
+            self._prefill_128x256_evict_c_threshold_bytes = evict_c_threshold_bytes(
+                l2_cache_bytes=self._prefill_128x256_l2_cache_bytes
+            )
+        else:
+            self._prefill_128x256_l2_cache_bytes = None
+            self._prefill_128x256_evict_c_threshold_bytes = _EVICT_C_THRESHOLD_BYTES
         if not DenseGemmKernel.can_implement(
             ab_dtype,
             sf_dtype,
@@ -427,16 +458,26 @@ class _DenseGemmLaunch:
         ):
             key = key + (("oob_tile_skip", False),)
         if self._use_prefill_128x256:
-            key = key + (
-                (
-                    "prefill128x256_w323",
-                    self._prefill_128x256_v15,
-                    self._prefill_128x256_atom241,
-                    self._prefill_128x256_streamk,
-                    self._prefill_128x256_streamk_pdl,
-                    self._prefill_128x256_quantize_c,
-                ),
+            prefill_key: tuple[object, ...] = (
+                "prefill128x256_w323",
+                self._prefill_128x256_v15,
+                self._prefill_128x256_atom241,
+                self._prefill_128x256_streamk,
+                self._prefill_128x256_streamk_pdl,
+                self._prefill_128x256_quantize_c,
             )
+            if (
+                not self._quantize_c
+                and self._prefill_128x256_evict_c_threshold_bytes
+                != _EVICT_C_THRESHOLD_BYTES
+            ):
+                prefill_key = prefill_key + (
+                    (
+                        "evict_c_threshold_bytes",
+                        self._prefill_128x256_evict_c_threshold_bytes,
+                    ),
+                )
+            key = key + (prefill_key,)
         return key
 
     @cute.jit
@@ -958,6 +999,9 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+            l2_cache_bytes=(
+                None if self._quantize_c else self._prefill_128x256_l2_cache_bytes
+            ),
         )(
             a_tensor,
             b_tensor,
@@ -1073,6 +1117,9 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+            l2_cache_bytes=(
+                None if self._quantize_c else self._prefill_128x256_l2_cache_bytes
+            ),
         )(
             a_tensor,
             b_tensor,
@@ -1414,25 +1461,32 @@ def _get_compiled_prefill_128x256_swiglu_quant(
                 f"a_row_stride must be >= {k} and 16-byte aligned, got {a_row_stride}"
             )
         resolved_stream = cuda_stream_from_int_or_current(stream_int)
+        active_sms: Optional[int] = None
         sk_partials = None
         sk_locks = None
         max_sk_slots = 0
         if sk_enabled and streamk_workspace_gpu is not None:
             # Each 128x256 CTA consumes 256 gate+up weight rows and emits 128
             # fused SwiGLU output columns, matching tiles_n_const = n_half // 128
-            # in _prefill_128x256.py.
+            # in _prefill_128x256.py. Evaluate shape and workspace eligibility
+            # before querying the stream so pure-DP shapes avoid SM probes, then
+            # fall back to pure DP when the active SM partition (e.g., a CUDA
+            # Green Context stream) is narrower than the compiled Stream-K grid.
             rem_tiles = streamk_rem_tiles(m, n_half, 1, k, sm_count, tile_n=128)
             if rem_tiles > 0:
-                sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
+                cand_partials, cand_locks, cand_slots = split_streamk_workspace(
                     streamk_workspace_gpu, rem_tiles
                 )
-        if max_sk_slots > 0:
-            require_streamk_min_compute_sms(
-                sm_count,
-                device=a_tensor_gpu.device,
-                stream=resolved_stream,
-                owner="Prefill128x256SwiGLUQuantKernel (Stream-K)",
-            )
+                if cand_slots > 0:
+                    active_sms = _b12x_device.get_active_sm_count(
+                        a_tensor_gpu.device, stream=resolved_stream
+                    )
+                    if active_sms >= sm_count:
+                        sk_partials, sk_locks, max_sk_slots = (
+                            cand_partials,
+                            cand_locks,
+                            cand_slots,
+                        )
         ptrs = _ptrs(
             a_tensor_gpu,
             b_tensor_gpu,
@@ -1445,7 +1499,17 @@ def _get_compiled_prefill_128x256_swiglu_quant(
             sk_partials if sk_partials is not None else alpha_tensor_gpu,
             sk_locks if sk_locks is not None else alpha_tensor_gpu,
         )
-        compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+        if max_sk_slots > 0:
+            with streamk_launch_sm_scope(
+                sm_count,
+                device=a_tensor_gpu.device,
+                stream=resolved_stream,
+                available_sms=active_sms,
+                owner="Prefill128x256SwiGLUQuantKernel (Stream-K)",
+            ):
+                compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+        else:
+            compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
 
     return attach_programs(tensor_api, compiled_kernel)
 
@@ -2519,7 +2583,7 @@ def dense_gemm_fused_quant_a_grouped(
         cos_sin_cache = source
         positions_dtype = cutlass.Int64
         cos_sin_dtype = cutlass.BFloat16
-    sm_count = get_active_sm_count(source.device)
+    sm_count = _b12x_device.get_active_sm_count(source.device)
     if mma_tiler_mn is None:
         plan = _select_default_dense_gemm_plan(
             m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m
@@ -2725,6 +2789,7 @@ def _get_compiled_dense_gemm(
     prefill_v15: Optional[bool] = None,
     prefill_atom_241: Optional[bool] = None,
     prefill_streamk: Optional[bool] = None,
+    l2_cache_bytes: Optional[int] = None,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -2908,6 +2973,15 @@ def _get_compiled_dense_gemm(
             if mma_tiler_mn == (128, 256)
             else False
         ),
+        l2_cache_bytes=(
+            resolve_l2_cache_bytes(
+                device_ordinal,
+                compute_capability=_sm_version_to_capability(sm_version),
+                l2_cache_size=l2_cache_bytes,
+            )
+            if mma_tiler_mn == (128, 256) and not quantize_c
+            else None
+        ),
     )
     if (
         weight_only is not None or weight_codec is not None
@@ -3042,6 +3116,7 @@ def _get_compiled_dense_gemm(
         nonlocal compiled_kernel
         if launch._use_prefill_128x256:
             resolved_stream = cuda_stream_from_int_or_current(stream_int)
+            active_sms: Optional[int] = None
             sk_partials = None
             sk_locks = None
             max_sk_slots = 0
@@ -3072,16 +3147,19 @@ def _get_compiled_dense_gemm(
                     else 0
                 )
                 if rem_tiles > 0:
-                    sk_partials, sk_locks, max_sk_slots = split_streamk_workspace(
+                    cand_partials, cand_locks, cand_slots = split_streamk_workspace(
                         streamk_workspace_gpu, rem_tiles
                     )
-            if max_sk_slots > 0:
-                require_streamk_min_compute_sms(
-                    launch._max_active_clusters,
-                    device=a_tensor_gpu.device,
-                    stream=resolved_stream,
-                    owner="Prefill128x256Mxfp8Kernel (Stream-K)",
-                )
+                    if cand_slots > 0:
+                        active_sms = _b12x_device.get_active_sm_count(
+                            a_tensor_gpu.device, stream=resolved_stream
+                        )
+                        if active_sms >= launch._max_active_clusters:
+                            sk_partials, sk_locks, max_sk_slots = (
+                                cand_partials,
+                                cand_locks,
+                                cand_slots,
+                            )
             ptrs = _make_p128x256_ptrs(
                 [
                     a_tensor_gpu,
@@ -3102,9 +3180,20 @@ def _get_compiled_dense_gemm(
                         f"strided_a row stride must be >= {input_k_val} and 16-byte aligned, "
                         f"got {a_row_stride}"
                     )
-                compiled_kernel(*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+                launch_args = (*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
             else:
-                compiled_kernel(*ptrs, m, max_sk_slots, resolved_stream)
+                launch_args = (*ptrs, m, max_sk_slots, resolved_stream)
+            if max_sk_slots > 0:
+                with streamk_launch_sm_scope(
+                    launch._max_active_clusters,
+                    device=a_tensor_gpu.device,
+                    stream=resolved_stream,
+                    available_sms=active_sms,
+                    owner="Prefill128x256Mxfp8Kernel (Stream-K)",
+                ):
+                    compiled_kernel(*launch_args)
+            else:
+                compiled_kernel(*launch_args)
             return result_tensor
 
         ptrs = _make_runtime_pointers(

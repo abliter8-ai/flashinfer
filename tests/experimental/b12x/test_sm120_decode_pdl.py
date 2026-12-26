@@ -547,8 +547,94 @@ def test_pdl_ast_contract_all_decode_kernels() -> None:
 
 
 def test_mxfp8_tc_gemv_no_global_loads_before_pdl_wait_ast() -> None:
-    """MXFP8MultiRowTCGemvKernel must not issue weight/scale/activation loads before
-    griddepcontrol_wait() in either the n_tiles == 1 or n_tiles == 2 branch."""
+    """MXFP8MultiRowTCGemvKernel waits before all unguarded loads; pre-wait loads are
+    strictly weight/scale prefetches gated on self.rhs_prefetch_ready."""
+    from b12x.gemm.blockscaled._epilogues import prepare_tc_gemv_rope
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
+        MXFP8MultiRowTCGemvKernel,
+        compile_mxfp8_tc_gemv,
+        compile_mxfp8_tc_gemv_rope,
+    )
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery
+    from b12x.gemm.wo_projection._preparation import compile_a16_wo_b
+    from b12x.gemm.wo_projection._tuning import WoProjectionQuery
+
+    assert (
+        inspect.signature(MXFP8MultiRowTCGemvKernel.__init__)
+        .parameters["rhs_prefetch_ready"]
+        .default
+        is False
+    )
+    assert (
+        inspect.signature(compile_mxfp8_tc_gemv)
+        .parameters["rhs_prefetch_ready"]
+        .default
+        is False
+    )
+    assert (
+        inspect.signature(compile_mxfp8_tc_gemv_rope)
+        .parameters["rhs_prefetch_ready"]
+        .default
+        is False
+    )
+    assert (
+        inspect.signature(compile_a16_wo_b).parameters["rhs_prefetch_ready"].default
+        is False
+    )
+    assert (
+        inspect.signature(prepare_tc_gemv_rope).parameters["rhs_prefetch_ready"].default
+        is None
+    )
+    assert BlockscaledQuery.__dataclass_fields__["rhs_prefetch_ready"].default is False
+    assert WoProjectionQuery.__dataclass_fields__["rhs_prefetch_ready"].default is False
+    assert (
+        MXFP8MultiRowTCGemvKernel(
+            16, 128, 128, 1, use_pdl=False, rhs_prefetch_ready=True
+        ).rhs_prefetch_ready
+        is False
+    )
+    assert (
+        MXFP8MultiRowTCGemvKernel(
+            16, 128, 128, 1, use_pdl=True, rhs_prefetch_ready=True
+        ).rhs_prefetch_ready
+        is True
+    )
+    with pytest.raises(TypeError, match="rhs_prefetch_ready must be a boolean"):
+        MXFP8MultiRowTCGemvKernel(
+            16,
+            128,
+            128,
+            1,
+            use_pdl=True,
+            rhs_prefetch_ready="False",  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="rhs_prefetch_ready must be a boolean"):
+        compile_mxfp8_tc_gemv(
+            0,
+            16,
+            128,
+            128,
+            8,
+            1,
+            4,
+            16,
+            use_pdl=True,
+            rhs_prefetch_ready="False",  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="rhs_prefetch_ready must be a boolean"):
+        compile_mxfp8_tc_gemv_rope(
+            0,
+            128,
+            128,
+            128,
+            8,
+            1,
+            4,
+            16,
+            use_pdl=True,
+            rhs_prefetch_ready=1,  # type: ignore[arg-type]
+        )
+
     b12x_root = Path(inspect.getfile(mla_kernel)).parents[3]
     path = b12x_root / "gemm" / "blockscaled" / "_mxfp8_tc_gemv.py"
     tree = ast.parse(path.read_text(), filename=str(path))
@@ -562,6 +648,11 @@ def test_mxfp8_tc_gemv_no_global_loads_before_pdl_wait_ast() -> None:
                     break
     assert kernel_fn is not None, "MXFP8MultiRowTCGemvKernel.kernel not found"
 
+    rhs_prefetch_load_names = {
+        "_load_weight_v8_u32",
+        "_load_weight_v8_u32_checked",
+        "_load_u8",
+    }
     global_load_names = {
         "_load_weight_v8_u32",
         "_load_weight_v8_u32_checked",
@@ -588,7 +679,9 @@ def test_mxfp8_tc_gemv_no_global_loads_before_pdl_wait_ast() -> None:
         return ""
 
     # Locate the top-level `if cutlass.const_expr(self.n_tiles == 1):` split and check
-    # both branches independently: first global load line must come strictly after wait.
+    # both branches independently: unguarded global loads must follow wait, and any
+    # pre-wait loads must sit inside a self.rhs_prefetch_ready guard and only read
+    # immutable weights/scales (never activations).
     n_tiles_if = None
     for stmt in kernel_fn.body:
         if isinstance(stmt, ast.If) and "n_tiles == 1" in ast.unparse(stmt.test):
@@ -601,25 +694,98 @@ def test_mxfp8_tc_gemv_no_global_loads_before_pdl_wait_ast() -> None:
         ("n_tiles==2", n_tiles_if.orelse),
     ):
         wait_lines: list[int] = []
-        load_lines: list[int] = []
+        unguarded_load_lines: list[int] = []
+        prefetch_lines: list[int] = []
+        prefetch_blocks = 0
         for stmt in stmts:
+            if isinstance(stmt, ast.If) and "self.rhs_prefetch_ready" in ast.unparse(
+                stmt.test
+            ):
+                prefetch_blocks += 1
+                prefetch_lines.append(stmt.lineno)
+                assert not stmt.orelse, (
+                    f"MXFP8MultiRowTCGemvKernel ({branch_name}) rhs_prefetch_ready block must not have else"
+                )
+                cond = stmt.test
+                if (
+                    isinstance(cond, ast.Call)
+                    and _call_name(cond) == "const_expr"
+                    and len(cond.args) == 1
+                ):
+                    cond = cond.args[0]
+                assert isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And), (
+                    f"MXFP8MultiRowTCGemvKernel ({branch_name}) pre-wait guard must be a conjunction: "
+                    f"{ast.unparse(stmt.test)}"
+                )
+                conjuncts = {ast.unparse(v) for v in cond.values}
+                assert "self.use_pdl" in conjuncts, (
+                    f"MXFP8MultiRowTCGemvKernel ({branch_name}) pre-wait guard must positively require "
+                    f"self.use_pdl: {ast.unparse(stmt.test)}"
+                )
+                assert "self.rhs_prefetch_ready" in conjuncts, (
+                    f"MXFP8MultiRowTCGemvKernel ({branch_name}) pre-wait guard must positively require "
+                    f"self.rhs_prefetch_ready: {ast.unparse(stmt.test)}"
+                )
+                forbidden_pre_wait_names = {
+                    "x",
+                    "x_base",
+                    "x_ptr0",
+                    "out",
+                    "out_base",
+                    "cos_sin",
+                    "scratch",
+                    "flags",
+                }
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Call):
+                        cname = _call_name(sub)
+                        if cname in global_load_names:
+                            assert cname in rhs_prefetch_load_names, (
+                                f"MXFP8MultiRowTCGemvKernel ({branch_name}) pre-wait rhs_prefetch_ready "
+                                f"block issued non-RHS load {cname} at line {sub.lineno}"
+                            )
+                            arg_names = {
+                                node.id
+                                for arg in sub.args
+                                for node in ast.walk(arg)
+                                if isinstance(node, ast.Name)
+                            }
+                            assert not (arg_names & forbidden_pre_wait_names), (
+                                f"MXFP8MultiRowTCGemvKernel ({branch_name}) pre-wait load {cname} "
+                                f"referenced non-RHS operand(s) {sorted(arg_names & forbidden_pre_wait_names)} "
+                                f"at line {sub.lineno}"
+                            )
+                continue
             for sub in ast.walk(stmt):
                 if isinstance(sub, ast.Call):
                     cname = _call_name(sub)
                     if cname == "griddepcontrol_wait":
                         wait_lines.append(sub.lineno)
                     elif cname in global_load_names:
-                        load_lines.append(sub.lineno)
+                        unguarded_load_lines.append(sub.lineno)
         assert wait_lines, (
             f"MXFP8MultiRowTCGemvKernel ({branch_name}) missing griddepcontrol_wait"
         )
-        assert load_lines, (
+        assert unguarded_load_lines, (
             f"MXFP8MultiRowTCGemvKernel ({branch_name}) found no global loads"
         )
-        assert min(wait_lines) < min(load_lines), (
+        assert min(wait_lines) < min(unguarded_load_lines), (
             f"MXFP8MultiRowTCGemvKernel ({branch_name}) loads global memory at line "
-            f"{min(load_lines)} before griddepcontrol_wait at line {min(wait_lines)}"
+            f"{min(unguarded_load_lines)} before griddepcontrol_wait at line {min(wait_lines)}"
         )
+        if branch_name == "n_tiles==1":
+            assert prefetch_blocks == 1, (
+                "MXFP8MultiRowTCGemvKernel (n_tiles==1) missing pre-wait rhs_prefetch_ready block"
+            )
+            assert max(prefetch_lines) < min(wait_lines), (
+                f"MXFP8MultiRowTCGemvKernel ({branch_name}) rhs_prefetch_ready block at line "
+                f"{max(prefetch_lines)} must precede griddepcontrol_wait at line {min(wait_lines)}"
+            )
+        else:
+            assert prefetch_blocks == 0, (
+                f"MXFP8MultiRowTCGemvKernel ({branch_name}) unexpectedly has "
+                f"{prefetch_blocks} pre-wait rhs_prefetch_ready block(s)"
+            )
 
 
 def test_pdl_producer_launch_dependents_contract() -> None:
@@ -2489,8 +2655,6 @@ def test_pdl_chained_producer_edges_sm120(monkeypatch: pytest.MonkeyPatch) -> No
         k_cache=k_cache_bf16,
         v_cache=v_cache_bf16,
         slot_mapping=slots,
-        k_scale=torch.ones((1,), dtype=torch.float32, device=device),
-        v_scale=torch.ones((1,), dtype=torch.float32, device=device),
     )
     with PreparationSession(device=device, autotune=False) as sess:
         bf16_plan = sess.prepare(
@@ -3006,3 +3170,554 @@ def test_mla_preparation_pdl_keys_invalidate_for_h24_decode_global_toggle_cpu(
 
     assert k_cs_unset != k_cs_on
     assert k_sp_unset != k_sp_on
+
+
+def test_mxfp8_tc_gemv_rhs_prefetch_ready_preparation_wiring_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Public preparation entry points default rhs_prefetch_ready=False and wire opt-in True."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from b12x._lib import compile_plan, program_cache
+    from b12x._lib.utils import dsmem
+    from b12x.gemm.blockscaled import _epilogues as bs_epi
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as mxfp8_mod
+    from b12x.gemm.blockscaled import _preparation as bs_prep
+    from b12x.gemm.blockscaled import _tuning as bs_tuning
+    from b12x.gemm.wo_projection import _preparation as wo_prep
+    from b12x.gemm.wo_projection import _tc_gemv as wo_tc
+    from b12x.gemm.wo_projection import _tuning as wo_tuning
+    from b12x.preparation import DetectedDevice, DeviceIdentity
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(dsmem, "device_cluster_launch_supported", lambda _dev: False)
+    monkeypatch.setenv("B12X_MXFP8_TC_GEMV_PDL", "1")
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+
+    # 1. BlockscaledQuery, query_from_call, plan_regimes, and compile_packed.
+    default_q = bs_tuning.BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=1792,
+        activation_mode="a16",
+    )
+    optin_q = bs_tuning.BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=1792,
+        activation_mode="a16",
+        rhs_prefetch_ready=True,
+    )
+    assert default_q.rhs_prefetch_ready is False
+    assert optin_q.rhs_prefetch_ready is True
+    bs_tuning._validate_query(default_q, None)
+    bs_tuning._validate_query(optin_q, None)
+    with pytest.raises(TypeError, match="RHS prefetch readiness"):
+        bs_tuning._validate_query(
+            bs_tuning.BlockscaledQuery(
+                recipe="mxfp8",
+                num_tokens=8,
+                in_features=5120,
+                padded_in_features=5120,
+                out_features=1792,
+                activation_mode="a16",
+                rhs_prefetch_ready="yes",  # type: ignore[arg-type]
+            ),
+            None,
+        )
+
+    # query_from_call packed BF16 path defaults False, accepts opt-in True, rejects non-bool.
+    from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+
+    fake_rows = SimpleNamespace(
+        values=torch.empty((1792, 5120), dtype=torch.float8_e4m3fn),
+        scale_mma=torch.empty((1,), dtype=torch.uint8),
+    )
+    fake_mxfp8_w = MXFP8LinearWeight(
+        weight=fake_rows,  # type: ignore[arg-type]
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=1792,
+    )
+    src_bf16 = torch.empty((8, 5120), dtype=torch.bfloat16)
+    q_call_default = bs_prep.query_from_call(src_bf16, fake_mxfp8_w)
+    q_call_optin = bs_prep.query_from_call(
+        src_bf16, fake_mxfp8_w, rhs_prefetch_ready=True
+    )
+    assert q_call_default.rhs_prefetch_ready is False
+    assert q_call_optin.rhs_prefetch_ready is True
+    with pytest.raises(TypeError, match="RHS prefetch readiness"):
+        bs_prep.query_from_call(src_bf16, fake_mxfp8_w, rhs_prefetch_ready=1)
+
+    # plan_regimes preserves rhs_prefetch_ready across exact and capacity child plans.
+    regimes = bs_prep.plan_regimes(optin_q, exact_m=(1, 4))
+    assert all(
+        child.query.rhs_prefetch_ready is True for child in regimes.variants.values()
+    )
+    regimes_default = bs_prep.plan_regimes(default_q, exact_m=(1, 4))
+    assert all(
+        child.query.rhs_prefetch_ready is False
+        for child in regimes_default.variants.values()
+    )
+
+    # Heuristic no-plan execution (_ops._execute) constructs BlockscaledQuery with
+    # rhs_prefetch_ready=False so unvalidated runtime weights stay PDL-safe.
+    from b12x.gemm.blockscaled import _ops as bs_ops
+
+    captured_heuristic_queries: list[bs_tuning.BlockscaledQuery] = []
+
+    def fake_heuristic_plan(q, _dev):
+        captured_heuristic_queries.append(q)
+        raise StopIteration
+
+    monkeypatch.setattr(bs_prep, "heuristic_plan", fake_heuristic_plan)
+    with pytest.raises(StopIteration):
+        bs_ops._execute(
+            src_bf16,
+            fake_rows.values,
+            fake_rows.scale_mma,
+            None,
+            None,
+            None,
+            None,
+            "none",
+            None,
+            0,
+            "a16",
+        )
+    assert len(captured_heuristic_queries) == 1
+    assert captured_heuristic_queries[0].rhs_prefetch_ready is False
+
+    tc_calls: list[tuple[tuple, dict]] = []
+
+    def fake_compile_mxfp8(*args, **kwargs):
+        key = compile_plan.ProgramKey("cute", f"{len(tc_calls):064x}", "mxfp8")
+        prog = compile_plan.CompiledCuTeProgram(lambda: None, key)
+        fn = compile_plan.attach_programs(lambda *_a: None, prog)
+        fn.use_dsmem = False
+        tc_calls.append((args, kwargs))
+        return fn
+
+    monkeypatch.setattr(mxfp8_mod, "compile_mxfp8_tc_gemv", fake_compile_mxfp8)
+
+    cfg_tc = bs_tuning.BlockscaledConfig(
+        mode="a16", a16_backend="tc_gemv", split_k=1, mma_warps=4, tile_n=16
+    )
+    scope = program_cache.PreparationProgramCache()
+    try:
+        with scope.activate():
+            progs_def = bs_prep.compile_packed(
+                bs_prep._compile_query_payload(default_q),
+                cfg_tc.to_dict(),
+                None,
+                None,
+                0,
+                188,
+                (12, 0),
+            )
+            progs_opt = bs_prep.compile_packed(
+                bs_prep._compile_query_payload(optin_q),
+                cfg_tc.to_dict(),
+                None,
+                None,
+                0,
+                188,
+                (12, 0),
+            )
+            assert progs_def["gemm"] is not progs_opt["gemm"]
+            assert len(tc_calls) == 2
+            assert tc_calls[0][1]["rhs_prefetch_ready"] is False
+            assert tc_calls[1][1]["rhs_prefetch_ready"] is True
+    finally:
+        scope.clear()
+
+    # 2. prepare_tc_gemv_rope defaults False, inherits plan.query, honors explicit bool overrides.
+    rope_calls: list[tuple[tuple, dict]] = []
+
+    def fake_compile_rope(*args, **kwargs):
+        rope_calls.append((args, kwargs))
+        return object()
+
+    monkeypatch.setattr(bs_epi, "compile_mxfp8_tc_gemv_rope", fake_compile_rope)
+    monkeypatch.setattr(bs_epi, "load_programs", lambda _v: None)
+
+    def _fake_plan(query):
+        state = SimpleNamespace(
+            config=cfg_tc,
+            query=query,
+            device=torch.device("cuda", 0),
+            tc_flags=None,
+        )
+        return SimpleNamespace(prepared=SimpleNamespace(state=state))
+
+    bs_epi.prepare_tc_gemv_rope(_fake_plan(default_q), head_dim=512)
+    bs_epi.prepare_tc_gemv_rope(_fake_plan(optin_q), head_dim=512)
+    bs_epi.prepare_tc_gemv_rope(
+        _fake_plan(default_q), head_dim=512, rhs_prefetch_ready=True
+    )
+    bs_epi.prepare_tc_gemv_rope(
+        _fake_plan(optin_q), head_dim=512, rhs_prefetch_ready=False
+    )
+    assert [kw["rhs_prefetch_ready"] for _, kw in rope_calls] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    with pytest.raises(TypeError, match="RHS prefetch readiness"):
+        bs_epi.prepare_tc_gemv_rope(
+            _fake_plan(default_q),
+            head_dim=512,
+            rhs_prefetch_ready=1,  # type: ignore[arg-type]
+        )
+
+    # 3. wo_projection.plan and compile_a16_wo_b default False and opt-in via invocation.
+    caps = wo_prep.WOProjectionScratchCaps(
+        device="cpu",
+        max_tokens=8,
+        groups=2,
+        group_width=4096,
+        rank=1024,
+        hidden=5120,
+    )
+    wo_cfg = wo_tuning.WoProjectionConfig(
+        backend="a16_tc_gemv",
+        decode_tile_n=16,
+        wo_a_split_k=1,
+        wo_b_split_k=1,
+        wo_a_warps=4,
+        wo_b_warps=4,
+    )
+    wo_plan_def = wo_prep.plan(caps, override=wo_cfg)
+    wo_plan_opt = wo_prep.plan(
+        caps, invocation={"rhs_prefetch_ready": True}, override=wo_cfg
+    )
+    assert wo_plan_def.query.rhs_prefetch_ready is False
+    assert wo_plan_opt.query.rhs_prefetch_ready is True
+    wo_tuning._validate_query(wo_plan_def.query, None)
+    wo_tuning._validate_query(wo_plan_opt.query, None)
+    with pytest.raises(TypeError, match="WO rhs_prefetch_ready"):
+        wo_prep.plan(caps, invocation={"rhs_prefetch_ready": "yes"})
+    with pytest.raises(TypeError, match="WO rhs_prefetch_ready"):
+        wo_tuning._validate_query(
+            wo_tuning.WoProjectionQuery(
+                dtype="bfloat16",
+                max_tokens=8,
+                groups=2,
+                group_width=4096,
+                rank=1024,
+                hidden=5120,
+                rhs_prefetch_ready=1,  # type: ignore[arg-type]
+            ),
+            None,
+        )
+    with pytest.raises(TypeError, match="WO rhs_prefetch_ready"):
+        wo_prep.compile_a16_wo_b(
+            0,
+            5120,
+            2048,
+            2048,
+            8,
+            1,
+            4,
+            16,
+            rhs_prefetch_ready="yes",  # type: ignore[arg-type]
+        )
+
+    dev = DetectedDevice(0, DeviceIdentity("nvidia", (12, 0), 188, "synthetic SM120"))
+    jobs_def = wo_plan_def._compile_jobs(wo_cfg, dev)
+    jobs_opt = wo_plan_opt._compile_jobs(wo_cfg, dev)
+    assert len(jobs_def[1].args) == 9
+    assert jobs_def[1].kwargs == ()
+    assert len(jobs_opt[1].args) == 9
+    assert jobs_opt[1].kwargs == (("rhs_prefetch_ready", True),)
+
+    def fake_woa(*_args, **_kwargs):
+        key = compile_plan.ProgramKey("cute", "f" * 64, "woa")
+        prog = compile_plan.CompiledCuTeProgram(lambda: None, key)
+        fn = compile_plan.attach_programs(lambda *_a: None, prog)
+        fn.use_dsmem = False
+        return fn
+
+    monkeypatch.setattr(wo_tc, "compile_grouped_woa_tc_gemv", fake_woa)
+    monkeypatch.setattr(wo_prep, "load_programs", lambda _v: None)
+
+    tc_calls.clear()
+    scope_wo = program_cache.PreparationProgramCache()
+    try:
+        with scope_wo.activate():
+            def_job_b = jobs_def[1].invoke()
+            opt_job_b = jobs_opt[1].invoke()
+            def_mat = wo_plan_def._materialize(SimpleNamespace(config=wo_cfg), dev)
+            opt_mat = wo_plan_opt._materialize(SimpleNamespace(config=wo_cfg), dev)
+            assert def_mat.a16_wo_b is def_job_b
+            assert opt_mat.a16_wo_b is opt_job_b
+            assert def_job_b is not opt_job_b
+            assert [kw["rhs_prefetch_ready"] for _, kw in tc_calls] == [False, True]
+    finally:
+        scope_wo.clear()
+
+
+def test_mxfp8_tc_gemv_rhs_prefetch_ready_cache_normalization_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """use_pdl=False normalizes rhs_prefetch_ready=True/False to one cache entry; use_pdl=True separates them."""
+    from contextlib import nullcontext
+
+    from b12x._lib import compile_plan
+    from b12x.gemm.blockscaled import _mxfp8_tc_gemv as mxfp8_mod
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+    monkeypatch.setattr(mxfp8_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(mxfp8_mod, "make_ptr", lambda *_a, **_kw: object())
+
+    compiled_specs: list[tuple[str, int, str]] = []
+
+    def fake_b12x_compile(_kernel, *_args, compile_spec=None, **_kwargs):
+        idx = len(compiled_specs)
+        compiled_specs.append(
+            (compile_spec.kernel_id, compile_spec.version, compile_spec.hash_key)
+        )
+        return compile_plan.CompiledCuTeProgram(
+            lambda *_a: None,
+            compile_plan.ProgramKey("cute", f"{idx:064x}", compile_spec.kernel_id),
+        )
+
+    monkeypatch.setattr(mxfp8_mod, "b12x_compile", fake_b12x_compile)
+
+    compile_mxfp8_tc_gemv.cache_clear()
+    compile_mxfp8_tc_gemv_rope.cache_clear()
+    try:
+        fn_nopdl_f = compile_mxfp8_tc_gemv(
+            0, 1792, 5120, 5120, 8, 1, 8, 16, use_pdl=False, rhs_prefetch_ready=False
+        )
+        fn_nopdl_t = compile_mxfp8_tc_gemv(
+            0, 1792, 5120, 5120, 8, 1, 8, 16, use_pdl=False, rhs_prefetch_ready=True
+        )
+        assert fn_nopdl_t is fn_nopdl_f
+        assert len(compiled_specs) == 1
+        assert compiled_specs[0][:2] == ("gemm.blockscaled.mxfp8_tc_gemv", 22)
+
+        fn_pdl_f = compile_mxfp8_tc_gemv(
+            0, 1792, 5120, 5120, 8, 1, 8, 16, use_pdl=True, rhs_prefetch_ready=False
+        )
+        fn_pdl_t = compile_mxfp8_tc_gemv(
+            0, 1792, 5120, 5120, 8, 1, 8, 16, use_pdl=True, rhs_prefetch_ready=True
+        )
+        assert fn_pdl_t is not fn_pdl_f
+        assert len(compiled_specs) == 3
+        assert compiled_specs[1] != compiled_specs[2]
+
+        rope_nopdl_f = compile_mxfp8_tc_gemv_rope(
+            0, 1024, 5120, 5120, 8, 1, 4, 16, use_pdl=False, rhs_prefetch_ready=False
+        )
+        rope_nopdl_t = compile_mxfp8_tc_gemv_rope(
+            0, 1024, 5120, 5120, 8, 1, 4, 16, use_pdl=False, rhs_prefetch_ready=True
+        )
+        assert rope_nopdl_t is rope_nopdl_f
+        assert len(compiled_specs) == 4
+        assert compiled_specs[3][:2] == ("gemm.blockscaled.mxfp8_tc_gemv_rope", 16)
+
+        rope_pdl_f = compile_mxfp8_tc_gemv_rope(
+            0, 1024, 5120, 5120, 8, 1, 4, 16, use_pdl=True, rhs_prefetch_ready=False
+        )
+        rope_pdl_t = compile_mxfp8_tc_gemv_rope(
+            0, 1024, 5120, 5120, 8, 1, 4, 16, use_pdl=True, rhs_prefetch_ready=True
+        )
+        assert rope_pdl_t is not rope_pdl_f
+        assert len(compiled_specs) == 6
+        assert compiled_specs[4] != compiled_specs[5]
+    finally:
+        compile_mxfp8_tc_gemv.cache_clear()
+        compile_mxfp8_tc_gemv_rope.cache_clear()
+
+
+@torch.inference_mode()
+def test_mxfp8_tc_gemv_rhs_prefetch_ready_parity() -> None:
+    """Verify rhs_prefetch_ready=True preserves 0-ULP parity, 0/10 delayed-activation
+    corruptions, and distinct compile cache entries under consumer PDL."""
+    device = _require_sm120()
+    ordinal = int(device.index or 0)
+    gen = torch.Generator(device="cpu").manual_seed(2029)
+
+    # 1. 0-ULP parity for plain and fused-RoPE with rhs_prefetch_ready=True.
+    m, n, k, sk = 8, 1792, 5120, 1
+    x_src = (torch.randn((m, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    x_buf = torch.empty_like(x_src)
+    w, s = _make_mxfp8_weight(n, k, device, seed=601)
+    out_off = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out_pre = torch.empty_like(out_off)
+    fn_off = compile_mxfp8_tc_gemv(ordinal, n, k, k, m, sk, 8, 16, use_pdl=False)
+    fn_pre = compile_mxfp8_tc_gemv(
+        ordinal, n, k, k, m, sk, 8, 16, use_pdl=True, rhs_prefetch_ready=True
+    )
+    fn_nopre = compile_mxfp8_tc_gemv(
+        ordinal, n, k, k, m, sk, 8, 16, use_pdl=True, rhs_prefetch_ready=False
+    )
+    assert fn_pre is not fn_nopre
+    fn_off(x_src, w, s, out_off, None, None, None)
+    fn_pre(x_src, w, s, out_pre, None, None, None)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_pre.view(torch.uint16), out_off.view(torch.uint16))
+
+    # 1b. Multi-M-tile parity (m=16, max_m_tiles=2 -> _load_weight_v8_u32_checked)
+    #     and single pair-step boundary (k=1024, sk=1, warps=8 -> pair_steps=1).
+    m_multi = 16
+    x_multi = (torch.randn((m_multi, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    out_m_off = torch.empty((m_multi, n), dtype=torch.bfloat16, device=device)
+    out_m_pre = torch.empty_like(out_m_off)
+    compile_mxfp8_tc_gemv(ordinal, n, k, k, m_multi, sk, 8, 16, use_pdl=False)(
+        x_multi, w, s, out_m_off, None, None, None
+    )
+    compile_mxfp8_tc_gemv(
+        ordinal, n, k, k, m_multi, sk, 8, 16, use_pdl=True, rhs_prefetch_ready=True
+    )(x_multi, w, s, out_m_pre, None, None, None)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_m_pre.view(torch.uint16), out_m_off.view(torch.uint16))
+
+    k_ps1, n_ps1 = 1024, 1024
+    x_ps1 = (torch.randn((m, k_ps1), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w_ps1, s_ps1 = _make_mxfp8_weight(n_ps1, k_ps1, device, seed=603)
+    out_ps1_off = torch.empty((m, n_ps1), dtype=torch.bfloat16, device=device)
+    out_ps1_pre = torch.empty_like(out_ps1_off)
+    compile_mxfp8_tc_gemv(ordinal, n_ps1, k_ps1, k_ps1, m, 1, 8, 16, use_pdl=False)(
+        x_ps1, w_ps1, s_ps1, out_ps1_off, None, None, None
+    )
+    compile_mxfp8_tc_gemv(
+        ordinal,
+        n_ps1,
+        k_ps1,
+        k_ps1,
+        m,
+        1,
+        8,
+        16,
+        use_pdl=True,
+        rhs_prefetch_ready=True,
+    )(x_ps1, w_ps1, s_ps1, out_ps1_pre, None, None, None)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_ps1_pre.view(torch.uint16), out_ps1_off.view(torch.uint16))
+
+    # 2. Delayed activation producer must have 0/10 corruptions when RHS is static.
+    x_nbytes = x_src.numel() * x_src.element_size()
+    grid = (triton.cdiv(x_nbytes, 1024),)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (x_buf.zero_(), out_pre.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[grid](
+                x_src.view(torch.uint8).view(-1),
+                x_buf.view(torch.uint8).view(-1),
+                x_nbytes,
+                DELAY_NS=300_000,
+                launch_pdl=True,
+            ),
+            fn_pre(x_buf, w, s, out_pre, None, None, None),
+        ),
+        check_fn=lambda: torch.equal(
+            out_pre.view(torch.uint16), out_off.view(torch.uint16)
+        ),
+        label="mxfp8_rhs_prefetch_delayed_act",
+    )
+
+    # 3. Fused-RoPE parity with rhs_prefetch_ready=True.
+    nr, sk_r = 1024, 2
+    wr, sr = _make_mxfp8_weight(nr, k, device, seed=602)
+    cs = torch.randn((m, 64), generator=gen, dtype=torch.float32).to(device)
+    sc = torch.empty(
+        mxfp8_tc_gemv_workspace_bytes(m, nr, sk_r) // 4,
+        dtype=torch.float32,
+        device=device,
+    )
+    fl = torch.zeros(
+        mxfp8_tc_gemv_flags_bytes(nr, sk_r) // 4, dtype=torch.uint32, device=device
+    )
+    out_r_off = torch.empty((m, nr), dtype=torch.bfloat16, device=device)
+    out_r_pre = torch.empty_like(out_r_off)
+    compile_mxfp8_tc_gemv_rope(ordinal, nr, k, k, m, sk_r, 4, use_pdl=False)(
+        x_src, wr, sr, out_r_off, cs, sc, fl, None
+    )
+    fl.zero_()
+    compile_mxfp8_tc_gemv_rope(
+        ordinal, nr, k, k, m, sk_r, 4, use_pdl=True, rhs_prefetch_ready=True
+    )(x_src, wr, sr, out_r_pre, cs, sc, fl, None)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_r_pre.view(torch.uint16), out_r_off.view(torch.uint16))
+
+
+@torch.inference_mode()
+def test_mxfp8_tc_gemv_rhs_prefetch_ready_sass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify rhs_prefetch_ready=True emits pre-ACQBULK weight/scale LDGs with zero LDG.E.CONSTANT."""
+    device = _require_sm120()
+    cuobjdump = _find_cuobjdump()
+    if cuobjdump is None:
+        pytest.skip("cuobjdump not available")
+    ordinal = int(device.index or 0)
+    cache_dir = tmp_path / "mxfp8_prefetch_sass"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    clear_compile_cache()
+    compile_mxfp8_tc_gemv.cache_clear()
+    try:
+        compile_mxfp8_tc_gemv(
+            ordinal,
+            1792,
+            5120,
+            5120,
+            8,
+            1,
+            8,
+            16,
+            use_pdl=True,
+            rhs_prefetch_ready=True,
+        )
+    finally:
+        clear_compile_cache()
+        compile_mxfp8_tc_gemv.cache_clear()
+
+    objs = sorted(cache_dir.rglob("*.o"))
+    assert objs, "expected compiled object for rhs_prefetch_ready=True"
+    ldg_re = re.compile(r"\b(LDG|UTMALDG|LDGSTS)\b")
+    found_pre_acq = False
+    for obj in objs:
+        for cubin in _extract_em_cuda_cubins(obj):
+            with tempfile.NamedTemporaryFile(suffix=".cubin") as tf:
+                tf.write(cubin)
+                tf.flush()
+                sass = subprocess.check_output([cuobjdump, "-sass", tf.name], text=True)
+            for block in re.split(r"(?=Function\s*:\s*)", sass):
+                if not re.search(r"Function\s*:\s*(\S+)", block):
+                    continue
+                acq_seen = False
+                before_acq = 0
+                for line in block.splitlines():
+                    if "ACQBULK" in line:
+                        acq_seen = True
+                    if ldg_re.search(line):
+                        assert "CONSTANT" not in line, (
+                            f"non-coherent LDG.E.CONSTANT found: {line.strip()}"
+                        )
+                        if not acq_seen:
+                            before_acq += 1
+                assert acq_seen, "missing ACQBULK in rhs_prefetch_ready=True SASS"
+                if before_acq > 0:
+                    found_pre_acq = True
+    assert found_pre_acq, (
+        "expected pre-ACQBULK weight/scale LDGs with rhs_prefetch_ready=True"
+    )

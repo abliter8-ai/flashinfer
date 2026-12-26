@@ -63,7 +63,7 @@ def test_public_bind_request_metadata(keyword, cache_format, monkeypatch):
                     num_q_heads=4,
                     shared_page_table=False,
                     output_physical_slots=False,
-                )
+                ),
             )
             binding = api.bind(plan, q_fp8=q_fp8, **args, request_ids=metadata)
             assert state.bind.call_args.kwargs["request_ids"] is metadata
@@ -854,7 +854,7 @@ def test_sm121_multiwave_prefill_q_tile_defaults_and_invariance():
             autotune_effort=autotune_effort,
         )
 
-    # Controls (<= 18 * 48 = 864) stay unchanged on SM121.
+    # Default heuristic controls (<= 18 * 48 = 864) stay unchanged on SM121.
     for rows, expected_qt in [(256, 6), (384, 8), (512, 11), (640, 7), (768, 8)]:
         q = make_query(rows, width=32768)
         cfg = TUNING.default_config(q, dev121)
@@ -941,7 +941,7 @@ def test_sm121_multiwave_prefill_q_tile_defaults_and_invariance():
         q_h64, TUNING.default_config(q_h64, dev121), SimpleNamespace(identity=dev121)
     ) == (8, 1)
 
-    # active_sm_count scales the 18 * eff_sms threshold consistently.
+    # active_sm_count scales the SM121 default heuristic's 18 * eff_sms threshold.
     q_24 = make_query(512, width=32768, active_sm_count=24)
     assert _multiquery_dense_spec(
         q_24, TUNING.default_config(q_24, dev121), SimpleNamespace(identity=dev121)
@@ -1070,28 +1070,28 @@ def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
         }
         assert {8, 9, 10, 11}.issubset(resolved_def)
 
-    # Validation boundary on SM121: 864 (= 18 * 48) rejects override, 865 accepts.
-    q_864 = make_query(864, width=32768)
-    c_864 = TUNING.default_config(q_864, dev121)
+    # Validation boundary scales with effective SMs: 16 * eff_sms rejects, +1 accepts.
+    q_768 = make_query(768, width=32768)
+    c_768 = TUNING.default_config(q_768, dev121)
     with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
         TUNING.validate_config(
-            q_864,
-            replace(c_864, mxfp4=replace(c_864.mxfp4, mxfp4_mq_q_tile=10)),
+            q_768,
+            replace(c_768, mxfp4=replace(c_768.mxfp4, mxfp4_mq_q_tile=10)),
             dev121,
         )
-    q_865 = make_query(865, width=32768)
-    c_865 = TUNING.default_config(q_865, dev121)
+    q_769 = make_query(769, width=32768)
+    c_769 = TUNING.default_config(q_769, dev121)
     TUNING.validate_config(
-        q_865,
-        replace(c_865, mxfp4=replace(c_865.mxfp4, mxfp4_mq_q_tile=10)),
+        q_769,
+        replace(c_769, mxfp4=replace(c_769.mxfp4, mxfp4_mq_q_tile=10)),
         dev121,
     )
-    # Higher overrides (12..14) keep the 3072-row floor on SM121.
+    # Higher overrides (12..14) keep the 3072-row floor.
     for q_hi in (12, 13, 14):
         with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
             TUNING.validate_config(
-                q_865,
-                replace(c_865, mxfp4=replace(c_865.mxfp4, mxfp4_mq_q_tile=q_hi)),
+                q_769,
+                replace(c_769, mxfp4=replace(c_769.mxfp4, mxfp4_mq_q_tile=q_hi)),
                 dev121,
             )
     q_3072 = make_query(3072, width=32768)
@@ -1102,20 +1102,35 @@ def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
         dev121,
     )
 
-    # SM120 keeps the 3072-row validation floor and does not emit SM121 q_tile variants.
-    q_120_2048 = make_query(2048, width=32768)
-    c_120_2048 = TUNING.default_config(q_120_2048, dev120)
+    # SM120 uses the same active-SM wave gate (16 * 188 = 3008): 3008 rejects,
+    # 3009 and 4096 race q_tile in (8, 9, 10, 11) while default_config stays unchanged.
+    q_120_3008 = make_query(3008, width=32768)
+    c_120_3008 = TUNING.default_config(q_120_3008, dev120)
     with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
         TUNING.validate_config(
-            q_120_2048,
-            replace(c_120_2048, mxfp4=replace(c_120_2048.mxfp4, mxfp4_mq_q_tile=10)),
+            q_120_3008,
+            replace(c_120_3008, mxfp4=replace(c_120_3008.mxfp4, mxfp4_mq_q_tile=10)),
             dev120,
         )
+    q_120_4096_off = make_query(4096, width=32768, effort="off")
+    c_120_4096_def = TUNING.default_config(q_120_4096_off, dev120)
+    assert c_120_4096_def.mxfp4.mxfp4_mq_q_tile == 0
+    assert [
+        item[-1] if isinstance(item, tuple) else item
+        for item in TUNING.choices(q_120_4096_off, dev120)
+    ] == [c_120_4096_def]
+    q_120_4096 = make_query(4096, width=32768)
     c_120_choices = [
         item[-1] if isinstance(item, tuple) else item
-        for item in TUNING.choices(make_query(4096, width=32768), dev120)
+        for item in TUNING.choices(q_120_4096, dev120)
     ]
-    assert all(cfg.mxfp4.mxfp4_mq_q_tile == 0 for cfg in c_120_choices)
+    resolved_120 = {
+        _multiquery_dense_spec(q_120_4096, cfg, SimpleNamespace(identity=dev120))[0]
+        for cfg in c_120_choices
+        if _multiquery_dense_spec(q_120_4096, cfg, SimpleNamespace(identity=dev120))
+        is not None
+    }
+    assert {8, 9, 10, 11}.issubset(resolved_120)
 
     # Non-32 head counts (e.g. H=16) keep default q_tile=9 on SM121 while staying autotunable.
     from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_q_tile
@@ -1254,7 +1269,7 @@ def test_sm121_fused_coop2_defaults_and_invariance():
             active_sm_count=active_sm_count,
         )
 
-    assert TUNING.candidate_contract_version == 19
+    assert TUNING.candidate_contract_version == 20
 
     # Case A: candidate-restricted single-CTA rows (sms < rows <= 2048, width in [1024, 16384]).
     for mc in (1024, 2048, 4096, 8192, 16384):

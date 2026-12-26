@@ -81,20 +81,21 @@ class SelectionCache:
         self.path = Path(root) / f"{digest(self.identity)}.json"
         self._content_sha256 = None
         self._records_len_at_digest = 0
-        self.records = self._read()
+        self.records, self._content_sha256, self._records_len_at_digest = (
+            self._read_disk()
+        )
         self._agreed_records = None
         self._pending = {}
         # Deferred saves accumulate in memory and reach the file in one locked
         # merge per flush instead of one per record.
         self.deferred = False
 
-    def _read(self):
+    def _read_disk(self):
         if not self.path.exists():
-            self._content_sha256 = hashlib.sha256(
+            content_sha256 = hashlib.sha256(
                 _json({"identity": self.identity, "records": {}}).encode("utf-8")
             ).hexdigest()
-            self._records_len_at_digest = 0
-            return {}
+            return {}, content_sha256, 0
         raw = self.path.read_bytes()
         content_sha256 = hashlib.sha256(raw).hexdigest()
         payload = json.loads(raw.decode("utf-8"))
@@ -103,9 +104,7 @@ class SelectionCache:
         if payload["identity"] != self.identity:
             raise ValueError("selection identity differs from its cache key")
         records = payload["records"]
-        self._content_sha256 = content_sha256
-        self._records_len_at_digest = len(records)
-        return records
+        return records, content_sha256, len(records)
 
     def snapshot_digest(self) -> dict[str, object]:
         """Return a compact content digest for cross-rank cache sync skip."""
@@ -178,7 +177,16 @@ class SelectionCache:
         self._agreed_records = dict(records)
 
     def flush(self):
-        """Merge pending records into the file under its lock."""
+        """Merge pending records into the file under its lock.
+
+        Entries marked ``overwrite=False`` insert only when absent on disk so
+        non-leader ranks cannot clobber an authoritative or reconciled entry.
+        A key first seeded by a non-leader rank remains unchanged until rank 0
+        or a post-consensus ``selected_configs`` pass overwrites it. Disk
+        writes are skipped when all pending entries are already satisfied on
+        disk, and in-memory ``self.records`` is not polluted with foreign keys
+        written concurrently by peer processes mid-session.
+        """
         if not self._pending:
             return
         pending, self._pending = self._pending, {}
@@ -186,42 +194,69 @@ class SelectionCache:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.with_suffix(".lock").open("a") as lock:
                 filelock.lock(lock.fileno())
-                records = self._read()
-                records.update(pending)
-                encoded = _json({"identity": self.identity, "records": records}).encode(
-                    "utf-8"
-                )
-                content_sha256 = hashlib.sha256(encoded).hexdigest()
-                temporary = None
-                try:
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        dir=self.path.parent,
-                        suffix=".tmp",
-                        delete=False,
-                    ) as stream:
-                        temporary = stream.name
-                        stream.write(encoded)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(temporary, self.path)
-                finally:
-                    if temporary is not None and os.path.exists(temporary):
-                        os.unlink(temporary)
-                self.records = records
-                self._content_sha256 = content_sha256
-                self._records_len_at_digest = len(records)
+                disk_records, disk_sha, _ = self._read_disk()
+                merged = dict(disk_records)
+                changed = False
+                for key, (record, overwrite) in pending.items():
+                    if not overwrite and key in merged:
+                        continue
+                    if merged.get(key) != record:
+                        merged[key] = record
+                        changed = True
+                if changed:
+                    encoded = _json(
+                        {"identity": self.identity, "records": merged}
+                    ).encode("utf-8")
+                    content_sha256 = hashlib.sha256(encoded).hexdigest()
+                    temporary = None
+                    try:
+                        with tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            dir=self.path.parent,
+                            suffix=".tmp",
+                            delete=False,
+                        ) as stream:
+                            temporary = stream.name
+                            stream.write(encoded)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(temporary, self.path)
+                    finally:
+                        if temporary is not None and os.path.exists(temporary):
+                            os.unlink(temporary)
+                else:
+                    content_sha256 = disk_sha
+                if merged == self.records:
+                    self._content_sha256 = content_sha256
+                    self._records_len_at_digest = len(self.records)
+                else:
+                    self._content_sha256 = None
         except BaseException:
-            pending.update(self._pending)
-            self._pending = pending
+            restored = dict(pending)
+            for key, (record, overwrite) in self._pending.items():
+                prev = restored.get(key)
+                restored[key] = (
+                    record,
+                    overwrite or (prev is not None and prev[1]),
+                )
+            self._pending = restored
             raise
 
-    def save(self, key, *, assignment, config, coverage, programs):
+    def save(
+        self,
+        key,
+        *,
+        assignment,
+        config,
+        coverage,
+        programs,
+        overwrite: bool = True,
+    ):
         """Record a completed selection; it reaches the file at the next flush."""
         record = {
             "assignment": FrozenMapping(assignment).to_dict(),
             "config": FrozenMapping(config).to_dict(),
-            "coverage": dict(coverage),
+            "coverage": FrozenMapping(coverage).to_dict(),
             "programs": [
                 list(item)
                 for item in sorted(
@@ -233,7 +268,9 @@ class SelectionCache:
         self.records.update(update)
         if self._agreed_records is not None:
             self._agreed_records.update(update)
-        self._pending.update(update)
+        prev = self._pending.get(key)
+        effective_overwrite = bool(overwrite) or (prev is not None and prev[1])
+        self._pending[key] = (record, effective_overwrite)
         self._content_sha256 = None
         if not self.deferred or len(self._pending) >= 64:
             self.flush()

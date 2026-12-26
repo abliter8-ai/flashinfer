@@ -1588,3 +1588,183 @@ def test_tagged_multirank_matches_pull_signed_inputs(world_size, dtype_name, in_
         nprocs=world_size,
         join=True,
     )
+
+
+def _opt_out_tagged_storage_gpu_worker(rank: int, world_size: int, port: int) -> None:
+    from b12x.comm.pcie import AllReduce
+
+    for env_name in (
+        "B12X_PCIE_ONESHOT_PUSH",
+        "B12X_PCIE_TP2_REMOTE_PUSH",
+        "B12X_PCIE_TP2_PLAIN_REMOTE_PUSH",
+        "B12X_PCIE_TP4_REMOTE_PUSH",
+        "B12X_PCIE_TP8_OWNER_REDUCE",
+    ):
+        os.environ.pop(env_name, None)
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    capacity = 1 << 20  # 1 MiB eager buffer
+    ar_on = None
+    ar_off = None
+    try:
+        stream = torch.cuda.Stream(device=device)
+        ar_on = AllReduce.from_exchange_group(
+            exchange_group=dist.group.WORLD,
+            device=device,
+            eager_buffer_bytes=capacity,
+            max_size=capacity,
+            single_channel=True,
+            include_tagged_storage=True,
+        )
+        assert ar_on.include_tagged_storage is True
+        with ar_on.capture(stream):
+            ch_on = ar_on.prepared_channel_for_stream(stream)
+            slab_on = sum(buf.nbytes for buf in ch_on._owned_buffers)
+        ar_on.close()
+        ar_on = None
+        dist.barrier()
+
+        ar_off = AllReduce.from_exchange_group(
+            exchange_group=dist.group.WORLD,
+            device=device,
+            eager_buffer_bytes=capacity,
+            max_size=capacity,
+            single_channel=True,
+            include_tagged_storage=False,
+        )
+        assert ar_off.include_tagged_storage is False
+        with ar_off.capture(stream):
+            ch_off = ar_off.prepared_channel_for_stream(stream)
+            slab_off = sum(buf.nbytes for buf in ch_off._owned_buffers)
+            native = ch_off._ext._state(ch_off._ptr)
+            assert native.plain_remote_push_region_packs == 0
+            assert native.plain_payload_ready_region_packs > 0
+        assert slab_on - slab_off == 4 * (world_size - 1) * capacity
+
+        inp = torch.full(
+            (4, 1024), float(rank + 1), device=device, dtype=torch.bfloat16
+        )
+        out = torch.empty_like(inp)
+
+        # Public plan() must exclude tagged transports while preserving pull and
+        # payload-ready Lamport transports on live GPUs.
+        live_plan = ar_off.plan(inp, stream=stream)
+        assert not (
+            {
+                "remote_push_ll",
+                "remote_push_simple",
+                "tp2_remote_push",
+                "tp2_remote_push_simple",
+            }
+            & set(live_plan.query.alternatives)
+        )
+        assert {"pull", "remote_push_full", "remote_push_rsag"}.issubset(
+            set(live_plan.query.alternatives)
+        )
+
+        # Low-level plan() must fail closed on tagged transports before capture.
+        base_query = query_from_runtime(
+            ch_off, surface="OneshotAllReduce.all_reduce", call={"inp": inp}
+        )
+        forged_tagged = replace(
+            base_query,
+            call=FrozenMapping(
+                {
+                    **base_query.call,
+                    "transport": "remote_push_ll",
+                    "remote_push_region_packs": 1024,
+                }
+            ),
+        )
+        with pytest.raises(ValueError, match="include_tagged_storage=True"):
+            plan(forged_tagged, runtime=ch_off)
+
+        # Verify CUDA-graph capture & replay across pull + payload-ready Lamport
+        # transports (remote_push_full, remote_push_rsag) with bit-exact parity.
+        expected_val = float(world_size * (world_size + 1) // 2)
+        for transport in ("pull", "remote_push_full", "remote_push_rsag"):
+            out.zero_()
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with ExitStack() as stack:
+                graph = torch.cuda.CUDAGraph()
+                stack.callback(graph.reset)
+                with ar_off.capture(stream):
+                    channel = ar_off.prepared_channel_for_stream(stream)
+                    with torch.cuda.stream(stream):
+                        declaration = _prepare_plan(
+                            stack, channel, inp, out, plain_transport=transport
+                        )
+                    with torch.cuda.graph(graph, stream=stream):
+                        ar_off.all_reduce(inp, plan=declaration, out=out, stream=stream)
+                for step in range(4):
+                    with torch.cuda.stream(stream):
+                        inp.fill_(float((rank + 1) * (step + 1)))
+                        graph.replay()
+                    stream.synchronize()
+                    torch.testing.assert_close(
+                        out,
+                        torch.full_like(out, expected_val * (step + 1)),
+                        rtol=0,
+                        atol=0,
+                    )
+        ar_off.close()
+        ar_off = None
+        dist.barrier()
+
+        # Verify cross-rank mismatch fails closed cleanly via collective contract.
+        with pytest.raises(RuntimeError):
+            AllReduce.from_exchange_group(
+                exchange_group=dist.group.WORLD,
+                device=device,
+                eager_buffer_bytes=capacity,
+                max_size=capacity,
+                single_channel=True,
+                include_tagged_storage=(rank != 0),
+            )
+        dist.barrier()
+
+        # Verify single-rank invalid type fails closed collectively without deadlock.
+        with pytest.raises(RuntimeError, match="argument validation"):
+            AllReduce.from_exchange_group(
+                exchange_group=dist.group.WORLD,
+                device=device,
+                eager_buffer_bytes=capacity,
+                max_size=capacity,
+                single_channel=True,
+                include_tagged_storage=(0 if rank == 0 else False),  # type: ignore[arg-type]
+            )
+        dist.barrier()
+    finally:
+        if ar_on is not None:
+            ar_on.close()
+        if ar_off is not None:
+            ar_off.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", (2, 3))
+def test_include_tagged_storage_false_multi_gpu_vram_and_parity(
+    world_size: int,
+) -> None:
+    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
+        pytest.skip(f"requires {world_size} CUDA devices")
+    if not all(
+        torch.cuda.can_device_access_peer(src, dst)
+        for src in range(world_size)
+        for dst in range(world_size)
+        if src != dst
+    ):
+        pytest.skip("requires full directed peer access")
+    mp.spawn(
+        _opt_out_tagged_storage_gpu_worker,
+        args=(world_size, _free_port()),
+        nprocs=world_size,
+        join=True,
+    )

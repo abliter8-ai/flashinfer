@@ -180,7 +180,7 @@ def test_sm121_direct_kv_warps_default_policy(
 @pytest.mark.parametrize("device", [SM120_5090, SM120_5080, SM103, SM89, None])
 @pytest.mark.parametrize("kv_dtype", ["bfloat16", "float8_e4m3fn", "nvfp4_4o6kv"])
 @pytest.mark.parametrize("max_q_rows", [4, 64, 65, 256, 1024])
-def test_non_sm121_defaults_and_choices_unchanged(
+def test_non_sm121_defaults_and_sm_relative_choices(
     device: DeviceIdentity | None,
     kv_dtype: str,
     max_q_rows: int,
@@ -203,7 +203,14 @@ def test_non_sm121_defaults_and_choices_unchanged(
     assert {cfg.sparse_gqa_direct_kv_warps for cfg in default_choices} == (
         expected_choice_warps
     )
-    assert {cfg.sparse_gqa_split_cta_cap for cfg in default_choices} == {0}
+    caps_seen = {cfg.sparse_gqa_split_cta_cap for cfg in default_choices}
+    if device is not None:
+        assert 0 in caps_seen
+        assert caps_seen <= {0, 2 * device.sm_count, 4 * device.sm_count}
+        if max_q_rows >= 64:
+            assert caps_seen == {0, 2 * device.sm_count, 4 * device.sm_count}
+    else:
+        assert caps_seen == {0}
     off_choices = {
         cfg for _, cfg in TUNING.choices(replace(q, autotune_effort="off"), device)
     }

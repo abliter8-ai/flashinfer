@@ -32,6 +32,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
+from ._oneshot_transports import _is_tagged_plain_transport
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._cute_intrinsics import (
     add_bf16x2,
@@ -4110,6 +4111,44 @@ def is_oneshot_launcher_prepared(
     return key in _PREPARED_ONESHOT_LAUNCHERS
 
 
+def _validate_plain_oneshot_launch(
+    transport: str,
+    size_packs: int,
+    plain_region_packs: int,
+    plain_capacity_packs: int,
+    plain_local_slot0: int,
+    plain_peer_slot0: int,
+    plain_local_slot1: int,
+    plain_peer_slot1: int,
+) -> None:
+    if _is_tagged_plain_transport(transport):
+        if size_packs > 0x7FFFFFFF:
+            raise ValueError(
+                "tagged peer push payload exceeds the Int32 pack-count ABI"
+            )
+        if not 0 < size_packs <= plain_capacity_packs or plain_region_packs <= 0:
+            raise ValueError(
+                "tagged peer push requires allocated incoming capacity covering the payload"
+            )
+        if (
+            transport in ("remote_push_simple", "tp2_remote_push_simple")
+            and plain_capacity_packs < _MAX_BLOCKS
+        ):
+            raise ValueError("Simple incoming capacity must leave space for CTA flags")
+        if transport.startswith("tp2_remote_push") and 0 in (
+            plain_local_slot0,
+            plain_peer_slot0,
+            plain_local_slot1,
+            plain_peer_slot1,
+        ):
+            raise ValueError("TP2 remote push requires non-null eager slot pointers")
+    elif transport in _LAMPORT_TRANSPORTS:
+        if not 0 < size_packs <= plain_capacity_packs or plain_region_packs <= 0:
+            raise ValueError(
+                "payload-ready peer push requires allocated incoming capacity covering the payload"
+            )
+
+
 @program_cache
 def _get_oneshot_launcher_cached(
     dtype_name: str,
@@ -4212,19 +4251,16 @@ def _get_oneshot_launcher_cached(
             raise ValueError("fused addend launcher requires an addend address")
         if not has_addend and addend_address != 0:
             raise ValueError("plain oneshot launcher does not accept an addend address")
-        if transport in ("remote_push_ll", "remote_push_simple"):
-            if size_packs > 0x7FFFFFFF:
-                raise ValueError(
-                    "tagged peer push payload exceeds the Int32 pack-count ABI"
-                )
-            if not 0 < size_packs <= plain_capacity_packs or plain_region_packs <= 0:
-                raise ValueError(
-                    "tagged peer push requires allocated incoming capacity covering the payload"
-                )
-            if transport == "remote_push_simple" and plain_capacity_packs < _MAX_BLOCKS:
-                raise ValueError(
-                    "Simple incoming capacity must leave space for CTA flags"
-                )
+        _validate_plain_oneshot_launch(
+            transport,
+            size_packs,
+            plain_region_packs,
+            plain_capacity_packs,
+            plain_local_slot0,
+            plain_peer_slot0,
+            plain_local_slot1,
+            plain_peer_slot1,
+        )
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             int(grid_x),
@@ -4392,19 +4428,16 @@ def _get_trimmed_oneshot_launcher_cached(
             raise ValueError(
                 "trimmed oneshot launcher requires live_rows_address and positive row_packs"
             )
-        if transport in ("remote_push_ll", "remote_push_simple"):
-            if size_packs > 0x7FFFFFFF:
-                raise ValueError(
-                    "tagged peer push payload exceeds the Int32 pack-count ABI"
-                )
-            if not 0 < size_packs <= plain_capacity_packs or plain_region_packs <= 0:
-                raise ValueError(
-                    "tagged peer push requires allocated incoming capacity covering the payload"
-                )
-            if transport == "remote_push_simple" and plain_capacity_packs < _MAX_BLOCKS:
-                raise ValueError(
-                    "Simple incoming capacity must leave space for CTA flags"
-                )
+        _validate_plain_oneshot_launch(
+            transport,
+            size_packs,
+            plain_region_packs,
+            plain_capacity_packs,
+            plain_local_slot0,
+            plain_peer_slot0,
+            plain_local_slot1,
+            plain_peer_slot1,
+        )
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             int(grid_x),

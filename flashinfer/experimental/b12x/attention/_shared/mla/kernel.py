@@ -55,6 +55,7 @@ from b12x._lib.intrinsics.sync import (
     fence_acq_rel_gpu,
     st_relaxed_gpu_u32,
 )
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import (
@@ -86,6 +87,23 @@ from .decode_math import (
     s6b_xv_rope_h8_swap_ab,
     s7_epilogue,
 )
+from .decode_policy import (
+    DSV4_H8_MAX_CHUNKS as _DSV4_H8_MAX_CHUNKS,
+    DSV4_H16_H8_CTA_LIMIT as _DSV4_H16_H8_CTA_LIMIT,
+    DSV4_H16_MIN_BW_CHUNKS as _DSV4_H16_MIN_BW_CHUNKS,
+    DSV4_H16_MIN_BW_ROWS as _DSV4_H16_MIN_BW_ROWS,
+    MLA_CAND_WINDOW as _CAND_WINDOW,
+    MLA_CEIL_WAVES_MAX as _CEIL_WAVES_MAX,
+    MLA_SM120_DSV4_H16_NATIVE_ENV as _MLA_SM120_DSV4_H16_NATIVE_ENV,
+    MLA_SM120_GLM_H8_NATIVE_ENV as _MLA_SM120_GLM_H8_NATIVE_ENV,
+    MLA_SM120_NUM_SPLITS_ENV as _MLA_SM120_NUM_SPLITS_ENV,
+    dsv4_h16_auto as _dsv4_h16_auto,
+    dsv4_spark_short_gather_num_splits as _dsv4_spark_short_gather_num_splits,
+    env_dsv4_h16_native_mode as _env_dsv4_h16_native_mode,
+    env_glm_h8_native_enabled as _env_glm_h8_native_enabled,
+    env_num_splits_override as _env_num_splits_override,
+    wave_balanced_num_splits as _wave_balanced_num_splits,
+)
 from .io import io_issue_gather, io_issue_gather_packed, io_issue_packed_payload
 from .smem import get_unified_shared_storage_cls, make_smem_layout
 from .traits import (
@@ -103,11 +121,9 @@ from .traits import (
 _LN2 = math.log(2.0)
 _NEG_INF = float("-inf")
 
-# BI=64 candidates per chunk (one full/empty KV buffer window). The split-K
-# planner cuts the topk into chunk-aligned ranges so split partials are disjoint
-# and the merge is exact (split boundary == chunk boundary). DSV4.1 BF16 also
-# supports BI=32 (cw32) with 4 math warps to eliminate small-SM wave cliffs.
-_CAND_WINDOW = 64
+# BI=32 (cw32) candidate window used by DSV4.1 BF16 with 4 math warps to
+# eliminate small-SM wave cliffs (BI=64 ``_CAND_WINDOW`` is imported from
+# ``.decode_policy``).
 _CAND_WINDOW_32 = 32
 
 # Lock-free last-CTA-wins atomic register-direct fused merge constants.
@@ -129,10 +145,7 @@ _DSV4_PACKED_SMEM_STRIDE = 592
 # DSV4 contiguous data record (448 nope + 128 rope bytes) gathered per token.
 _DSV4_IO_STRIDE = 576
 _DSV4_PACKED_ROPE_OFFSET = 448
-# Largest DSV4 trace regime validated for the H8 specialization: 2 SWA chunks
-# plus 128 indexed chunks.  Keep this shape-only so graph capture and replay
-# select identical launch geometry without inspecting runtime tensor values.
-_DSV4_H8_MAX_CHUNKS = 130
+# ``_DSV4_H8_MAX_CHUNKS`` (130 chunks) is shared with tuning via ``.decode_policy``.
 
 
 @dsl_user_op
@@ -526,189 +539,10 @@ def _unified_fused_register_direct_sink_merge(
                         )[Int32(0)] = acc[i].to(output.element_type)
 
 
-# Optional decode num_splits override (P9b AutoTuner sweep hook). ``<= 0`` (or an
-# unparseable value, or unset) means "use the FlashInfer-ported wave-balanced
-# heuristic"; ``>= 1`` pins num_splits to that value (still clamped to
-# [1, num_chunks] and to the workspace split capacity). Read PER CALL (not cached
-# at import) so a sweep / AutoTuner can flip it between launches.
-_MLA_SM120_NUM_SPLITS_ENV = "B12X_MLA_SM120_NUM_SPLITS"
-
-# Exact GLM TP8 decode specialization: four math warps, swapped QK A/B, and
-# packed HIGH/LOW PV.  Default-on; the per-call escape hatch exists for numeric
-# and performance A/B diagnostics without changing serving code.
-_MLA_SM120_GLM_H8_NATIVE_ENV = "B12X_MLA_SM120_GLM_H8_NATIVE"
-
-# Native DSV4 H16 two-group decode (two 8-head H8 groups sharing one KV
-# pipeline per CTA): halves h_blocks (CTA count + KV gather traffic) and runs
-# 8 math warps (2/scheduler) so the two groups' serial chunk chains interleave.
-# Opt-in while being validated: unset/0 -> off; 1/true/on/yes -> on.
-_MLA_SM120_DSV4_H16_NATIVE_ENV = "B12X_MLA_SM120_DSV4_H16_NATIVE"
-
-# FlashInfer's decode-dsv4 chunks_per_block wave-balance cap
-# (csrc/sparse_mla_sm120_decode_dsv4.cu:85). cpb candidates whose last-wave tail
-# gap looks small but require more than this many integer waves are rejected.
-_CEIL_WAVES_MAX = 3
-
 # Observability: the most recent decode split plan (read by benchmarks / the
 # P9c AutoTuner sweep to report num_splits_used). Pure side-channel -- does NOT
 # affect numerics or the launch. Keys are informational.
 LAST_DECODE_PLAN: dict = {}
-
-
-def _env_num_splits_override() -> int:
-    """Read ``B12X_MLA_SM120_NUM_SPLITS`` per call. ``<= 0`` / unset / bad -> 0
-    (heuristic). Mirrors FlashInfer's ``chunks_per_block_override <= 0 -> C++
-    heuristic`` convention, but for OUR num_splits (== FlashInfer's active block
-    count num_splits_eff)."""
-    raw = os.environ.get(_MLA_SM120_NUM_SPLITS_ENV)
-    if raw is None:
-        return 0
-    try:
-        v = int(raw.strip())
-    except (TypeError, ValueError):
-        return 0
-    return v if v > 0 else 0
-
-
-def _env_glm_h8_native_enabled() -> bool:
-    raw = os.environ.get(_MLA_SM120_GLM_H8_NATIVE_ENV)
-    return raw is None or raw.strip().lower() not in {"0", "false", "off", "no"}
-
-
-def _env_dsv4_h16_native_mode() -> bool | None:
-    """Tri-state H16 override: None = auto policy, False = never, True = always."""
-    raw = os.environ.get(_MLA_SM120_DSV4_H16_NATIVE_ENV)
-    if raw is None:
-        return None
-    text = raw.strip().lower()
-    if text in {"1", "true", "on", "yes"}:
-        return True
-    if text in {"0", "false", "off", "no"}:
-        return False
-    return None
-
-
-# Auto H8/H16 policy constants (measured on RTX PRO 6000 Blackwell, 188 SMs).
-# H16 wins when the shape is KV-gather-bound (many chunks -> halving h_blocks
-# halves gather traffic) or when the H8 grid would exceed ~1.4 waves of
-# 1-CTA/SM blocks; the H8 CTA keeps a ~4us-lower fixed latency, so it wins the
-# small-rows sub-wave regime.
-_DSV4_H16_MIN_BW_CHUNKS = 24
-_DSV4_H16_MIN_BW_ROWS = 2
-_DSV4_H16_H8_CTA_LIMIT = 256
-
-
-def _dsv4_h16_auto(
-    *,
-    rows: int,
-    heads: int,
-    num_chunks: int,
-    h8_num_splits: int,
-    sm_count: int | None = None,
-) -> bool:
-    h8_ctas = rows * (heads // 8) * max(1, int(h8_num_splits))
-    # Spark reaches a full H8 launch wave much earlier than the 188-SM tuning
-    # target. C128's 130-chunk gather is enough to amortize H16 even at B=1;
-    # shorter gathers usually need B=8 before sharing each KV stage across 16
-    # heads wins. Two short-gather wave cliffs are exceptions: C4/B7's H8 plan
-    # launches more than two waves, while C1/B13-15 halves its launch grid with
-    # H16. Both regimes are measured wins on the 48-SM Spark.
-    if sm_count is not None and sm_count <= 64:
-        if num_chunks >= 128:
-            return True
-        if rows >= 8 and num_chunks > 2:
-            return True
-        if heads == 32 and sm_count == 48:
-            if num_chunks == 2 and 13 <= rows <= 15:
-                return True
-            if num_chunks == 10 and h8_ctas > 2 * sm_count:
-                return True
-    if num_chunks >= _DSV4_H16_MIN_BW_CHUNKS and rows >= _DSV4_H16_MIN_BW_ROWS:
-        return True
-    if (
-        sm_count is not None
-        and num_chunks >= 2
-        and h8_ctas > _CEIL_WAVES_MAX * sm_count
-    ):
-        return True
-    return h8_ctas > _DSV4_H16_H8_CTA_LIMIT
-
-
-def _dsv4_spark_short_gather_num_splits(
-    *,
-    rows: int,
-    heads: int,
-    num_chunks: int,
-    sm_count: int | None,
-    native_dsv4_h16: bool,
-) -> int | None:
-    """Return measured Spark split overrides for DSV4 TP2 short gathers."""
-    if not native_dsv4_h16 or heads != 32 or sm_count is None or sm_count != 48:
-        return None
-    if num_chunks == 2 and 13 <= rows <= 15:
-        return 1
-    if num_chunks == 10:
-        return {7: 2, 13: 4, 14: 3}.get(rows)
-    return None
-
-
-def _wave_balanced_num_splits(
-    *, num_chunks: int, per_token_head: int, sm_count: int
-) -> int:
-    """Replicate FlashInfer's decode-dsv4 occupancy decision in OUR chunk-range
-    parameterization, returning OUR ``num_splits`` (== FlashInfer's active block
-    count ``num_splits_eff``).
-
-    FlashInfer splits MAXIMALLY: its ``num_splits`` == ``num_chunks`` (one block
-    per KV chunk; sparse_mla_sm120.py:259-260,286), then a C++ heuristic
-    (csrc/sparse_mla_sm120_decode_dsv4.cu:69-102) picks ``chunks_per_block`` to
-    wave-balance the launch and computes ``num_splits_eff = ceil(num_splits /
-    cpb)`` ACTIVE blocks. Our UnifiedDecodeKernel processes a contiguous
-    chunk-RANGE per CTA, so OUR ``num_splits`` directly IS that active count: we
-    port the cpb tail-gap search VERBATIM within the 3-wave ceiling over
-    ``num_chunks`` chunks, then return ``ceil(num_chunks / cpb*)``.
-
-    Tail-gap formula (VERBATIM from the .cu within the 3-wave ceiling):
-        per_token_head = num_tokens * H_BLOCKS
-        for cpb in 1..num_chunks:                  # FlashInfer: 1..num_splits
-            eff    = ceil(num_chunks / cpb)
-            active = per_token_head * eff
-            ceil_w = ceil(active / sm_count)
-            if ceil_w > CEIL_WAVES_MAX(=3): continue
-            waves  = active / sm_count
-            gap    = ceil_w - waves
-            pick cpb minimizing gap (tie -> larger cpb, fewer launched blocks)
-        num_splits = ceil(num_chunks / cpb*)       # == FlashInfer num_splits_eff
-
-    When unsplit execution itself already exceeds ``_CEIL_WAVES_MAX`` waves
-    (``ceil(per_token_head / sm_count) > _CEIL_WAVES_MAX``), no ``cpb``
-    satisfies the wave ceiling, so return ``1`` (unsplit direct output) instead
-    of letting the untouched ``chunks_per_block = 1`` fallback expand to
-    ``num_chunks`` splits.
-    """
-    num_chunks = max(int(num_chunks), 1)
-    per_token_head = max(int(per_token_head), 1)
-    sm_count = max(int(sm_count), 1)
-
-    if (per_token_head + sm_count - 1) // sm_count > _CEIL_WAVES_MAX:
-        return 1
-
-    chunks_per_block = 1
-    best_gap = 2.0
-    for cpb in range(1, num_chunks + 1):
-        eff = (num_chunks + cpb - 1) // cpb
-        active = per_token_head * eff
-        ceil_w = (active + sm_count - 1) // sm_count
-        if ceil_w > _CEIL_WAVES_MAX:
-            continue
-        waves = active / sm_count
-        gap = ceil_w - waves
-        if gap < best_gap - 1e-6 or (gap < best_gap + 1e-6 and cpb > chunks_per_block):
-            best_gap = gap
-            chunks_per_block = cpb
-    # OUR num_splits == FlashInfer's num_splits_eff = ceil(num_splits / cpb*),
-    # where FlashInfer's num_splits == num_chunks (maximal split).
-    return (num_chunks + chunks_per_block - 1) // chunks_per_block
 
 
 # ---------------------------------------------------------------------------
@@ -1753,7 +1587,7 @@ class UnifiedDecodeKernel:
         q_fp8_addr = shared_ptr_to_u32(st.q_fp8.data_ptr())
         q_rope_addr = shared_ptr_to_u32(st.q_rope.data_ptr())
         kv_fp8_addr = shared_ptr_to_u32(st.kv_fp8.data_ptr())
-        if cutlass.const_expr(t.has_extra_cache or t.latent_scale_per_token):
+        if cutlass.const_expr(t.is_dsv4_layout or t.latent_scale_per_token):
             kv_sc_addr = shared_ptr_to_u32(st.kv_sc.data_ptr())
         else:
             kv_sc_addr = Int32(0)
@@ -1827,7 +1661,7 @@ class UnifiedDecodeKernel:
             extra_row = cute.make_tensor(
                 extra_indices.iterator
                 + token_idx.to(Int64) * Int64(self.extra_indices_stride_row),
-                cute.make_layout(self.extra_topk),
+                cute.make_layout(self.extra_topk if self.extra_topk > 0 else 1),
             )
         else:
             extra_row = topk_row
@@ -3510,7 +3344,6 @@ def _sparse_mla_decode_grid_flat_launch(
             and int(valid_hpb) == 8
             and int(grid_h_blocks) == 1
             and int(head_block_offset) == 0
-            and not bool(has_extra)
             and int(scale_format) != int(ScaleFormat.NVFP4_E4M3)
             and _env_glm_h8_native_enabled()
         )
@@ -3724,6 +3557,7 @@ def _sparse_mla_decode_grid_flat_launch(
         int(scale_format),
         fp8_rope=bool(fp8_rope),
         latent_scale_per_token=bool(latent_scale_per_token),
+        has_extra_cache=bool(has_extra),
     )
     if native_dsv41_fp8:
         traits = replace(
@@ -4209,6 +4043,7 @@ def prepare_unified_decode_launch(
     latent_scale_per_token: bool = False,
     v41_compute_mode: str = "fp8",
     v41_heads_per_block: int | None = None,
+    dsv4_heads_per_block: int | None = None,
     traits_override: UnifiedMLATraits | None = None,
     return_lse: bool = False,
     controls=None,
@@ -4220,6 +4055,7 @@ def prepare_unified_decode_launch(
     fused_merge: bool | None = None,
     cand_window: int | None = None,
     kv_bufs: int | None = None,
+    native_glm_h8_override: bool | None = None,
 ) -> UnifiedDecodeLaunch:
     has_extra = indexed_k_cache is not None or indexed_indices is not None
     if has_extra != (
@@ -4244,8 +4080,18 @@ def prepare_unified_decode_launch(
             scale_format=scale_format_override,
             fp8_rope=fp8_rope_override,
             latent_scale_per_token=bool(latent_scale_per_token),
+            has_extra_cache=bool(has_extra),
         )
     )
+    if has_extra and int(traits.model_type) not in (
+        ModelType.DSV4,
+        ModelType.DSV41,
+        ModelType.GLM_NSA,
+    ):
+        raise ValueError(
+            "prepared unified decode dual-cache supports ModelType.DSV4, "
+            f"ModelType.DSV41, and ModelType.GLM_NSA; got {traits.model_type!r}"
+        )
     if int(traits.model_type) == int(ModelType.DSV41):
         if v41_compute_mode not in ("bf16", "fp8"):
             raise ValueError("v41_compute_mode must be 'bf16' or 'fp8'")
@@ -4277,34 +4123,65 @@ def prepare_unified_decode_launch(
         h_blocks=max(1, heads // 8),
         sm_count=sm_count,
     )
-    h16_mode = _env_dsv4_h16_native_mode()
-    native_dsv4_h16 = bool(
-        dsv4_h16_allowed
-        and (
-            _dsv4_h16_auto(
-                rows=rows,
-                heads=heads,
-                num_chunks=h8_chunks,
-                h8_num_splits=h8_splits,
-                sm_count=sm_count,
+    if dsv4_heads_per_block is not None:
+        if int(traits.model_type) != int(ModelType.DSV4):
+            raise ValueError(
+                "dsv4_heads_per_block execution control requires ModelType.DSV4"
             )
-            if h16_mode is None
-            else h16_mode
+        if type(dsv4_heads_per_block) is not int or dsv4_heads_per_block not in (8, 16):
+            raise ValueError("DSV4 heads_per_block must be 8 or 16")
+        if dsv4_heads_per_block == 16 and not dsv4_h16_allowed:
+            raise ValueError(
+                "DSV4 heads_per_block=16 requires heads % 16 == 0 and "
+                f"total chunks <= {_DSV4_H8_MAX_CHUNKS}"
+            )
+        if dsv4_heads_per_block == 8 and not (
+            heads % 8 == 0 and h8_chunks <= _DSV4_H8_MAX_CHUNKS
+        ):
+            raise ValueError(
+                "DSV4 heads_per_block=8 requires heads % 8 == 0 and "
+                f"total chunks <= {_DSV4_H8_MAX_CHUNKS}"
+            )
+        native_dsv4_h16 = dsv4_heads_per_block == 16
+        native_dsv4_h8 = dsv4_heads_per_block == 8
+    else:
+        h16_mode = _env_dsv4_h16_native_mode()
+        native_dsv4_h16 = bool(
+            dsv4_h16_allowed
+            and (
+                _dsv4_h16_auto(
+                    rows=rows,
+                    heads=heads,
+                    num_chunks=h8_chunks,
+                    h8_num_splits=h8_splits,
+                    sm_count=sm_count,
+                )
+                if h16_mode is None
+                else h16_mode
+            )
         )
-    )
-    native_dsv4_h8 = bool(
-        int(traits.model_type) == int(ModelType.DSV4)
-        and heads % 8 == 0
-        and h8_chunks <= _DSV4_H8_MAX_CHUNKS
-        and not native_dsv4_h16
-    )
-    native_glm_h8 = bool(
+        native_dsv4_h8 = bool(
+            int(traits.model_type) == int(ModelType.DSV4)
+            and heads % 8 == 0
+            and h8_chunks <= _DSV4_H8_MAX_CHUNKS
+            and not native_dsv4_h16
+        )
+    glm_h8_allowed = (
         int(traits.model_type) == int(ModelType.GLM_NSA)
         and heads == 8
-        and not has_extra
         and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
-        and _env_glm_h8_native_enabled()
     )
+    if native_glm_h8_override is not None:
+        if type(native_glm_h8_override) is not bool:
+            raise TypeError("native_glm_h8_override must be a bool or None")
+        if native_glm_h8_override and not glm_h8_allowed:
+            raise ValueError(
+                "native_glm_h8_override=True requires ModelType.GLM_NSA, "
+                "heads == 8, and non-NVFP4 scale_format"
+            )
+        native_glm_h8 = bool(native_glm_h8_override)
+    else:
+        native_glm_h8 = bool(glm_h8_allowed and _env_glm_h8_native_enabled())
     native_dsv41_fp8 = bool(
         int(traits.model_type) == int(ModelType.DSV41) and traits.fp8_internal
     )
@@ -4588,16 +4465,17 @@ def run_unified_decode(
     dispatch gate guarantees SM120; this entrypoint rejects unsupported features
     so an accidental route never silently mis-computes.
 
-    DSV4 DUAL-CACHE (P7c): when ``indexed_k_cache`` / ``indexed_indices`` /
-    ``indexed_topk_lengths`` are supplied (the "extra"-tokens second KV pool), the
-    decode attends over the UNION of the MAIN paged topk cache and the EXTRA cache
-    in ONE online softmax. The chunk loop processes ``num_main_chunks =
+    DUAL-CACHE: when ``indexed_k_cache`` / ``indexed_indices`` /
+    ``indexed_topk_lengths`` are supplied (the second KV bank), the decode
+    attends over the union of the main paged topk cache and the extra cache in
+    one online softmax. The chunk loop processes ``num_main_chunks =
     ceil(topk/BI)`` main chunks (gathering from the main cache) then
     ``num_extra_chunks = ceil(extra_topk/BI)`` extra chunks (gathering from
     ``indexed_k_cache`` with ``indexed_page_size`` / its own per-block stride);
-    ``num_splits`` spans both. The extra cache is DSV4-only (GLM has no extra
-    section). With no extra cache the kernel is compiled with ``has_extra=False``
-    so the extra-section code is const_expr-elided (PTX byte-identical).
+    ``num_splits`` spans both. Supported for ``ModelType.DSV4``,
+    ``ModelType.DSV41``, and ``ModelType.GLM_NSA``. With no extra cache the
+    kernel is compiled with ``has_extra=False`` so the extra-section code is
+    const_expr-elided.
     """
     has_extra = (
         indexed_k_cache is not None
@@ -4632,13 +4510,29 @@ def run_unified_decode(
                 "indexed_indices, and indexed_page_size together (partial extra "
                 "trio is unsupported, matching upstream sparse_mla_sm120.cu:171-174)"
             )
-        if int(q_all.shape[-1]) != _DSV4_HEAD_DIM or (
-            model_type_override is not None
-            and int(model_type_override) not in (ModelType.DSV4, ModelType.DSV41)
+        effective_model_type = (
+            int(prepared.traits.model_type)
+            if prepared is not None
+            else (
+                int(traits_override.model_type)
+                if traits_override is not None
+                else (
+                    int(model_type_override)
+                    if model_type_override is not None
+                    else None
+                )
+            )
+        )
+        if int(q_all.shape[-1]) not in (_DSV4_HEAD_DIM, _GLM_HEAD_DIM) or (
+            effective_model_type is not None
+            and effective_model_type
+            not in (ModelType.DSV4, ModelType.DSV41, ModelType.GLM_NSA)
         ):
             raise ValueError(
-                "SM120 sparse MLA decode dual-cache (extra tokens) is DSV4-only "
-                "(explicit ModelType.DSV4); GLM/DSV3.2 has no extra cache"
+                "SM120 sparse MLA decode dual-cache supports ModelType.DSV4, "
+                "ModelType.DSV41, and ModelType.GLM_NSA; "
+                f"got q_head_dim={int(q_all.shape[-1])}, "
+                f"model_type={effective_model_type!r}"
             )
 
     q_head_dim = int(q_all.shape[-1])
@@ -4799,6 +4693,7 @@ def run_unified_decode(
                 scale_format=scale_format_override,
                 fp8_rope=fp8_rope_override,
                 latent_scale_per_token=bool(latent_scale_per_token),
+                has_extra_cache=bool(has_extra),
             )
             model_type = int(traits.model_type)
         else:
@@ -4821,11 +4716,7 @@ def run_unified_decode(
         num_main_chunks = (topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         num_extra_chunks = (extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         max_chunks = int(workspace.max_chunks_per_row)
-        sm_count = (
-            int(torch.cuda.get_device_properties(q_all.device).multi_processor_count)
-            if q_all.is_cuda
-            else None
-        )
+        sm_count = int(get_active_sm_count(q_all.device)) if q_all.is_cuda else None
         h16_allowed = bool(
             int(model_type) == int(ModelType.DSV4)
             and heads % 16 == 0
@@ -5028,7 +4919,6 @@ def run_unified_decode(
         native_glm_h8 = bool(
             int(model_type) == int(ModelType.GLM_NSA)
             and int(heads) == 8
-            and not has_extra
             and int(traits.scale_format) != int(ScaleFormat.NVFP4_E4M3)
             and _env_glm_h8_native_enabled()
         )
@@ -5241,7 +5131,9 @@ def run_unified_decode(
             indexed_k_cache,
             page_size=pbs_extra,
             model_type=int(model_type),
-            record_bytes=288 if model_type == ModelType.DSV41 else None,
+            record_bytes=(
+                288 if model_type == ModelType.DSV41 else int(traits.kv_gmem_stride)
+            ),
         )
         extra_kv_flat = _cache_base_tensor(indexed_k_cache)
         extra_indices_t = indexed_indices.contiguous()

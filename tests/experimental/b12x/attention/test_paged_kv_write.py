@@ -205,7 +205,9 @@ def test_caller_owned_placeholder_binding(monkeypatch, fp8):
     cache = torch.zeros((1, 64, 1, 16), dtype=dtype)
     slots = torch.tensor([0, 1], dtype=torch.int64)
     first, second = torch.ones(1), torch.ones(1)
-    args = dict(key=key, value=key, k_cache=cache, v_cache=cache, slot_mapping=slots)
+    args = dict(
+        key=key, value=key, k_cache=cache, v_cache=cache.clone(), slot_mapping=slots
+    )
     if fp8:
         state.run(**args, k_scale=first, v_scale=second)
         assert seen[-1][5].tensor.data_ptr() == first.data_ptr()

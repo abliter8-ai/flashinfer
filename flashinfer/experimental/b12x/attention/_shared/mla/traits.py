@@ -55,6 +55,10 @@ class ScaleFormat:
 DSV41_SWA_SMEM_STRIDE = 544
 DSV41_INDEXED_SMEM_STRIDE = 304
 
+# NVFP4 MLA cache record byte offset for the optional per-token fp32 outer
+# latent scale ([292, 296), the first 4 bytes of the post-scale pad).
+NVFP4_LATENT_SCALE_OFFSET = 292
+
 # Pure-Python H24 DSV4.1 prefill/decode split planning constants so CPU-only
 # scratch planning does not need to import CuTe-DSL / CUDA driver bindings.
 H24_BI = 64
@@ -135,6 +139,16 @@ class UnifiedMLATraits:
     # 2-CTA/SM BI=32 decode).
     kv_bufs: int = 2
 
+    @property
+    def is_dsv4_layout(self) -> bool:
+        """Return whether decode shared memory uses the DSV4/DSV4.1 layout."""
+        return self.model_type in (ModelType.DSV4, ModelType.DSV41)
+
+    @property
+    def has_ue8m0_footer(self) -> bool:
+        """Return whether KV cache records store grouped UE8M0 footer bytes."""
+        return self.scale_format == ScaleFormat.UE8M0_BYTE
+
 
 def make_unified_traits(
     model_type: int,
@@ -142,6 +156,7 @@ def make_unified_traits(
     scale_format: int,
     fp8_rope: bool | None = None,
     latent_scale_per_token: bool = False,
+    has_extra_cache: bool = False,
 ) -> UnifiedMLATraits:
     """Build the trait bundle for one specialization tuple.
 
@@ -230,7 +245,7 @@ def make_unified_traits(
             math_threads=256,  # 8 warps
             bulk_tx_bytes=36864,  # 64*(448+128); footer excluded (16-align caveat)
             v_has_rope=True,
-            has_extra_cache=True,  # DSV4 dual-cache only
+            has_extra_cache=True,
             fp8_rope=False,
             rope_gmem_offset=448,
             rope_payload_bytes=128,
@@ -270,7 +285,7 @@ def make_unified_traits(
                 # 128-byte BF16 rope or the aligned 80-byte scale/pad/FP8 tail.
                 bulk_tx_bytes=23552 if use_fp8_rope else 26624,
                 v_has_rope=False,
-                has_extra_cache=False,
+                has_extra_cache=bool(has_extra_cache),
                 fp8_rope=use_fp8_rope,
                 rope_gmem_offset=304,
                 rope_payload_bytes=64 if use_fp8_rope else 128,
@@ -304,7 +319,7 @@ def make_unified_traits(
             math_threads=256,
             bulk_tx_bytes=41984,  # 64*(528+128)
             v_has_rope=False,
-            has_extra_cache=False,
+            has_extra_cache=bool(has_extra_cache),
             fp8_rope=False,
             rope_gmem_offset=528,
             rope_payload_bytes=128,
@@ -312,6 +327,8 @@ def make_unified_traits(
         )
 
     if model_type == ModelType.GLM_NEXT:
+        if has_extra_cache:
+            raise ValueError("ModelType.GLM_NEXT does not support has_extra_cache=True")
         if scale_format == ScaleFormat.NVFP4_E4M3:
             if fp8_rope is not None and bool(fp8_rope):
                 raise ValueError("GLM_NEXT has no RoPE cache payload")
@@ -462,6 +479,7 @@ def resolve_unplanned_traits(
     scale_format: int | None = None,
     fp8_rope: bool | None = None,
     latent_scale_per_token: bool = False,
+    has_extra_cache: bool = False,
 ) -> UnifiedMLATraits:
     """Resolve the compatibility-only direct-launch cache recipe.
 
@@ -496,6 +514,7 @@ def resolve_unplanned_traits(
         scale_format,
         fp8_rope=fp8_rope,
         latent_scale_per_token=bool(latent_scale_per_token),
+        has_extra_cache=bool(has_extra_cache),
     )
     if (
         model_type == ModelType.GLM_NEXT

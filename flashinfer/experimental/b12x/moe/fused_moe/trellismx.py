@@ -506,6 +506,42 @@ def _csf_slab(source: object, *, name: str) -> _CsfSlab:
     )
 
 
+def _raise_csf_exception_error(
+    starts: torch.Tensor,
+    record_pos: torch.Tensor,
+    *,
+    name: str,
+    segments: int,
+    rows: int,
+    columns: int,
+) -> None:
+    """Locate the first invalid exception segment to report its exact ValueError."""
+
+    grid_elems = rows * columns
+    for e in range(segments):
+        lo, hi = int(starts[e]), int(starts[e + 1])
+        if hi == lo:
+            continue
+        pos = record_pos[lo:hi]
+        if int(pos[0]) < 0 or int(pos[-1]) >= grid_elems:
+            raise ValueError(
+                f"{name} CSF exception position {int(pos[-1])} is outside "
+                f"the {rows}x{columns} expert grid"
+            )
+        if bool((pos[1:] <= pos[:-1]).any()):
+            raise ValueError(
+                f"{name} CSF exception positions must be sorted and unique (expert {e})"
+            )
+        oob = pos >= grid_elems
+        if bool(oob.any()):
+            bad = int(pos[oob][0])
+            raise ValueError(
+                f"{name} CSF exception position {bad} is outside "
+                f"the {rows}x{columns} expert grid"
+            )
+    raise ValueError(f"{name} CSF exception positions are invalid")
+
+
 def decode_csf_scale_plane(
     source: object, *, name: str = "scale", chunk: int = 32
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -519,8 +555,9 @@ def decode_csf_scale_plane(
     ``_read``): the first 16 bytes of each 16-row group are the row bases, the
     remaining bytes hold one LSB-first bit field per row, and an exception
     record ``(position | value << 24)`` overrides the position
-    ``row * columns + column``.  Every invariant the Triton validator checks
-    is checked here, on the CPU, before any byte is trusted.
+    ``row * columns + column``.  Every invariant the Triton validator checks is
+    verified on ``plane.device`` with one batched host synchronization before
+    any exception scatter runs.
     """
 
     slab = _csf_slab(source, name=name)
@@ -532,58 +569,78 @@ def decode_csf_scale_plane(
             f"{name} CSF exception starts must hold {segments + 1} entries; got "
             f"{starts.numel()}"
         )
-    if int(starts[0]) != 0 or int(starts[-1]) != records.numel():
-        raise ValueError(
-            f"{name} CSF exception starts must span every record "
-            f"(0..{records.numel()}); got {int(starts[0])}..{int(starts[-1])}"
-        )
-    sizes = (starts[1:] - starts[:-1]).to(torch.int64)
-    if bool((sizes < 0).any()):
-        raise ValueError(f"{name} CSF exception segment sizes must be nonnegative")
+    device = plane.device
+    starts_1d = starts.reshape(-1).to(device=device, dtype=torch.int64)
+    num_records = records.numel()
+    bad_span = (starts_1d[0] != 0) | (starts_1d[-1] != num_records)
+    neg_size = (starts_1d[1:] < starts_1d[:-1]).any()
 
     codes_per_byte = 8
     bytes_per_row = (columns + codes_per_byte - 1) // codes_per_byte
     bases = plane[:, :, :16].reshape(segments, rows).contiguous()
-    if int(bases.max()) > 255:
-        raise ValueError(f"{name} CSF row bases must fit one byte")
-    code_bytes = plane[:, :, 16:].reshape(segments, rows, bytes_per_row)
-    # Every helper tensor follows the slab's device: a sidecar staged on CUDA
-    # must decode without host round trips (and without a mixed-device error).
-    shifts = torch.arange(codes_per_byte, dtype=torch.int16, device=code_bytes.device)
-    code_bits = (code_bytes.to(torch.int16).unsqueeze(-1) >> shifts) & 1
-    codes = code_bits.reshape(segments, rows, bytes_per_row * codes_per_byte)
-    if bytes_per_row * codes_per_byte != columns:
-        codes = codes[:, :, :columns]
-    grid = torch.empty(segments, rows, columns, dtype=torch.uint8, device=plane.device)
+    grid = torch.empty(segments, rows, columns, dtype=torch.uint8, device=device)
+    # Every helper tensor follows the slab's device so a CUDA-staged sidecar
+    # decodes in place without per-expert host round trips.
+    bit_masks = 1 << torch.arange(codes_per_byte, dtype=torch.uint8, device=device)
+    overflow = torch.zeros((), dtype=torch.bool, device=device)
+    step = max(1, int(chunk))
+    for e0 in range(0, segments, step):
+        e1 = min(segments, e0 + step)
+        code_bytes = plane[e0:e1, :, 16:].reshape(e1 - e0, rows, bytes_per_row)
+        code_bits = (code_bytes.unsqueeze(-1) & bit_masks) != 0
+        codes = code_bits.reshape(e1 - e0, rows, bytes_per_row * codes_per_byte)
+        if bytes_per_row * codes_per_byte != columns:
+            codes = codes[:, :, :columns]
+        overflow.logical_or_(((bases[e0:e1] == 255).unsqueeze(-1) & codes).any())
+        torch.add(bases[e0:e1].unsqueeze(-1), codes, out=grid[e0:e1])
 
-    positions = records.to(torch.int64)
-    record_pos = positions & 0xFFFFFF
-    record_val = ((positions >> 24) & 0xFF).to(torch.uint8)
-    for e0 in range(0, segments, max(1, int(chunk))):
-        e1 = min(segments, e0 + max(1, int(chunk)))
-        block = bases[e0:e1].unsqueeze(-1) + codes[e0:e1]
-        if int(block.max()) > 255:
-            raise ValueError(
-                f"{name} CSF decoded scales exceed one UE8M0 byte; the row "
-                "bases or bit fields are not a mxfp4 slab"
-            )
-        grid[e0:e1] = block.to(torch.uint8)
-        for e in range(e0, e1):
-            lo, hi = int(starts[e]), int(starts[e + 1])
-            if hi == lo:
-                continue
-            pos = record_pos[lo:hi]
-            if int(pos[0]) < 0 or int(pos[-1]) >= rows * columns:
-                raise ValueError(
-                    f"{name} CSF exception position {int(pos[-1])} is outside "
-                    f"the {rows}x{columns} expert grid"
-                )
-            if bool((pos[1:] <= pos[:-1]).any()):
-                raise ValueError(
-                    f"{name} CSF exception positions must be sorted and unique "
-                    f"(expert {e})"
-                )
-            grid[e].reshape(-1)[pos] = record_val[lo:hi]
+    grid_elems = rows * columns
+    if num_records > 0:
+        positions = records.reshape(-1).to(torch.int64)
+        record_pos = positions & 0xFFFFFF
+        record_val = ((positions >> 24) & 0xFF).to(torch.uint8)
+        del positions
+        record_idx = torch.arange(num_records, dtype=torch.int64, device=device)
+        record_expert = torch.searchsorted(starts_1d[1:], record_idx, right=True)
+        pos_oob = (record_pos >= grid_elems).any()
+        pos_unsorted = (
+            (record_expert[1:] == record_expert[:-1])
+            & (record_pos[1:] <= record_pos[:-1])
+        ).any()
+        has_bad_span, has_neg_size, has_overflow, has_pos_oob, has_pos_unsorted = (
+            torch.stack((bad_span, neg_size, overflow, pos_oob, pos_unsorted)).tolist()
+        )
+    else:
+        has_bad_span, has_neg_size, has_overflow = torch.stack(
+            (bad_span, neg_size, overflow)
+        ).tolist()
+        has_pos_oob = False
+        has_pos_unsorted = False
+
+    if has_bad_span:
+        raise ValueError(
+            f"{name} CSF exception starts must span every record "
+            f"(0..{num_records}); got {int(starts_1d[0])}..{int(starts_1d[-1])}"
+        )
+    if has_neg_size:
+        raise ValueError(f"{name} CSF exception segment sizes must be nonnegative")
+    if has_overflow:
+        raise ValueError(
+            f"{name} CSF decoded scales exceed one UE8M0 byte; the row "
+            "bases or bit fields are not a mxfp4 slab"
+        )
+    if has_pos_oob or has_pos_unsorted:
+        _raise_csf_exception_error(
+            starts_1d,
+            record_pos,
+            name=name,
+            segments=segments,
+            rows=rows,
+            columns=columns,
+        )
+    if num_records > 0:
+        flat_indices = record_expert.mul_(grid_elems).add_(record_pos)
+        grid.view(-1)[flat_indices] = record_val
     return grid, bases
 
 
@@ -611,43 +668,55 @@ def encode_csf_scale_plane(
             f"CSF encode requires uint8 bases {(segments, rows)}; got "
             f"{bases.dtype} {tuple(bases.shape)}"
         )
-    delta = grid.to(torch.int16) - bases.to(torch.int16).unsqueeze(-1)
-    representable = (delta == 0) | (delta == 1)
-    code = torch.where(representable, delta, torch.zeros_like(delta)).to(torch.uint8)
+    device = grid.device
     bytes_per_row = (columns + 7) // 8
-    # A row of code bits need not fill its last byte (DS41 K2's w2 plane has
-    # 36 columns = 4.5 bytes); the unused high bits of that byte are written as
-    # zero, which is what the released slabs carry.
-    padded = torch.zeros(
-        segments, rows, bytes_per_row * 8, dtype=torch.uint8, device=grid.device
-    )
-    padded[:, :, :columns] = code
-    packed = (
-        padded.reshape(segments, rows, bytes_per_row, 8).to(torch.int64)
-        << torch.arange(8, device=grid.device)
-    ).sum(-1)
-    plane = torch.zeros(
+    padded_cols = bytes_per_row * 8
+    plane = torch.empty(
         segments,
         rows // 16,
         16 + 16 * bytes_per_row,
         dtype=torch.uint8,
-        device=grid.device,
+        device=device,
     )
     plane[:, :, :16] = bases.reshape(segments, rows // 16, 16)
-    plane[:, :, 16:] = packed.to(torch.uint8).reshape(
-        segments, rows // 16, 16 * bytes_per_row
+
+    weights = 1 << torch.arange(8, dtype=torch.uint8, device=device)
+    is_exception = torch.empty(
+        (segments, rows, columns), dtype=torch.bool, device=device
     )
-    records = []
-    for e in range(segments):
-        positions = (~representable[e]).reshape(-1).nonzero().squeeze(-1)
-        if positions.numel():
-            values = grid[e].reshape(-1)[positions].to(torch.int64) << 24
-            records.append(values | positions)
-    arena = (
-        torch.cat(records).to(torch.uint32)
-        if records
-        else torch.zeros(0, dtype=torch.uint32, device=grid.device)
-    )
+    # A row of code bits need not fill its last byte (DS41 K2's w2 plane has
+    # 36 columns = 4.5 bytes); the unused high bits of that byte are written as
+    # zero, which is what the released slabs carry.
+    step = 32
+    for e0 in range(0, segments, step):
+        e1 = min(segments, e0 + step)
+        chunk_e = e1 - e0
+        g_chunk = grid[e0:e1]
+        b_chunk = bases[e0:e1].unsqueeze(-1)
+        is_zero = g_chunk == b_chunk
+        is_one = (b_chunk < 255) & (g_chunk == (b_chunk + 1))
+        torch.logical_not(is_zero | is_one, out=is_exception[e0:e1])
+        if padded_cols == columns:
+            bits = is_one
+        else:
+            bits = torch.zeros(
+                chunk_e, rows, padded_cols, dtype=torch.bool, device=device
+            )
+            bits[:, :, :columns] = is_one
+        packed = (bits.reshape(chunk_e, rows, bytes_per_row, 8) * weights).sum(
+            dim=-1, dtype=torch.uint8
+        )
+        plane[e0:e1, :, 16:] = packed.reshape(chunk_e, rows // 16, 16 * bytes_per_row)
+
+    flat_exc = is_exception.reshape(-1).nonzero().squeeze(-1)
+    del is_exception
+    grid_elems = rows * columns
+    if flat_exc.numel():
+        values = grid.reshape(-1)[flat_exc].to(torch.int64).bitwise_left_shift_(24)
+        positions = flat_exc.remainder_(grid_elems)
+        arena = values.bitwise_or_(positions).to(torch.uint32)
+    else:
+        arena = torch.zeros(0, dtype=torch.uint32, device=device)
     return plane, arena
 
 

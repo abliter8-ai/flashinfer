@@ -85,7 +85,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SCRATCH_ALIGN_BYTES": (".._lib.scratch_layout", "SCRATCH_ALIGN_BYTES"),
     "align_up": (".._lib.scratch_layout", "align_up"),
     "current_cuda_stream": (".._lib.utils.device", "current_cuda_stream"),
+    "get_active_sm_count": (".._lib.utils.device", "get_active_sm_count"),
     "get_num_sm": (".._lib.utils.device", "get_num_sm"),
+    "limit_active_sm_count": (".._lib.utils.device", "limit_active_sm_count"),
 }
 
 
@@ -154,11 +156,13 @@ __all__ = [
     "declaration_key",
     "detect_device",
     "expand_requests",
+    "get_active_sm_count",
     "get_num_sm",
     "is_composite_plan",
     "iter_plans",
     "l2_flush_fn",
     "launch_triton",
+    "limit_active_sm_count",
     "load_programs",
     "make_fixed_contract",
     "plan_compile_jobs",

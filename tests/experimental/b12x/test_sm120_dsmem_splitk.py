@@ -257,7 +257,9 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
         sm120_dsmem_split_enabled(0, num_splits=4, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
         is False
     )
-    with pytest.raises(ValueError, match="not supported"):
+    from b12x.preparation.types import CandidateResourceIneligibleError
+
+    with pytest.raises(CandidateResourceIneligibleError, match="not supported"):
         compile_mxfp8_tc_gemv(0, 1152, 5120, 5120, 8, 4, 4, 16, use_dsmem=True)
 
     # 8-SM green context: sk=4 fits only <= 4 clusters (2 CTAs/SM * 8 / 4), blocking 72-block GEMV
@@ -613,6 +615,10 @@ def test_preparation_program_cache_isolates_dsmem_env_and_green_ctx(
     monkeypatch.setattr(
         "b12x._lib.utils.dsmem.torch.cuda.get_device_properties",
         lambda _ord: SimpleNamespace(multi_processor_count=188),
+    )
+    monkeypatch.setattr(
+        "b12x._lib.utils.dsmem._stream_green_ctx_sm_count",
+        lambda _ord, stream=None: None,
     )
     for var in (
         "B12X_SM120_DSMEM_SPLIT",

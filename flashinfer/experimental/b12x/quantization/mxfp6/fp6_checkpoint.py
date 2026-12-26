@@ -299,11 +299,11 @@ def _pack_codes(mat_bf16: torch.Tensor, fmt: str, *, use_gpu: bool) -> torch.Ten
             compile_bf16_to_fp6_tma,
         )
 
-        launch = compile_bf16_to_fp6_tma(m, k, fmt=fmt)
+        launch = compile_bf16_to_fp6_tma(m, k, fmt=fmt, device=mat_bf16.device)
         gs_one = torch.ones(1, dtype=torch.float32, device=mat_bf16.device)
         out = allocate_bf16_to_fp6_tma_outputs(m, k, device=mat_bf16.device)
         launch(mat_bf16.contiguous(), gs_one, out.packed_a_flat, out.scale_flat)
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(mat_bf16.device)
         return out.packed_a_storage.view(m, packed_k).clone()
 
     from b12x._lib.fp6 import quantize_grouped_mxfp6_torch

@@ -1916,12 +1916,22 @@ def compile_tc_projection(
         resolved_dsmem = tc_gemv_auto_dsmem(ordinal, max_rows, split_k, n, k)
     else:
         resolved_dsmem = bool(use_dsmem)
-        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
-            ordinal, num_splits=split_k
-        ):
-            raise ValueError(
-                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
-            )
+        if resolved_dsmem:
+            from b12x._lib.compile_plan import planning
+            from b12x._lib.utils.dsmem import sm120_dsmem_split_eligible
+
+            if not sm120_dsmem_split_eligible(split_k):
+                raise ValueError(
+                    f"DSMEM cluster split-K requires split_k in (2, 4, 8), got {split_k}"
+                )
+            if not planning() and not sm120_dsmem_cluster_feasible(
+                ordinal, num_splits=split_k
+            ):
+                from b12x.preparation.types import CandidateResourceIneligibleError
+
+                raise CandidateResourceIneligibleError(
+                    f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+                )
     launcher = _compile_tc_projection_cached(
         ordinal,
         max_rows,
@@ -1960,7 +1970,9 @@ def compile_tc_projection(
                     False,
                     bias_dtype,
                 )
-            raise RuntimeError(
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
                 f"Compiled TensorCoreGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
             )
     return launcher

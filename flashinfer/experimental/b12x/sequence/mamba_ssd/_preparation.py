@@ -1,6 +1,6 @@
 """Metadata-only compilation and retained Mamba scan launches."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
@@ -10,7 +10,13 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ._tuning import MambaQuery, TUNING
+from ._tuning import CHUNK_TOKENS, MambaQuery, TUNING
+
+
+def _compile_query_payload(query: MambaQuery) -> FrozenMapping:
+    payload = TUNING.encode_query(query)
+    payload.pop("autotune_effort", None)
+    return FrozenMapping(payload)
 
 
 @dataclass(frozen=True)
@@ -23,7 +29,11 @@ class _State:
     def required_workspace(self):
         from ._chunked import workspace_elements
 
-        return workspace_elements(self.query) * 4 if self.query.max_tokens >= 128 else 0
+        return (
+            workspace_elements(self.query) * 4
+            if self.query.max_tokens >= CHUNK_TOKENS
+            else 0
+        )
 
     def run(
         self,
@@ -65,7 +75,10 @@ class _State:
             num_tokens,
         )
         query = query_from_call(*tensors, out=out, dt_softplus=self.query.dt_softplus)
-        if query != self.query or x.device != self.device:
+        if (
+            replace(query, autotune_effort=self.query.autotune_effort) != self.query
+            or x.device != self.device
+        ):
             raise ValueError(
                 "Mamba operands must preserve the prepared capacities, dtypes, and strides"
             )
@@ -102,11 +115,14 @@ def compile_pipeline(payload, config_payload, ordinal):
     from ._kernel import compile_scan
     from ._chunked import compile_chunked
 
-    query = MambaQuery(**dict(payload))
-    geometry = tuple(sorted(payload.items()))
+    compile_payload = {
+        key: value for key, value in dict(payload).items() if key != "autotune_effort"
+    }
+    query = MambaQuery(**compile_payload, autotune_effort="default")
+    geometry = tuple(sorted(compile_payload.items()))
     program = (
         compile_chunked(geometry, tuple(sorted(config_payload.items())), ordinal)
-        if query.max_tokens >= 128
+        if query.max_tokens >= CHUNK_TOKENS
         else compile_scan(geometry, ordinal)
     )
     return attach_programs(
@@ -120,25 +136,27 @@ def plan(query: MambaQuery, *, device, invocation=FrozenMapping(), override=None
         raise ValueError("Mamba invocation is fully described by MambaQuery")
 
     def jobs(config, detected):
+        del detected
         return (
             CompileJob.create(
                 "b12x.sequence.mamba_ssd._preparation:compile_pipeline",
-                TUNING.encode_query(query),
-                TUNING.encode_config(config),
+                _compile_query_payload(query),
+                FrozenMapping(TUNING.encode_config(config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def materialize(selection, detected):
         state = compile_pipeline(
-            TUNING.encode_query(query),
-            TUNING.encode_config(selection.config),
+            _compile_query_payload(query),
+            FrozenMapping(TUNING.encode_config(selection.config)),
             detected.ordinal,
         )
         load_programs(state)
         return state
 
     def memory(config, detected):
+        del config
         from ._chunked import workspace_elements
 
         return MemoryRequirements(
@@ -150,7 +168,7 @@ def plan(query: MambaQuery, *, device, invocation=FrozenMapping(), override=None
                     device=torch.device("cuda", detected.ordinal),
                 ),
             )
-            if query.max_tokens >= 128
+            if query.max_tokens >= CHUNK_TOKENS
             else ()
         )
 

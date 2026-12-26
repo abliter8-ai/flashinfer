@@ -9,6 +9,7 @@ bit-exact output parity with consumer PDL disabled (``use_pdl=False`` /
   2. ``mla_wo_chain``: ``mla_decode -> mla_merge -> grouped_woa_tc_gemv``
   3. ``bf16_dual_chain``: ``dual_tc_gemv -> bf16_tc_gemv`` (M <= 32)
   4. ``paged_kv_chain``: ``paged_kv_write (bfloat16) -> bf16_tc_gemv(k_cache)``
+  5. ``mxfp8_rhs_prefetch_ab`` (opt-in): ``ClusterMhcPostYNorm(use_pdl=True) -> mxfp8_tc_gemv(use_pdl=True, rhs_prefetch_ready=False vs True)`` across N in (1536, 2112, 5120), K=5120
 
 Run ``--dry-run`` on CPU to validate benchmark matrix construction without GPUs.
 """
@@ -29,6 +30,7 @@ class BenchSpec:
     chain: str
     m_rows: int
     description: str
+    out_features: int = 0
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,21 @@ def build_benchmark_matrix(
                         description=f"M={m} paged_kv_write(bf16)->bf16_tc(k_cache, 512x1024)",
                     )
                 )
+            elif chain == "mxfp8_rhs_prefetch_ab":
+                if m > 64:
+                    continue
+                for n_out in (1536, 2112, 5120):
+                    specs.append(
+                        BenchSpec(
+                            chain=chain,
+                            m_rows=m,
+                            out_features=n_out,
+                            description=(
+                                f"M={m} mhc_post_y_norm(pdl=1)->"
+                                f"mxfp8_tc({n_out}x5120, sk=1, w=4, rhs_prefetch=0 vs 1)"
+                            ),
+                        )
+                    )
             else:
                 raise ValueError(f"Unknown chain {chain!r}")
     return specs
@@ -214,6 +231,7 @@ def _run_mxfp8_chain(
     warmup: int,
     iters: int,
     flush_l2: bool,
+    rhs_prefetch_ready: bool = False,
 ) -> BenchResult:
     from b12x.gemm.bf16_gemv._tensor_core import (
         compile_tc_projection,
@@ -258,8 +276,28 @@ def _run_mxfp8_chain(
 
     def _make_runner(use_pdl: bool):
         f0 = compile_tc_projection(ordinal, m, sk, n, k, "bfloat16", use_pdl=use_pdl)
-        f1 = compile_mxfp8_tc_gemv(ordinal, n, k, k, m, sk, 4, use_pdl=use_pdl)
-        f2 = compile_mxfp8_tc_gemv(ordinal, n, k, k, m, sk, 4, use_pdl=use_pdl)
+        f1 = compile_mxfp8_tc_gemv(
+            ordinal,
+            n,
+            k,
+            k,
+            m,
+            sk,
+            4,
+            use_pdl=use_pdl,
+            rhs_prefetch_ready=rhs_prefetch_ready,
+        )
+        f2 = compile_mxfp8_tc_gemv(
+            ordinal,
+            n,
+            k,
+            k,
+            m,
+            sk,
+            4,
+            use_pdl=use_pdl,
+            rhs_prefetch_ready=rhs_prefetch_ready,
+        )
 
         def _run():
             f0(x, w0, h0, scratch=sc0, flags=fl0)
@@ -642,8 +680,6 @@ def _run_paged_kv_chain(
         k_cache=k_cache,
         v_cache=v_cache,
         slot_mapping=slots,
-        k_scale=torch.ones((1,), dtype=torch.float32, device=device),
-        v_scale=torch.ones((1,), dtype=torch.float32, device=device),
     )
     t_off = compile_tc_projection(
         ordinal, m, sk, n_out, k_flat, "bfloat16", use_pdl=False
@@ -703,6 +739,99 @@ def _run_paged_kv_chain(
     )
 
 
+def _run_mxfp8_rhs_prefetch_ab(
+    spec: BenchSpec,
+    *,
+    device: torch.device,
+    ordinal: int,
+    repeats: int,
+    warmup: int,
+    iters: int,
+    flush_l2: bool,
+) -> BenchResult:
+    """Paired A/B of rhs_prefetch_ready=False vs True under consumer PDL with immutable RHS."""
+    from b12x._lib.compile_plan import load_programs
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
+    from b12x.norm.mhc._split_lagged import compile_cluster_post_y_norm
+
+    m, n, k = spec.m_rows, spec.out_features, 5120
+    gen = torch.Generator(device="cpu").manual_seed(800 + m * 31 + n)
+    x = (torch.randn((m, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    residual = (torch.randn((m, 4, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    prev_post = torch.rand((m, 4), generator=gen, dtype=torch.float32).to(device)
+    prev_comb = torch.softmax(
+        torch.randn((m, 4, 4), generator=gen, dtype=torch.float32), dim=-1
+    ).to(device)
+    pre_mix = torch.softmax(
+        torch.randn((m, 4), generator=gen, dtype=torch.float32), dim=-1
+    ).to(device)
+    norm_w = (torch.randn((k,), generator=gen) * 0.2 + 1.0).to(
+        device=device, dtype=torch.bfloat16
+    )
+    res_out = torch.empty_like(residual)
+    y_norm = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    w, s = _make_mxfp8_weight(n, k, device, seed=901 + m * 17 + n)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+    producer = compile_cluster_post_y_norm(
+        ordinal, k, False, 1e-20, torch.bfloat16, use_pdl=True
+    )
+    gemv_off = compile_mxfp8_tc_gemv(
+        ordinal, n, k, k, m, 1, 4, 16, use_pdl=True, rhs_prefetch_ready=False
+    )
+    gemv_on = compile_mxfp8_tc_gemv(
+        ordinal, n, k, k, m, 1, 4, 16, use_pdl=True, rhs_prefetch_ready=True
+    )
+    load_programs(producer)
+    load_programs(gemv_off)
+    load_programs(gemv_on)
+
+    poison = lambda: (res_out.zero_(), y_norm.zero_(), out.zero_())
+    snap = lambda: (res_out, y_norm, out)
+    off_us, snap_off = _capture_and_time_graph(
+        lambda: (
+            producer(
+                x, residual, prev_post, prev_comb, pre_mix, norm_w, res_out, y_norm
+            ),
+            gemv_off(y_norm, w, s, out, None, None, None),
+        ),
+        poison_fn=poison,
+        snapshot_fn=snap,
+        device=device,
+        repeats=repeats,
+        warmup=warmup,
+        iters=iters,
+        flush_l2=flush_l2,
+    )
+    on_us, snap_on = _capture_and_time_graph(
+        lambda: (
+            producer(
+                x, residual, prev_post, prev_comb, pre_mix, norm_w, res_out, y_norm
+            ),
+            gemv_on(y_norm, w, s, out, None, None, None),
+        ),
+        poison_fn=poison,
+        snapshot_fn=snap,
+        device=device,
+        repeats=repeats,
+        warmup=warmup,
+        iters=iters,
+        flush_l2=flush_l2,
+    )
+    return BenchResult(
+        chain=spec.chain,
+        m_rows=spec.m_rows,
+        description=spec.description,
+        pdl_off_us=off_us,
+        pdl_on_us=on_us,
+        bit_exact=_snapshots_bit_exact(snap_off, snap_on),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -719,6 +848,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=80)
     parser.add_argument("--flush-l2", action="store_true")
+    parser.add_argument(
+        "--rhs-prefetch-ready",
+        action="store_true",
+        help="Opt mxfp8_chain into rhs_prefetch_ready=True (immutable pre-populated weights).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -766,10 +900,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     runners = {
-        "mxfp8_chain": _run_mxfp8_chain,
+        "mxfp8_chain": lambda spec, **kw: _run_mxfp8_chain(
+            spec, rhs_prefetch_ready=args.rhs_prefetch_ready, **kw
+        ),
         "mla_wo_chain": _run_mla_wo_chain,
         "bf16_dual_chain": _run_bf16_dual_chain,
         "paged_kv_chain": _run_paged_kv_chain,
+        "mxfp8_rhs_prefetch_ab": _run_mxfp8_rhs_prefetch_ab,
     }
     results: list[BenchResult] = []
     for spec in specs:
@@ -788,14 +925,21 @@ def main(argv: list[str] | None = None) -> int:
                 f"Post-replay 0-ULP parity mismatch in {spec.chain} M={spec.m_rows}"
             )
 
+    col_a, col_b = (
+        ("Pref=0 (us)", "Pref=1 (us)")
+        if chains == ("mxfp8_rhs_prefetch_ab",)
+        else ("Base (us)", "Cand (us)")
+        if "mxfp8_rhs_prefetch_ab" in chains
+        else ("PDL=0 (us)", "PDL=1 (us)")
+    )
     print(
-        f"\n{'Chain':16s} {'M':>4s} {'PDL=0 (us)':>12s} {'PDL=1 (us)':>12s} "
+        f"\n{'Chain':21s} {'M':>4s} {col_a:>12s} {col_b:>12s} "
         f"{'Speedup':>9s} {'0-ULP':>7s}  Description"
     )
-    print("-" * 96)
+    print("-" * 101)
     for r in results:
         print(
-            f"{r.chain:16s} {r.m_rows:4d} {r.pdl_off_us:12.2f} {r.pdl_on_us:12.2f} "
+            f"{r.chain:21s} {r.m_rows:4d} {r.pdl_off_us:12.2f} {r.pdl_on_us:12.2f} "
             f"{r.speedup:8.2f}x {str(r.bit_exact):>7s}  {r.description}"
         )
     return 0

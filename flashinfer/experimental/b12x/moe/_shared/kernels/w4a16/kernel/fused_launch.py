@@ -22,8 +22,10 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
 import cuda.bindings.driver as cuda
 from b12x._lib.utils.device import (
+    capture_kernel_sm_scope,
     current_cuda_stream,
     effective_cooperative_sms,
+    get_active_sm_count,
 )
 import cutlass.cute as cute
 import cutlass
@@ -36,6 +38,7 @@ from b12x.moe._shared.kernels.activations import (
 )
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
+from contextlib import nullcontext
 from dataclasses import replace
 import torch
 from b12x.moe._shared.kernels.w4a16.host import validate_activation
@@ -667,6 +670,7 @@ def compile_w4a16_fused_moe(
                 blocks_per_sm=kernel.blocks_per_sm,
                 small_m_direct_launches=tuple(small_m_direct_launches),
                 reserve_sms=reserve_sms,
+                cooperative_launch=not kernel.split_noncoop_tiles,
             ),
             cached.compiled,
             *(launch.compiled for launch in small_m_direct_launches),
@@ -896,6 +900,7 @@ def compile_w4a16_fused_moe(
         barrier_workspace_words=int(kernel.barrier_sense_off) + 1,
         fc1_pipeline_stages=kernel.fc1.stages,
         fc2_pipeline_stages=kernel.fc2.stages,
+        cooperative_launch=not kernel.split_noncoop_tiles,
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -975,6 +980,7 @@ def _w4a16_fused_moe_launch_flat(
     fc1_compact_span: TrellisCompactSpanBinding | None = None,
     fc2_compact_span: TrellisCompactSpanBinding | None = None,
     relu2_clamp_scale: float | None = None,
+    active_sms: int | None = None,
 ) -> None:
     swiglu_limit = float(swiglu_limit_value) if has_swiglu_limit else None
     collect_activation_amax = bool(collect_activation_amax)
@@ -1493,130 +1499,156 @@ def _w4a16_fused_moe_launch_flat(
             f"launcher: required>={required_ws} int32 words on {a_input.device}, "
             f"got {int(workspace.numel())} {workspace.dtype} on {workspace.device}"
         )
-    fused.compiled(
-        make_ptr(
-            _cutlass_element_dtype(element_dtype),
-            a_input.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            _cutlass_element_dtype(element_dtype),
-            a_input_up.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            _cutlass_element_dtype(rotation_input_dtype),
-            rotation_input.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            weight_cutlass_dtype,
-            w13_arg.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            weight_cutlass_dtype,
-            w2_arg.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        Int64(w13_arg.numel()),
-        Int64(w2_arg.numel()),
-        fc1_out,
-        activated,
-        fc2_out,
-        make_ptr(
-            cutlass.Int64 if fc1_trellis_pair_kind == "P33_P43" else cutlass.Int32,
-            w13_scale_ptr,
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Int64 if fc2_trellis_pair_kind == "P33_P43" else cutlass.Int32,
-            w2_scale_ptr,
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Float32,
-            w13_global_scale.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Float32,
-            w2_global_scale.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        packed_route_indices,
-        block_expert_ids,
-        packed_route_count,
-        activation_amax_arg,
-        int(layer_idx),
-        make_ptr(
-            cutlass.Float32,
-            topk_weights.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        fc1_scratch,
-        fc2_scratch,
-        workspace,
-        make_ptr(
-            cutlass.Float16,
-            rot_scales_arg.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Float16,
-            suh_gate_arg.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Float16,
-            suh_up_arg.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Int32,
-            expert_map_addr,
-            cute.AddressSpace.gmem,
-            assumed_align=4,
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            fc1_trellis_lut_addr,
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        make_ptr(
-            cutlass.Uint8,
-            fc2_trellis_lut_addr,
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
-        Int32(num_experts),
-        Int32(route_num_experts),
-        m,
-        _w4a16_fused_persistent_grid_x(
+    blocks_per_sm = max(1, int(fused.blocks_per_sm))
+    uses_cooperative = bool(getattr(fused, "cooperative_launch", True))
+    if uses_cooperative:
+        resolved_active_sms = (
+            int(active_sms)
+            if active_sms is not None
+            else get_active_sm_count(a_input.device, stream=stream_int)
+        )
+        launch_sms = min(int(sms), resolved_active_sms)
+        grid_x = _w4a16_fused_persistent_grid_x(
             fused=fused,
             m=m,
             topk=topk,
             intermediate_size=intermediate_size,
             activation=activation,
             direct_topk_routes=bool(direct_topk_routes),
-            sms=sms,
-        ),
-        cuda.CUstream(stream_int),
-    )
+            sms=launch_sms,
+        )
+        required_sms = (int(grid_x) + blocks_per_sm - 1) // blocks_per_sm
+        reserve_sms = int(getattr(fused, "reserve_sms", 0))
+        launch_scope = capture_kernel_sm_scope(
+            required_sms,
+            device=a_input.device,
+            stream=stream_int,
+            available_sms=resolved_active_sms,
+            owner="W4A16FusedMoeKernel",
+            reserve_sms=reserve_sms,
+            cooperative_grid_policy="clamp_largest_axis",
+            min_compute_sms=1,
+        )
+    else:
+        grid_x = max(1, int(sms) * blocks_per_sm)
+        launch_scope = nullcontext()
+    with launch_scope:
+        fused.compiled(
+            make_ptr(
+                _cutlass_element_dtype(element_dtype),
+                a_input.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                _cutlass_element_dtype(element_dtype),
+                a_input_up.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                _cutlass_element_dtype(rotation_input_dtype),
+                rotation_input.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                weight_cutlass_dtype,
+                w13_arg.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                weight_cutlass_dtype,
+                w2_arg.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            Int64(w13_arg.numel()),
+            Int64(w2_arg.numel()),
+            fc1_out,
+            activated,
+            fc2_out,
+            make_ptr(
+                cutlass.Int64 if fc1_trellis_pair_kind == "P33_P43" else cutlass.Int32,
+                w13_scale_ptr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int64 if fc2_trellis_pair_kind == "P33_P43" else cutlass.Int32,
+                w2_scale_ptr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                w13_global_scale.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float32,
+                w2_global_scale.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            packed_route_indices,
+            block_expert_ids,
+            packed_route_count,
+            activation_amax_arg,
+            int(layer_idx),
+            make_ptr(
+                cutlass.Float32,
+                topk_weights.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            fc1_scratch,
+            fc2_scratch,
+            workspace,
+            make_ptr(
+                cutlass.Float16,
+                rot_scales_arg.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float16,
+                suh_gate_arg.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Float16,
+                suh_up_arg.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int32,
+                expert_map_addr,
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                fc1_trellis_lut_addr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Uint8,
+                fc2_trellis_lut_addr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            Int32(num_experts),
+            Int32(route_num_experts),
+            m,
+            grid_x,
+            cuda.CUstream(stream_int),
+        )
 
 
 def _w4a16_fused_persistent_grid_x(

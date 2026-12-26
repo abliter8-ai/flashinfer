@@ -715,3 +715,223 @@ def test_prepared_string_output_dtype():
 
     _assert_gemv_close(out_alloc, ref, output_dtype=torch.float32)
     _assert_gemv_close(out_buf, ref, output_dtype=torch.float32)
+
+
+def test_widened_schedules_parallel_reduction_and_distributed_csr_parity():
+    device = require_b12x()
+    n, k = 128, 4096
+    w = _make_bf16_weight_with_outliers(
+        n, k, device, seed=313, extra_outlier_rows={0: 110, 15: 96, 63: 80, 127: 72}
+    )
+    packed = pack_bf12_csr_weight(w)
+
+    schedule_cases = [
+        (1, (24, 1, 2), torch.float32),
+        (16, (32, 1, 2), torch.float32),
+        (16, (16, 2, 2), torch.bfloat16),
+        (16, (12, 2, 2), torch.float32),
+        (16, (6, 4, 2), torch.float32),
+        (24, (8, 2, 2), torch.float32),  # two-stage + multi-pass (3 tiles, smt=2)
+        (48, (4, 4, 2), torch.float32),  # single-stage + multi-pass
+        (48, (3, 4, 2), torch.bfloat16),
+        (80, (2, 4, 4), torch.float32),
+        (112, (2, 6, 2), torch.bfloat16),  # partial N-tile tail (8 tiles, ng=6)
+        (128, (1, 8, 1), torch.float32),  # zero-SMEM wide n_groups
+    ]
+    for m, sched, out_dtype in schedule_cases:
+        gen = torch.Generator(device=device).manual_seed(500 + m + sched[0])
+        x = (
+            torch.randn((m, k), generator=gen, device=device, dtype=torch.float32) * 0.5
+        ).to(torch.bfloat16)
+        out = torch.full((m, n), float("nan"), dtype=out_dtype, device=device)
+        bf12_csr_gemv(x, packed, out=out, schedule=sched)
+        ref = torch.mm(x.float(), w.float().T)
+        _assert_gemv_close(out, ref, output_dtype=out_dtype)
+
+    # Non-divisor two-stage reduction (W=7 -> stage1_groups=4, 7 % 4 != 0) + partial N-tile.
+    w_odd = _make_bf16_weight_with_outliers(
+        48, 896, device, seed=707, extra_outlier_rows={0: 85, 15: 70}
+    )
+    p_odd = pack_bf12_csr_weight(w_odd)
+    x_odd = (torch.randn((16, 896), device=device, dtype=torch.float32) * 0.5).to(
+        torch.bfloat16
+    )
+    out_odd = torch.full((16, 48), float("nan"), dtype=torch.float32, device=device)
+    bf12_csr_gemv(x_odd, p_odd, out=out_odd, schedule=(7, 2, 2))
+    _assert_gemv_close(
+        out_odd, torch.mm(x_odd.float(), w_odd.float().T), output_dtype=torch.float32
+    )
+
+
+def test_preparation_session_autotune_default_and_audit_cudagraph_zero_owner_leak(
+    tmp_path,
+):
+    import gc
+    import weakref
+
+    device = require_b12x()
+    n, k, m = 256, 1024, 16
+    w = _make_bf16_weight_with_outliers(
+        n, k, device, seed=811, extra_outlier_rows={0: 70, 31: 65}
+    )
+    packed = pack_bf12_csr_weight(w)
+    x = (torch.randn((m, k), device=device, dtype=torch.float32) * 0.5).to(
+        torch.bfloat16
+    )
+    out = torch.full((m, n), float("nan"), dtype=torch.float32, device=device)
+    bench_x_ref = None
+
+    def _prepare_call(st):
+        return PreparedCall(run=lambda: st.run(x, packed, out=out), output=out)
+
+    def _benchmark_call(st):
+        nonlocal bench_x_ref
+        bx = x.clone()
+        bo = torch.empty_like(out)
+        bench_x_ref = weakref.ref(bx)
+        return PreparedCall(
+            run=lambda: st.run(bx, packed, out=bo),
+            produce=lambda: bx.copy_(x),
+            output=bo,
+            owners=(bx, bo),
+        )
+
+    with PreparationSession(
+        device=device, autotune=True, cache_dir=tmp_path / "default"
+    ) as session:
+        q = BF12CSRGemvQuery(
+            max_rows=m,
+            in_features=k,
+            out_features=n,
+            output_dtype="float32",
+            exp_lut=packed.exp_lut,
+            autotune_effort="default",
+        )
+        decl = plan(q)
+        session.prepare(
+            (
+                decl.request(
+                    name="bf12_default_tune",
+                    prepare_call=_prepare_call,
+                    benchmark_call=_benchmark_call,
+                ),
+            )
+        )
+        assert decl._prepared.owners == ()
+        gc.collect()
+        assert bench_x_ref is not None and bench_x_ref() is None
+
+        binding = bind(decl, x, packed, out=out)
+        binding.run()
+        torch.cuda.synchronize()
+        _assert_gemv_close(
+            out, torch.mm(x.float(), w.float().T), output_dtype=torch.float32
+        )
+
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            binding.run()
+        session.freeze()
+
+        x_next = (torch.randn((m, k), device=device, dtype=torch.float32) * 0.5).to(
+            torch.bfloat16
+        )
+        x.copy_(x_next)
+        out.zero_()
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        _assert_gemv_close(
+            out, torch.mm(x_next.float(), w.float().T), output_dtype=torch.float32
+        )
+
+    gc.collect()
+    assert bench_x_ref is not None and bench_x_ref() is None
+
+    # Audit effort on a compact shape exercises every legal unique effective config.
+    n_a, k_a, m_a = 64, 256, 8
+    w_a = _make_bf16_weight_with_outliers(
+        n_a, k_a, device, seed=812, extra_outlier_rows={0: 40}
+    )
+    p_a = pack_bf12_csr_weight(w_a)
+    x_a = (torch.randn((m_a, k_a), device=device, dtype=torch.float32) * 0.5).to(
+        torch.bfloat16
+    )
+    out_a = torch.full((m_a, n_a), float("nan"), dtype=torch.float32, device=device)
+    with PreparationSession(
+        device=device, autotune=True, cache_dir=tmp_path / "audit"
+    ) as session:
+        q_a = BF12CSRGemvQuery(
+            max_rows=m_a,
+            in_features=k_a,
+            out_features=n_a,
+            output_dtype="float32",
+            exp_lut=p_a.exp_lut,
+            autotune_effort="audit",
+        )
+        decl_a = plan(q_a)
+        session.prepare(
+            (
+                decl_a.request(
+                    name="bf12_audit_tune",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(x_a, p_a, out=out_a), output=out_a
+                    ),
+                    benchmark_call=lambda st: PreparedCall(
+                        run=lambda: st.run(x_a, p_a, out=out_a),
+                        produce=lambda: x_a.fill_(0.05),
+                        output=out_a,
+                    ),
+                ),
+            )
+        )
+        mm(x_a, p_a, plan=decl_a, out=out_a)
+        torch.cuda.synchronize()
+        _assert_gemv_close(
+            out_a, torch.mm(x_a.float(), w_a.float().T), output_dtype=torch.float32
+        )
+
+
+def test_cuda_chunked_pack_bit_exact_and_peak_temp_memory_bound(monkeypatch):
+    import gc
+
+    from b12x.gemm.bf12_csr_gemv import _weight as weight_mod
+
+    device = require_b12x()
+
+    # Forced multi-chunk parity on CUDA across all 65,536 BF16 bit patterns.
+    all_u16 = torch.arange(65536, dtype=torch.int32, device=device).to(torch.uint16)
+    w_all = all_u16.view(torch.bfloat16).reshape(256, 256).contiguous()
+    p_single = pack_bf12_csr_weight(w_all)
+    monkeypatch.setattr(weight_mod, "_PACK_CHUNK_TARGET_ELEMENTS", 48 * 256)
+    p_multi = pack_bf12_csr_weight(w_all)
+    assert p_multi.exp_lut == p_single.exp_lut
+    assert torch.equal(p_multi.packed_dense, p_single.packed_dense)
+    assert torch.equal(p_multi.csr_row_ptr, p_single.csr_row_ptr)
+    assert torch.equal(p_multi.csr_col_val, p_single.csr_col_val)
+    monkeypatch.undo()
+
+    # Peak temporary CUDA allocation stays bounded (< 160 MiB) on an 8192 x 5120 weight
+    # (80 MiB BF16 -> 60 MiB packed; unchunked would allocate > 680 MiB temporaries).
+    n, k = 8192, 5120
+    gen = torch.Generator(device=device).manual_seed(919)
+    w_big = (
+        torch.randn((n, k), generator=gen, device=device, dtype=torch.float32) * 0.05
+    ).to(torch.bfloat16)
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(device)
+    before = torch.cuda.memory_allocated(device)
+    packed = pack_bf12_csr_weight(w_big)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated(device)
+    temp_mib = (peak - before - packed.total_bytes) / (1024 * 1024)
+    assert temp_mib < 160.0, (
+        f"chunked CUDA pack temporary VRAM too high: {temp_mib:.1f} MiB"
+    )
+    assert torch.equal(
+        unpack_bf12_csr_weight(packed).view(torch.uint16), w_big.view(torch.uint16)
+    )

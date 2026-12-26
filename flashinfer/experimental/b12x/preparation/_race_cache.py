@@ -17,6 +17,9 @@ _REQUIRED_TABLES = frozenset({"races_v1", "discoveries_v1", "ledger_v1"})
 class RaceCheckpoint:
     measurements: dict[int, float]
     champion: int
+    batches_run: int | None = None
+    playoff_done: bool = False
+    batch_winners: tuple[int, ...] = ()
 
 
 class RaceCache:
@@ -82,24 +85,43 @@ class RaceCache:
         if row is None:
             return None
         payload = json.loads(row[0])
-        return RaceCheckpoint(dict(payload["measurements"]), payload["champion"])
+        raw_batches = payload.get("batches_run")
+        raw_winners = payload.get("batch_winners") or ()
+        return RaceCheckpoint(
+            dict(payload["measurements"]),
+            payload["champion"],
+            batches_run=None if raw_batches is None else int(raw_batches),
+            playoff_done=bool(payload.get("playoff_done", False)),
+            batch_winners=tuple(int(index) for index in raw_winners),
+        )
 
     def save(self, key: str, checkpoint: RaceCheckpoint):
+        record = {
+            "measurements": sorted(checkpoint.measurements.items()),
+            "champion": checkpoint.champion,
+        }
+        if checkpoint.batches_run is not None:
+            record["batches_run"] = int(checkpoint.batches_run)
+        if checkpoint.playoff_done:
+            record["playoff_done"] = True
+        if checkpoint.batch_winners:
+            record["batch_winners"] = [int(index) for index in checkpoint.batch_winners]
         payload = json.dumps(
-            {
-                "measurements": sorted(checkpoint.measurements.items()),
-                "champion": checkpoint.champion,
-            },
+            record,
             separators=(",", ":"),
             allow_nan=False,
         )
         # Concurrent identical exports may have different progress. A slower writer
-        # must not replace a checkpoint containing more completed candidates.
+        # must not replace a checkpoint containing more completed candidates or a
+        # completed playoff at the same measured count.
         self.connection.execute(
             "INSERT INTO races_v1 (key, measured_count, payload) VALUES (?, ?, ?) "
             "ON CONFLICT(key) DO UPDATE SET "
             "measured_count=excluded.measured_count, payload=excluded.payload "
-            "WHERE excluded.measured_count >= races_v1.measured_count",
+            "WHERE excluded.measured_count > races_v1.measured_count "
+            "OR (excluded.measured_count = races_v1.measured_count "
+            "AND COALESCE(json_extract(excluded.payload, '$.playoff_done'), 0) "
+            ">= COALESCE(json_extract(races_v1.payload, '$.playoff_done'), 0))",
             (key, len(checkpoint.measurements), payload),
         )
 

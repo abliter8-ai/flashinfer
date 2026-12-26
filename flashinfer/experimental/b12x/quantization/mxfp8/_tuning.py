@@ -38,6 +38,15 @@ def _validate_query(query: Mxfp8Query, device) -> None:
         raise ValueError("MXFP8 planned rows must be a positive integer")
     if type(query.columns) is not int or query.columns <= 0 or query.columns % 32:
         raise ValueError("MXFP8 CuTe quantizer requires K divisible by 32")
+    m_tiles = (query.rows + 127) // 128
+    k_tiles = ((query.columns // 32) + 3) // 4
+    if (
+        query.rows >= 2**31
+        or query.columns >= 2**31
+        or query.rows * query.columns >= 2**31
+        or m_tiles * k_tiles * 512 >= 2**31
+    ):
+        raise ValueError("MXFP8 planned tensor/scale extents exceed int32 indexing")
     if query.dtype not in ("bfloat16", "float16"):
         raise ValueError("MXFP8 CuTe quantizer requires BF16 or FP16 input")
     if query.value_order not in ("linear", "trellis_native_mma"):

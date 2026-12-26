@@ -92,13 +92,17 @@ from b12x.preparation.types import (
     _CompositePlan,
 )
 
-from b12x.moe._shared.p8.launch import P8LaunchConfig, default_rp2_stride
+from b12x.moe._shared.p8.launch import (
+    P8LaunchConfig,
+    default_rp2_stride,
+)
 from b12x.moe._shared.p8.p8_coupled_scales import packed_boundary_views
 from b12x.moe._shared.p8.plan import (
     P8ProgramSpec,
     launch_spec,
     p8_capacity_scratch_nbytes,
     supports_grouped_m16_1plane,
+    validate_direct_arm_request,
 )
 from b12x.moe._shared.p8.rates import (
     decode_csf_block_payload_expert_chunk,
@@ -2142,10 +2146,17 @@ class TrellisMxP8Query:
     )
 
 
+#: Largest token count where preparation races the RP2 direct arm against the
+#: grouped arm when the runtime's serving ``direct_tokens`` cutoff is smaller.
+#: Caps the search and compile budget to the small-M crossover band (``M <= 32``);
+#: larger batches can still select ``arm="direct"`` via an explicit config override.
+_P8_DIRECT_ARM_RACE_MAX_TOKENS = 32
+
 #: The launch axes a P8 capacity races, at their policy values. ``parameters``
 #: widens the axes that can change the call a capacity is measured at.
 _P8_KNOBS = (
     Knob(name="backend", values=(P8_BACKEND,)),
+    Knob(name="arm", values=("auto",), binding=ParameterBinding.COMPILE),
     Knob(
         name="direct_tile_m",
         values=(0,),
@@ -2180,6 +2191,52 @@ def _mac_ladder(sm_count: int) -> tuple[int, ...]:
         sm_count,
     }
     return tuple(sorted({0, *(rung for rung in rungs if rung <= sm_count)}))
+
+
+def _p8_default_macs(sm_count: int, macs: tuple[int, ...]) -> frozenset[int]:
+    """Resident-grid caps kept by DEFAULT effort from the full legal ladder.
+
+    On GPUs with sm_count > 128, mac=0 selects the 128-SM policy at
+    M > 16 while top selects full residency. On 0 < sm_count <= 128,
+    direct_grid_capacity (128 or 188) clamps to sm_count, so DEFAULT
+    also includes the SM-relative sub-grid rungs sm_count // 2 and
+    3 * sm_count // 4.
+    """
+
+    top = macs[-1]
+    if sm_count <= 0 or top == 0:
+        return frozenset((0,))
+    if sm_count <= 128:
+        return frozenset(
+            {
+                0,
+                max(1, sm_count // 2),
+                max(1, 3 * sm_count // 4),
+                top,
+            }
+            & set(macs)
+        )
+    return frozenset((0, top))
+
+
+def _p8_equivalence_key(
+    query: TrellisMxP8Query, device, config: P8LaunchConfig
+) -> FrozenMapping:
+    """Deduplicate mac encodings that resolve to the same runtime grid cap.
+
+    On 0 < sm_count <= 64 (including 40-, 44-, and 48-SM SM121 variants and
+    small Green Context partitions), every mac=0 fallback (direct_grid_capacity
+    of 128/188, the 64-SM materialized arm default, and non-cooperative full-SM
+    launch) clamps to effective_sms, matching mac=sm_count identically.
+    """
+
+    sm_count = 0 if device is None else int(device.sm_count)
+    effective_mac = int(config.mac)
+    if not int(query.mac_pin) and 0 < sm_count <= 64 and effective_mac in (0, sm_count):
+        effective_mac = sm_count
+    payload = config.to_dict()
+    payload["mac"] = effective_mac
+    return FrozenMapping(payload)
 
 
 # Measured SM121 (GB10, 48 SMs) direct-arm and grouped-arm default bounds.
@@ -2280,57 +2337,109 @@ def _p8_parameter_space(query: TrellisMxP8Query, device) -> ParameterSpace:
     """The launch configurations one capacity races.
 
     The direct arm's axes are raced when the capacity's own call lands on that
-    arm; otherwise they keep their serving values, because a race measures the
-    capacity's token count and those axes cannot change it there. The grouped
-    tile races the policy against one alternative, which is the other tile the
-    kernels accept for that row count. A runtime that pins its resident-grid cap
-    keeps the cap axis at ``0`` (the runtime's own cap), because a raced cap
-    could not change what such a runtime launches.
+    arm. In the crossover band above ``direct_tokens`` up to
+    ``_P8_DIRECT_ARM_RACE_MAX_TOKENS`` (when the runtime supports multi-token
+    RP2 direct), preparation also races ``arm="direct"`` against ``arm="auto"``
+    (grouped), keeping each arm's inactive axes pinned to their serving values
+    so the search space stays a disjoint union rather than a cartesian product.
+    The grouped tile races the policy against one alternative, which is the
+    other tile the kernels accept for that row count. A runtime that pins its
+    resident-grid cap keeps the cap axis at ``0`` (the runtime's own cap),
+    because a raced cap could not change what such a runtime launches.
     """
 
-    direct = 0 < int(query.num_tokens) <= int(query.direct_tokens)
+    tokens = int(query.num_tokens)
+    direct_tokens = int(query.direct_tokens)
+    top_k = int(query.top_k)
+    direct = 0 < tokens <= direct_tokens
+    race_direct_arm = bool(
+        not direct
+        and direct_tokens > 1
+        and 1 < tokens <= _P8_DIRECT_ARM_RACE_MAX_TOKENS
+        and top_k > 0
+        and int(query.hidden_size) % 512 == 0
+        and int(query.intermediate_size) % 128 == 0
+    )
+    direct_capable = direct or race_direct_arm
     grouped_m32_supported = _query_grouped_m32_supported(query)
     if direct or int(query.grouped_tile_pin) or not grouped_m32_supported:
         grouped_tiles: tuple[int, ...] = (0,)
     else:
-        grouped_tile = 32 if int(query.num_tokens) > 256 else 64
+        grouped_tile = 32 if tokens > 256 else 64
         grouped_tiles = (0, grouped_tile)
-    macs = (
-        (0,)
-        if int(query.mac_pin)
-        else _mac_ladder(0 if device is None else device.sm_count)
-    )
-    top = macs[-1]
-    routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
-    default_stride = default_rp2_stride(routed)
-    rp2_strides = (
-        (192, 128) if (direct and default_stride == 192) else (default_stride,)
-    )
+    sm_count = 0 if device is None else int(device.sm_count)
+    macs = (0,) if int(query.mac_pin) else _mac_ladder(sm_count)
+    default_macs = _p8_default_macs(sm_count, macs)
+    auto_routed = min(tokens, direct_tokens) * top_k
+    default_stride = default_rp2_stride(auto_routed)
+    direct_routed = tokens * top_k
+    direct_default_stride = default_rp2_stride(direct_routed)
+
+    if direct:
+        arms: tuple[str, ...] = ("auto",)
+        rp2_strides: tuple[int, ...] = (
+            (192, 128) if default_stride == 192 else (default_stride,)
+        )
+    elif race_direct_arm:
+        arms = ("auto", "direct")
+        rp2_strides = (
+            (default_stride,)
+            if direct_default_stride == default_stride
+            else (default_stride, direct_default_stride)
+        )
+    else:
+        arms = ("auto",)
+        rp2_strides = (default_stride,)
 
     def stride_fits(assignment) -> bool:
         # A direct call's high and residual carriers must not overlap.
-        return routed <= 0 or assignment["rp2_stride"] > routed
+        if assignment["arm"] == "direct":
+            return assignment["rp2_stride"] > direct_routed
+        return auto_routed <= 0 or assignment["rp2_stride"] > auto_routed
+
+    def arm_axes_consistent(assignment) -> bool:
+        # Keep inactive arm axes pinned in the crossover band so direct and
+        # grouped candidates do not form a cross product.
+        if not race_direct_arm:
+            return True
+        if assignment["arm"] == "direct":
+            return (
+                assignment["grouped_tile_m"] == 0
+                and assignment["rp2_stride"] == direct_default_stride
+            )
+        return (
+            assignment["direct_tile_m"] == 0
+            and assignment["fc1_pipeline_stages"] == 2
+            and assignment["fc1_warps"] == 4
+            and assignment["rp2_stride"] == default_stride
+        )
 
     return ParameterSpace.create(
         _P8_KNOBS,
         values={
             "backend": (P8_BACKEND,),
+            "arm": arms,
             "direct_tile_m": (
                 (0, 32)
-                if (direct and not query.csf_inline_scales and query.alphabet == "e4m3")
+                if (
+                    direct_capable
+                    and not query.csf_inline_scales
+                    and query.alphabet == "e4m3"
+                )
                 else (0,)
             ),
             "grouped_tile_m": grouped_tiles,
-            "fc1_pipeline_stages": (2, 3) if direct else (2,),
-            "fc1_warps": (4, 8) if direct else (4,),
+            "fc1_pipeline_stages": (2, 3) if direct_capable else (2,),
+            "fc1_warps": (4, 8) if direct_capable else (4,),
             "rp2_stride": rp2_strides,
             "mac": macs,
         },
-        predicates=(stride_fits,),
+        predicates=(stride_fits, arm_axes_consistent),
         efficiency_predicates=(
-            # The serving grid policy and the full residency bound; the audit
-            # effort races every rung between them.
-            lambda p: p["mac"] in (0, top),
+            # The serving grid policy, full residency bound, and SM-relative
+            # sub-grid rungs when sm_count <= 128; audit races the full ladder
+            # (modulo mac=0/sm_count deduplication on sm_count <= 64).
+            lambda p: p["mac"] in default_macs,
         ),
         autotune_effort=query.autotune_effort,
     )
@@ -2353,12 +2462,23 @@ def _validate_p8_config(query, config, device) -> None:
         raise TypeError("config must be a P8LaunchConfig")
     if config.backend != P8_BACKEND:
         raise ValueError(f"unsupported moe.decode backend {config.backend!r}")
-    routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
-    if routed and config.rp2_stride <= routed:
-        raise ValueError(
-            f"the RP2 carrier stride {config.rp2_stride} must exceed the {routed} "
-            "routed rows of a direct call"
+    if config.arm == "direct":
+        validate_direct_arm_request(
+            rows=int(query.num_tokens),
+            small_m_scheduler=int(query.direct_tokens) > 0,
+            rp2_enabled=int(query.direct_tokens) > 1,
+            rp2_stride=int(config.rp2_stride),
+            topk=int(query.top_k),
+            hidden=int(query.hidden_size),
+            intermediate=int(query.intermediate_size),
         )
+    elif config.arm == "auto":
+        routed = min(int(query.num_tokens), int(query.direct_tokens)) * int(query.top_k)
+        if routed and config.rp2_stride <= routed:
+            raise ValueError(
+                f"the RP2 carrier stride {config.rp2_stride} must exceed the {routed} "
+                "routed rows of a direct call"
+            )
     if int(query.mac_pin) and config.mac:
         raise ValueError(
             f"the runtime pins its resident-grid cap to {int(query.mac_pin)}; a "
@@ -2388,7 +2508,8 @@ def _validate_p8_config(query, config, device) -> None:
 P8_TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=39,
-    config_schema_version=32,
+    config_schema_version=33,
+    candidate_contract_version=3,
     query_fields=frozenset(field.name for field in fields(TrellisMxP8Query)),
     config_fields=frozenset(field.name for field in fields(P8LaunchConfig)),
     encode_query=lambda query: {
@@ -2401,6 +2522,7 @@ P8_TUNING = TuningContract(
     default_config=_p8_default_config,
     knobs=_P8_KNOBS,
     parameters=_p8_parameter_space,
+    equivalence_key=_p8_equivalence_key,
 )
 
 

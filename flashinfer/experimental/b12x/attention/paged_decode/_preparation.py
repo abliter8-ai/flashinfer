@@ -17,7 +17,7 @@ from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x.attention._shared._relative_prep import make_dummy_part
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
@@ -28,7 +28,7 @@ from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warp
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
-_COMPILE_VERSION = 11
+_COMPILE_VERSION = 12
 _KV_CUTE_DTYPE = {
     "bfloat16": cutlass.BFloat16,
     "float8_e4m3fn": cutlass.Uint8,
@@ -1053,7 +1053,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     device = torch.device(caps.device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    sm_count = int(get_active_sm_count(device))
     query = PagedDecodeQuery(
         kv_dtype=str(caps.kv_dtype).removeprefix("torch."),
         num_q_heads=int(caps.num_q_heads),

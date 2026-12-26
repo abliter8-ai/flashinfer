@@ -127,6 +127,8 @@ def _assert_contract_and_direct(
         "graph_ctas_per_sm": 1,
         "force_split_kv": False,
         "apply_chunk_efficiency_policy": True,
+        "extend_bf16_wide_tile": None,
+        "extend_fp8_pv_repack": None,
     }
     space.validate(direct_assignment)
     assert _tuning.TUNING.lower(query, device, direct_assignment) == cfg
@@ -427,6 +429,8 @@ def test_sm121_parameter_space_validate_and_off_singleton_matrix(
                                     "graph_ctas_per_sm": 1,
                                     "force_split_kv": False,
                                     "apply_chunk_efficiency_policy": True,
+                                    "extend_bf16_wide_tile": None,
+                                    "extend_fp8_pv_repack": None,
                                 }
                             )
                             off_q = replace(q, autotune_effort="off")

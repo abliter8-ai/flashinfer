@@ -59,7 +59,9 @@ def _allocator_counters(device: torch.device) -> dict[str, int]:
 @pytest.fixture
 def glm_next_preparation():
     device = require_sm120()
-    with PreparationSession(device=device, compile_workers=0) as session:
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
         yield session
 
 
@@ -1515,7 +1517,9 @@ def _assert_glm_unselected_records_ignored(
                 ),
             ),
         )
-    with PreparationSession(device=device, compile_workers=0) as session:
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
         session.prepare(requests)
         if writer is not None:
             sparse_mla.concat_and_cache_glm_next_mla(latent, cache, slots, plan=writer)

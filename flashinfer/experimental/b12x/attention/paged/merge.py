@@ -38,6 +38,9 @@ from b12x._lib.intrinsics.memory import (
     st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.utils.device import get_active_sm_count
+
+from .planner import _resolve_active_sm_count
 
 
 @dsl_user_op
@@ -169,9 +172,9 @@ def default_paged_persistent_ctas(
     num_heads: int,
     device: torch.device | int | None = None,
 ) -> int:
-    if device is None:
-        device = torch.cuda.current_device()
-    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    num_sms = max(
+        _resolve_active_sm_count(device, module_getter=get_active_sm_count), 1
+    )
     total_work = max(int(total_rows) * int(num_heads), 1)
     # Match FlashInfer's persistent merge launch shape more closely: size the
     # resident grid by useful blocks-per-SM rather than pinning it to 1 CTA/SM.

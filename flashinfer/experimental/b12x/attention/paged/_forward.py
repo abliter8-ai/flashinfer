@@ -1163,7 +1163,18 @@ def paged_attention_forward(
                 else snapshot_paged_controls()
             ).items()
         )
-        traits = select_paged_forward_traits_from_plan(plan)
+        config = getattr(workspace, "_compile_config", None)
+        if config is None:
+            owner_plan = getattr(workspace, "_owner_scratch_plan", None)
+            config = getattr(getattr(owner_plan, "caps", None), "config", None)
+        if config is None and binding is not None and binding.plan is not None:
+            config = getattr(getattr(binding.plan, "selection", None), "config", None)
+        extend_bf16_wide_tile = None if config is None else config.extend_bf16_wide_tile
+        extend_fp8_pv_repack = None if config is None else config.extend_fp8_pv_repack
+        traits = select_paged_forward_traits_from_plan(
+            plan,
+            extend_bf16_wide_tile=extend_bf16_wide_tile,
+        )
         use_native_fp8_qk, use_native_fp8_pv, decode_native_fp8_runtime_chunk_guard = (
             _resolve_native_fp8_attention_mma_flags(plan=plan)
         )
@@ -1228,7 +1239,9 @@ def paged_attention_forward(
                 bool(getattr(plan, "msa_union_tile", False)),
                 int(plan.page_size),
                 use_paged_extend_fp8_pv_repack(
-                    plan, resident_ctas_per_sm=int(traits.num_ctas_per_sm)
+                    plan,
+                    resident_ctas_per_sm=int(traits.num_ctas_per_sm),
+                    override=extend_fp8_pv_repack,
                 ),
                 controls_key=controls_key,
                 has_factored_relative_bias=has_factored_relative_bias,
@@ -1721,11 +1734,20 @@ def paged_attention_forward(
     if plan.mode == "extend":
         forward_cache_key.extend(
             (
+                bool(getattr(forward_kernel, "use_qwen_fp8_qk_quarter_repack", False)),
+                bool(getattr(forward_kernel, "use_qwen_fp8_pv_repack", False)),
                 _tensor_meta_key(relative_bias_factors),
                 _tensor_meta_key(relative_bias_projection),
             )
         )
-        cache_key_labels.extend(("relative_bias_factors", "relative_bias_projection"))
+        cache_key_labels.extend(
+            (
+                "use_qwen_fp8_qk_quarter_repack",
+                "use_qwen_fp8_pv_repack",
+                "relative_bias_factors",
+                "relative_bias_projection",
+            )
+        )
         k_tma_desc_arg = _to_kernel_tensor(
             k_tma_desc_ptrs, cutlass.Int64, assumed_align=8
         )
@@ -1767,7 +1789,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        33,
+        34,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )

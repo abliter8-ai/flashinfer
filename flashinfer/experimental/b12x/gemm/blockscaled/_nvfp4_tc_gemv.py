@@ -50,6 +50,7 @@ from b12x._lib.utils.dsmem import (
     sm120_dsmem_auto_enabled,
     sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
+    validate_explicit_dsmem_cluster,
     validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
@@ -3688,9 +3689,13 @@ def compile_nvfp4_tc_gemv(
         and int(n) % 128 == 0
     ):
         n128_ctas = (int(n) // 128) * int(split_k)
-        if n128_ctas >= 128 or (
-            n128_ctas >= 72 and 0 < _dsmem.get_active_sm_count(ordinal) <= 64
-        ):
+        active_sms = int(_dsmem.get_active_sm_count(ordinal))
+        # Direct-caller smooth 1.5*SM ramp (72 at 48 SMs, 128 at >=86 SMs / no-CUDA;
+        # smoothly interpolates 73..127 across 49..85 SMs).
+        min_n128_ctas = (
+            min(128, max(2, (active_sms * 3) // 2)) if active_sms > 0 else 128
+        )
+        if n128_ctas >= min_n128_ctas:
             eff_n_per_cta = 128
     resolved_evict_ck128 = (
         (use_n128 and eff_n_per_cta in (64, 128) and int(max_rows) <= 96)
@@ -3711,11 +3716,11 @@ def compile_nvfp4_tc_gemv(
         )
     else:
         resolved_dsmem = bool(use_dsmem)
-        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
-            ordinal, num_splits=split_k
-        ):
-            raise ValueError(
-                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+        if resolved_dsmem:
+            validate_explicit_dsmem_cluster(
+                ordinal,
+                num_splits=split_k,
+                feasible_fn=sm120_dsmem_cluster_feasible,
             )
     launcher = _compile_nvfp4_tc_gemv_cached(
         ordinal,
@@ -3773,7 +3778,9 @@ def compile_nvfp4_tc_gemv(
                     False,
                     recipe,
                 )
-            raise RuntimeError(
+            from b12x.preparation.types import CandidateResourceIneligibleError
+
+            raise CandidateResourceIneligibleError(
                 f"Compiled NVFP4MultiRowTCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
             )
     return launcher

@@ -179,3 +179,138 @@ def test_paged_layout_and_output_gate_have_distinct_specializations(
         assert len(observed) == len(set(observed)) == 4
     finally:
         compile_sm120_fmha_fp8_paged_kernel.cache_clear()
+
+
+def test_valid_head_dim_validation_and_derived_fragments(monkeypatch):
+    pytest.importorskip("cutlass.experimental")
+    import cutlass
+    from flashinfer.cute_dsl.attention.fmha.sm120 import (
+        SM120FusedMultiHeadAttentionFP8ForwardTMA,
+        compile_sm120_fmha_fp8_ragged_kernel,
+    )
+    from flashinfer.jit import cute_dsl_core
+
+    for valid_head_dim, exp_valid, exp_qk, exp_pv in [
+        (None, 128, 4, 16),
+        (128, 128, 4, 16),
+        (96, 96, 3, 12),
+        (72, 72, 3, 10),
+        (8, 8, 1, 2),
+    ]:
+        fmha = SM120FusedMultiHeadAttentionFP8ForwardTMA(
+            in_dtype=cutlass.Float8E4M3FN,
+            out_dtype=cutlass.BFloat16,
+            is_causal=False,
+            head_tile=128,
+            kv_tile=128,
+            q_tile=128,
+            use_paged_kv=False,
+            valid_head_dim=valid_head_dim,
+        )
+        assert fmha.valid_head_dim == exp_valid
+        assert fmha.qk_d_frags == exp_qk
+        assert fmha.pv_d_frags == exp_pv
+
+    for bad in (0, -8, 70, 73, 136, True, False, 72.0):
+        with pytest.raises(ValueError, match="valid_head_dim"):
+            SM120FusedMultiHeadAttentionFP8ForwardTMA(
+                in_dtype=cutlass.Float8E4M3FN,
+                out_dtype=cutlass.BFloat16,
+                is_causal=False,
+                head_tile=128,
+                kv_tile=128,
+                q_tile=128,
+                use_paged_kv=False,
+                valid_head_dim=bad,
+            )
+
+    with pytest.raises(ValueError, match="use_paged_kv=False"):
+        SM120FusedMultiHeadAttentionFP8ForwardTMA(
+            in_dtype=cutlass.Float8E4M3FN,
+            out_dtype=cutlass.BFloat16,
+            is_causal=False,
+            head_tile=128,
+            kv_tile=128,
+            q_tile=128,
+            use_paged_kv=True,
+            num_tokens_per_page=64,
+            valid_head_dim=72,
+        )
+
+    build_calls = []
+
+    def fail_if_called(*args, **kwargs):
+        build_calls.append((args, kwargs))
+        return "unexpected"
+
+    compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: (12, 0)
+    )
+    monkeypatch.setattr(cute_dsl_core, "build_and_load_cute_dsl_kernel", fail_if_called)
+    try:
+        for bad in (0, -8, 70, 136, True, False):
+            with pytest.raises(ValueError, match="valid_head_dim"):
+                compile_sm120_fmha_fp8_ragged_kernel(
+                    in_dtype=torch.float8_e4m3fn,
+                    out_dtype=torch.bfloat16,
+                    num_qo_heads=16,
+                    num_kv_heads=16,
+                    head_dim=128,
+                    is_causal=False,
+                    kv_tile=128,
+                    q_tile=128,
+                    device=torch.device("cuda"),
+                    valid_head_dim=bad,
+                )
+        assert build_calls == []
+    finally:
+        compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+
+
+def test_valid_head_dim_has_distinct_and_canonical_jit_names(monkeypatch):
+    pytest.importorskip("cutlass.experimental")
+    from flashinfer.cute_dsl.attention.fmha.sm120.compile import (
+        compile_sm120_fmha_fp8_ragged_kernel,
+    )
+    from flashinfer.jit import cute_dsl_core
+
+    observed = []
+
+    def fake_build(module_name, kernel_name, compile_fn, **kwargs):
+        observed.append(kernel_name)
+        return kernel_name
+
+    compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: (12, 0)
+    )
+    monkeypatch.setattr(cute_dsl_core, "build_and_load_cute_dsl_kernel", fake_build)
+    common = dict(
+        in_dtype=torch.float8_e4m3fn,
+        out_dtype=torch.bfloat16,
+        num_qo_heads=16,
+        num_kv_heads=16,
+        head_dim=128,
+        is_causal=False,
+        kv_tile=128,
+        q_tile=128,
+        device=torch.device("cuda"),
+    )
+    try:
+        default_name = compile_sm120_fmha_fp8_ragged_kernel(**common)
+        full_name = compile_sm120_fmha_fp8_ragged_kernel(**common, valid_head_dim=128)
+        vd72_name = compile_sm120_fmha_fp8_ragged_kernel(**common, valid_head_dim=72)
+        vd96_name = compile_sm120_fmha_fp8_ragged_kernel(**common, valid_head_dim=96)
+        assert default_name == full_name
+        assert "_vd" not in default_name
+        assert "_d128_vd72_" in vd72_name
+        assert "_d128_vd96_" in vd96_name
+        assert len({default_name, vd72_name, vd96_name}) == 3
+        # valid_head_dim=None and valid_head_dim=head_dim share one in-memory cache entry.
+        assert len(observed) == 3
+        cache_info = compile_sm120_fmha_fp8_ragged_kernel.cache_info()
+        assert cache_info.misses == 3
+        assert cache_info.hits == 1
+    finally:
+        compile_sm120_fmha_fp8_ragged_kernel.cache_clear()

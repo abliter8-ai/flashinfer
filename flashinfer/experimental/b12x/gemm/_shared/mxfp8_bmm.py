@@ -32,7 +32,7 @@ embed sign in the scale and compensate a 2^7 bias in the epilogue, so this
 specialization uses unbiased conversions to preserve the bitwise contract.
 
 The backend accepts BF16 A/C, ``1 <= M <= 4096``, and the geometries
-declared in ``_QUALIFIED_GEOMETRIES``.  The launch is deterministic, K-unsplit,
+declared in ``_mxfp8_bmm_policy.QUALIFIED_GEOMETRIES``.  The launch is deterministic, K-unsplit,
 workspace free, allocation free, and CUDA-graph safe after explicit
 prewarming.  A JIT miss during capture raises instead of recording a corrupt
 graph.
@@ -46,25 +46,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from functools import lru_cache
 from collections.abc import Iterable
 from typing import Optional, Tuple
 
 import cuda.bindings.driver as cuda
-import cuda.bindings.runtime as cudart
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
-from cutlass import Float32, Int32, Int64, Uint16, Uint32
+from cutlass import Float32, Int32, Int64, Uint16, Uint32, Uint64
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.packed import bfloat2_mul
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
+    cp_async_u32_shared_global_l2hint,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_b16,
     ld_shared_u16_zx,
@@ -82,20 +83,30 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import register_program_cache
+from ._mxfp8_bmm_policy import (
+    MAX_M as _MAX_M,
+    PREFILL_MIN_M as _PREFILL_MIN_M,
+    QUALIFIED_BATCHES as _QUALIFIED_BATCHES,
+    SCHEDULE_SPECS as _SCHEDULE_SPECS,
+    TILE_K as _TILE_K,
+    TILE_N as _TILE_N,
+    TINY_CTA_THREADS as _CTA_THREADS,
+    TINY_STAGES as _STAGES,
+    can_implement_geometry as _can_implement_geometry,
+    default_prefill_tile_config as _default_prefill_tile_config,
+    is_qualified_geometry as _is_qualified_geometry,
+    schedule_is_legal as _schedule_is_legal,
+    supports_ptx92_e4m3_to_bf16 as _supports_ptx92_e4m3_to_bf16,
+    tiny_tile_m_for_m as _tile_m_for_m,
+)
 
 # ---------------------------------------------------------------------------
 # Qualified tile configuration: tiny-M tiles and a 3-stage cp.async pipeline.
 # ---------------------------------------------------------------------------
-_TILE_N = 128
-_TILE_K = 64
-_STAGES = 3
-_CTA_THREADS = 128  # 4 warps; each warp owns a 32-wide N slice of the tile.
-_MAX_M = 4096
-_PREFILL_MIN_M = 64
 _KERNEL_ID = "gemm.bmm.mxfp8"
-_KERNEL_VERSION = 3
+_KERNEL_VERSION = 4
 _MLA_QUERY_KERNEL_ID = "gemm.mla_query_projection.mxfp8"
-_MLA_QUERY_KERNEL_VERSION = 2
+_MLA_QUERY_KERNEL_VERSION = 3
 _MLA_QUERY_ROPE_DIM = 64
 
 
@@ -707,6 +718,7 @@ class _Mxfp8Kernel:
 
         self.tile_m = 16 if self.m <= 16 else 32
         self.m_blocks = self.tile_m // 16
+        self.use_evict_first_b = self.m <= self.tile_m
         self.n_warps = self.cta_threads // 32  # 4: each owns 32 N columns
         if self.n_warps * 32 != self.tile_n:
             raise ValueError("tile_n must equal 32 * n_warps")
@@ -878,6 +890,11 @@ class _Mxfp8Kernel:
         a_regs = cute.make_rmem_tensor((self.m_blocks, 4), Uint32)
 
         # Pipeline prologue: fill stages-1 buffers (one commit per stage).
+        b_policy = (
+            create_l2_evict_first_policy()
+            if cutlass.const_expr(self.use_evict_first_b)
+            else Uint64(0)
+        )
         for s in cutlass.range_constexpr(self.stages - 1):
             self._stage_tile(
                 a_flat,
@@ -895,6 +912,7 @@ class _Mxfp8Kernel:
                 b_stride_row,
                 s_stride_g,
                 s_stride_row,
+                b_policy,
             )
 
         # Main loop: [wait][sync][consume][stage next or empty commit].
@@ -925,6 +943,7 @@ class _Mxfp8Kernel:
                     b_stride_row,
                     s_stride_g,
                     s_stride_row,
+                    b_policy,
                 )
             else:
                 cute.arch.cp_async_commit_group()
@@ -950,6 +969,7 @@ class _Mxfp8Kernel:
         b_stride_row: Int64,
         s_stride_g: Int64,
         s_stride_row: Int64,
+        b_policy: Uint64,
     ):
         """Async-copy one K tile of the native RHS layout, A, and scales.
 
@@ -994,7 +1014,12 @@ class _Mxfp8Kernel:
                     + jt64 * Int64(self.tile_n)
                     + Int64(col) * Int64(16)
                 )
-            cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
+            if cutlass.const_expr(self.use_evict_first_b):
+                cp_async4_shared_global_l2hint(
+                    dst, get_ptr_as_int64(b_flat, src), b_policy
+                )
+            else:
+                cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
 
         # ---- A tile: tile_m rows x tile_k bf16 = a_units int4 units. ----
         for i in cutlass.range_constexpr(self.a_units // self.cta_threads):
@@ -1052,10 +1077,17 @@ class _Mxfp8Kernel:
                     + scale_row * s_stride_row
                     + jt64 * Int64(self.tile_n // 32)
                 )
-                cp_async_u32_shared_global(
-                    st_base + Int32(self.s_off) + tid * Int32(4),
-                    get_ptr_as_int64(s_flat, src),
-                )
+                if cutlass.const_expr(self.use_evict_first_b):
+                    cp_async_u32_shared_global_l2hint(
+                        st_base + Int32(self.s_off) + tid * Int32(4),
+                        get_ptr_as_int64(s_flat, src),
+                        b_policy,
+                    )
+                else:
+                    cp_async_u32_shared_global(
+                        st_base + Int32(self.s_off) + tid * Int32(4),
+                        get_ptr_as_int64(s_flat, src),
+                    )
 
         cute.arch.cp_async_commit_group()
 
@@ -1271,6 +1303,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
             raise ValueError(
                 "fused MXFP8 MLA query projection supports at most 32 rows"
             )
+        assert self.use_evict_first_b
         self.output_fp8 = bool(output_fp8)
 
     @property
@@ -1407,6 +1440,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
         acc.fill(0.0)
         a_regs = cute.make_rmem_tensor((self.m_blocks, 4), Uint32)
 
+        b_policy = create_l2_evict_first_policy()
         for stage in cutlass.range_constexpr(self.stages - 1):
             self._stage_tile(
                 a_flat,
@@ -1424,6 +1458,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
                 b_stride_row,
                 s_stride_g,
                 s_stride_row,
+                b_policy,
             )
 
         kt = Int32(0)
@@ -1450,6 +1485,7 @@ class _Mxfp8MlaQueryKernel(_Mxfp8Kernel):
                     b_stride_row,
                     s_stride_g,
                     s_stride_row,
+                    b_policy,
                 )
             else:
                 cute.arch.cp_async_commit_group()
@@ -1627,6 +1663,7 @@ class _Mxfp8PrefillKernel:
         self.k_steps = self.tile_k // 16
         self.grid_x = self.groups * self.n_tiles
         self.grid_m = (self.m + self.tile_m - 1) // self.tile_m
+        self.use_evict_first_b = self.grid_m == 1
 
         self.b_rows = self.tile_k if self.b_major_n else self.tile_n
         self.b_row_bytes = self.tile_n if self.b_major_n else self.tile_k
@@ -1796,6 +1833,12 @@ class _Mxfp8PrefillKernel:
         group64 = Int64(group)
         jt64 = Int64(jt)
 
+        b_policy = (
+            create_l2_evict_first_policy()
+            if cutlass.const_expr(self.use_evict_first_b)
+            else Uint64(0)
+        )
+
         # Preload full-K scales once into SMEM; committed with stage 0.
         for i in cutlass.range_constexpr(
             (self.s_u32_count + self.cta_threads - 1) // self.cta_threads
@@ -1819,10 +1862,17 @@ class _Mxfp8PrefillKernel:
                         + jt64 * Int64(self.tile_n // 32)
                         + Int64(sc) * Int64(4)
                     )
-                cp_async_u32_shared_global(
-                    smem_base + Int32(self.s_off) + u * Int32(4),
-                    get_ptr_as_int64(s_flat, g_off),
-                )
+                if cutlass.const_expr(self.use_evict_first_b):
+                    cp_async_u32_shared_global_l2hint(
+                        smem_base + Int32(self.s_off) + u * Int32(4),
+                        get_ptr_as_int64(s_flat, g_off),
+                        b_policy,
+                    )
+                else:
+                    cp_async_u32_shared_global(
+                        smem_base + Int32(self.s_off) + u * Int32(4),
+                        get_ptr_as_int64(s_flat, g_off),
+                    )
 
         acc = cute.make_rmem_tensor((self.m_blocks, 4, 4), cutlass.Float32)
         acc.fill(0.0)
@@ -1843,6 +1893,7 @@ class _Mxfp8PrefillKernel:
             a_stride_m,
             b_stride_g,
             b_stride_row,
+            b_policy,
         )
 
         # Overlapped 2-stage K loop: issue next cp.async before consuming current slot.
@@ -1864,6 +1915,7 @@ class _Mxfp8PrefillKernel:
                     a_stride_m,
                     b_stride_g,
                     b_stride_row,
+                    b_policy,
                 )
             self._consume_tile(
                 smem_base, tid, Int32(kt_c % 2), Int32(kt_c), acc, a_regs
@@ -1890,6 +1942,7 @@ class _Mxfp8PrefillKernel:
         a_stride_m: Int64,
         b_stride_g: Int64,
         b_stride_row: Int64,
+        b_policy: Uint64,
     ):
         st_base = smem_base + slot * Int32(self.stage_bytes)
         kt64 = Int64(kt)
@@ -1923,7 +1976,12 @@ class _Mxfp8PrefillKernel:
                         + jt64 * Int64(self.tile_n)
                         + Int64(col) * Int64(16)
                     )
-                cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
+                if cutlass.const_expr(self.use_evict_first_b):
+                    cp_async4_shared_global_l2hint(
+                        dst, get_ptr_as_int64(b_flat, src), b_policy
+                    )
+                else:
+                    cp_async4_shared_global(dst, get_ptr_as_int64(b_flat, src))
 
         for i in cutlass.range_constexpr(
             (self.a_units + self.cta_threads - 1) // self.cta_threads
@@ -2220,60 +2278,55 @@ _LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 _MLA_QUERY_LAUNCH_CACHE: dict[tuple[object, ...], _Mxfp8Launch] = {}
 register_program_cache(_LAUNCH_CACHE)
 register_program_cache(_MLA_QUERY_LAUNCH_CACHE)
-_QUALIFIED_BATCHES = frozenset((8, 16, 32, 64))
-_QUALIFIED_GEOMETRIES = {
-    _BMajor.N: frozenset(((192, 512), (256, 512))),
-    _BMajor.K: frozenset(((512, 256),)),
-}
-
-
-def _tile_m_for_m(m: int) -> int:
-    return 16 if int(m) <= 16 else 32
-
-
-@lru_cache(maxsize=1)
-def _supports_ptx92_e4m3_to_bf16() -> bool:
-    """Return True when the active CUDA/PTX toolchain supports PTX 9.2 (CUDA >= 13.2)
-    ``cvt.rn.bf16x2.e4m3x2`` on SM120a."""
-    try:
-        from cuda.bindings import nvrtc
-
-        status, major, minor = nvrtc.nvrtcVersion()
-        if int(status) == 0:
-            return (int(major), int(minor)) >= (13, 2)
-    except Exception:
-        pass
-    cuda_ver = getattr(torch.version, "cuda", None) or ""
-    parts = cuda_ver.split(".")
-    try:
-        if len(parts) >= 2:
-            return (int(parts[0]), int(parts[1])) >= (13, 2)
-    except ValueError:
-        pass
-    return False
 
 
 def _prefill_tile_config(
     *, b_major: _BMajor, groups: int, m: int, n: int, k: int
 ) -> Optional[tuple[int, int, int, int, int]]:
     """Return (tile_m, tile_n, tile_k, stages, m_warps) for prefill M >= 64."""
-    del k
-    m_i = int(m)
-    if m_i < _PREFILL_MIN_M or not _supports_ptx92_e4m3_to_bf16():
+    return _default_prefill_tile_config(
+        b_major=b_major.name.lower(),
+        groups=groups,
+        m=m,
+        n=n,
+        k=k,
+        ptx92_supported=_supports_ptx92_e4m3_to_bf16(),
+    )
+
+
+def _resolve_schedule_prefill_config(
+    *,
+    schedule: Optional[str],
+    b_major: _BMajor,
+    groups: int,
+    m: int,
+    n: int,
+    k: int,
+) -> Optional[tuple[int, int, int, int, int]]:
+    if schedule is None:
+        return _prefill_tile_config(b_major=b_major, groups=groups, m=m, n=n, k=k)
+    spec = _SCHEDULE_SPECS.get(schedule)
+    if spec is None:
+        raise ValueError(f"unsupported MXFP8 BMM schedule {schedule!r}")
+    ptx92 = _supports_ptx92_e4m3_to_bf16()
+    if not _schedule_is_legal(n=n, k=k, schedule=schedule, ptx92_supported=ptx92):
+        if spec.variant == "prefill" and not ptx92:
+            raise ValueError(
+                f"MXFP8 BMM schedule {schedule!r} requires PTX 9.2 (CUDA/NVRTC >= 13.2)"
+            )
+        raise ValueError(
+            f"MXFP8 BMM schedule {schedule!r} is incompatible with N={n}, K={k}"
+        )
+    if spec.variant == "tiny":
         return None
-    groups_i = int(groups)
-    n_i = int(n)
-    m_tiles_128 = (m_i + 127) // 128
-    if (
-        b_major is _BMajor.K
-        and m_i >= 128
-        and n_i % 256 == 0
-        and groups_i * (n_i // 256) * m_tiles_128 >= 256
-    ):
-        return (128, 256, _TILE_K, 2, 2)
-    if m_i >= 128 and groups_i * (n_i // 128) * m_tiles_128 >= 256:
-        return (128, 128, _TILE_K, 2, 2)
-    return (64, 128, _TILE_K, 2, 1)
+    assert spec.tile_m is not None
+    return (
+        int(spec.tile_m),
+        int(spec.tile_n),
+        int(spec.tile_k),
+        int(spec.stages),
+        int(spec.m_warps),
+    )
 
 
 def _compile(
@@ -2284,9 +2337,12 @@ def _compile(
     n: int,
     k: int,
     device: torch.device,
+    schedule: Optional[str] = None,
 ) -> _Mxfp8Launch:
     device_index = int(device.index if device.index is not None else 0)
-    prefill_cfg = _prefill_tile_config(b_major=b_major, groups=groups, m=m, n=n, k=k)
+    prefill_cfg = _resolve_schedule_prefill_config(
+        schedule=schedule, b_major=b_major, groups=groups, m=m, n=n, k=k
+    )
     if prefill_cfg is not None:
         tile_m, tile_n, tile_k, stages, m_warps = prefill_cfg
         cta_threads = 32 * m_warps * (tile_n // 32)
@@ -2603,10 +2659,12 @@ def _rhs_geometry(
 def _geometry_is_qualified(
     *, b_major: _BMajor, groups: int, m: int, n: int, k: int
 ) -> bool:
-    return (
-        1 <= int(m) <= _MAX_M
-        and int(groups) in _QUALIFIED_BATCHES
-        and (int(k), int(n)) in _QUALIFIED_GEOMETRIES[b_major]
+    return _is_qualified_geometry(
+        b_major=b_major.name.lower(),
+        groups=groups,
+        m=m,
+        n=n,
+        k=k,
     )
 
 
@@ -3175,6 +3233,36 @@ def _stream_to_int(stream: Optional[object]) -> Optional[int]:
     return int(stream)
 
 
+def _raw_stream_device(stream_int: int) -> int:
+    """Resolve the CUDA device ordinal of a raw stream handle without invalidating capture."""
+    try:
+        handle = cuda.CUstream(stream_int)
+    except OverflowError as exc:
+        raise ValueError(f"invalid CUDA stream handle: {stream_int}") from exc
+    # Query the owning context through the driver API instead of cudaStreamGetDevice,
+    # which returns cudaErrorStreamCaptureUnsupported and invalidates active stream
+    # capture on drivers such as 580.x.
+    get_ctx_v2 = getattr(cuda, "cuStreamGetCtx_v2", None)
+    if get_ctx_v2 is not None:
+        error, ctx, _green_ctx = get_ctx_v2(handle)
+    else:
+        error, ctx = cuda.cuStreamGetCtx(handle)
+    if error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid CUDA stream handle: {error.name}")
+    if ctx is None or int(ctx) == 0:
+        raise ValueError("invalid CUDA stream handle: null CUDA context")
+    (push_error,) = cuda.cuCtxPushCurrent(ctx)
+    if push_error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid CUDA stream handle: {push_error.name}")
+    try:
+        dev_error, stream_device = cuda.cuCtxGetDevice()
+        if dev_error != cuda.CUresult.CUDA_SUCCESS:
+            raise ValueError(f"invalid CUDA stream handle: {dev_error.name}")
+        return int(stream_device)
+    finally:
+        cuda.cuCtxPopCurrent()
+
+
 def _torch_stream(stream: Optional[object], device: torch.device) -> torch.cuda.Stream:
     device_index = int(
         device.index if device.index is not None else torch.cuda.current_device()
@@ -3185,20 +3273,23 @@ def _torch_stream(stream: Optional[object], device: torch.device) -> torch.cuda.
         target = stream
     else:
         stream_int = _stream_to_int(stream)
+        assert stream_int is not None
         if stream_int == 0:
             target = torch.cuda.default_stream(device)
+        elif stream_int < 0:
+            raise ValueError(f"invalid CUDA stream handle: {stream_int}")
         else:
-            error, stream_device = cudart.cudaStreamGetDevice(
-                cudart.cudaStream_t(stream_int)
-            )
-            if error != cudart.cudaError_t.cudaSuccess:
-                raise ValueError(f"invalid CUDA stream handle: {error.name}")
-            if int(stream_device) != device_index:
-                raise ValueError(
-                    f"stream is on cuda:{stream_device}, but BMM operands are on "
-                    f"cuda:{device_index}"
-                )
-            target = torch.cuda.ExternalStream(stream_int, device=device)
+            current = torch.cuda.current_stream(device)
+            if stream_int == int(current.cuda_stream):
+                target = current
+            else:
+                stream_device = _raw_stream_device(stream_int)
+                if stream_device != device_index:
+                    raise ValueError(
+                        f"stream is on cuda:{stream_device}, but BMM operands are on "
+                        f"cuda:{device_index}"
+                    )
+                target = torch.cuda.ExternalStream(stream_int, device=device)
     if target.device.index != device_index:
         raise ValueError(
             f"stream is on {target.device}, but BMM operands are on cuda:{device_index}"
@@ -3221,18 +3312,13 @@ def can_implement(
     sf_axis: str,
 ) -> bool:
     """Return whether the qualified MXFP8 backend covers a geometry."""
-    try:
-        major = _coerce_b_major(b_major)
-    except ValueError:
-        return False
-    if not isinstance(sf_axis, str) or sf_axis.lower() != major.name.lower():
-        return False
-    return _geometry_is_qualified(
-        b_major=major,
-        groups=int(batch),
-        m=int(max_m),
-        n=int(n),
-        k=int(k),
+    return _can_implement_geometry(
+        batch=batch,
+        max_m=max_m,
+        n=n,
+        k=k,
+        b_major=b_major,
+        sf_axis=sf_axis,
     )
 
 

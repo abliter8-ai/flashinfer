@@ -10,13 +10,11 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.memory import (
-    ld_global_v2_u32,
     ld_global_v4_f32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
     st_global_u32,
     st_global_v2_f32,
-    st_global_v2_u32,
     st_global_v4_f32,
     st_shared_u64,
     st_shared_v4_u32,
@@ -28,7 +26,16 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
-from ._kernel import Program, _Scan, bf16x2_to_f32x2, split_f32x2_to_bf16x2_pair
+from ._kernel import (
+    Program,
+    _Scan,
+    _ld_global_cs_v2_u32,
+    _ld_global_cs_v4_f32,
+    _st_global_cs_v2_u32,
+    _st_global_cs_v4_f32,
+    bf16x2_to_f32x2,
+    split_f32x2_to_bf16x2_pair,
+)
 
 CHUNK = 128
 
@@ -525,7 +532,7 @@ class _Chunked(_Scan):
                         if state_aligned:
                             src_bytes = state_base + (source * ss + offset) * Int64(2)
                             for j in cutlass.range_constexpr(v_iters):
-                                w0, w1 = ld_global_v2_u32(
+                                w0, w1 = _ld_global_cs_v2_u32(
                                     src_bytes + Int64(j * 1024 * 2)
                                 )
                                 f0, f1 = bf16x2_to_f32x2(w0)
@@ -548,7 +555,7 @@ class _Chunked(_Scan):
                         if state_aligned:
                             src_bytes = state_base + (source * ss + offset) * Int64(4)
                             for j in cutlass.range_constexpr(v_iters):
-                                f0, f1, f2, f3 = ld_global_v4_f32(
+                                f0, f1, f2, f3 = _ld_global_cs_v4_f32(
                                     src_bytes + Int64(j * 1024 * 4)
                                 )
                                 acc[j, 0], acc[j, 1], acc[j, 2], acc[j, 3] = (
@@ -665,7 +672,7 @@ class _Chunked(_Scan):
                     if state_aligned:
                         dst_bytes = state_base + (destination * ss + offset) * Int64(2)
                         for j in cutlass.range_constexpr(v_iters):
-                            st_global_v2_u32(
+                            _st_global_cs_v2_u32(
                                 dst_bytes + Int64(j * 1024 * 2),
                                 pack_f32x2_to_bf16x2(acc[j, 0], acc[j, 1]),
                                 pack_f32x2_to_bf16x2(acc[j, 2], acc[j, 3]),
@@ -680,7 +687,7 @@ class _Chunked(_Scan):
                     if state_aligned:
                         dst_bytes = state_base + (destination * ss + offset) * Int64(4)
                         for j in cutlass.range_constexpr(v_iters):
-                            st_global_v4_f32(
+                            _st_global_cs_v4_f32(
                                 dst_bytes + Int64(j * 1024 * 4),
                                 acc[j, 0],
                                 acc[j, 1],
@@ -1353,7 +1360,7 @@ def compile_chunked(geometry, config_payload, ordinal):
             *[Int64(1) for _ in range(5)],
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.mamba_ssd.chunked", 3, key
+                "sequence.mamba_ssd.chunked", 4, key
             ),
         )
     return attach_programs(Program(raw, types), raw)

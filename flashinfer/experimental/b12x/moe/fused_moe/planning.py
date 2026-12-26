@@ -439,6 +439,13 @@ def plan_weights(
                 and activation.mode is ActivationMode.A4
                 and not activation.a16_max_tokens
             )
+            or (
+                activation.nonlinearity in {"relu2", "clamped_relu2"}
+                and source.format.value == "fp4_e8m0_k32"
+                and activation.mode is ActivationMode.A8
+                and not activation.a16_max_tokens
+                and geometry.intermediate_size % 128 == 0
+            )
         )
         and (
             (
@@ -461,7 +468,7 @@ def plan_weights(
     ):
         raise ValueError(
             "CSF scale compression requires gated native MXFP4 A8/A16, gated NVFP4 A4/A16, "
-            "or ungated ReLU2 NVFP4 A4"
+            "ungated ReLU2 NVFP4 A4, or 128-aligned ungated ReLU2/clamped_relu2 MXFP4 A8"
         )
 
     if isinstance(source, PackedSource):
@@ -620,7 +627,6 @@ def plan_weights(
                 prepared_layout=raw_plan.w4a16_weight_layout,
                 scale_format=raw_plan.w4a16_scale_format,
                 activation=activation.nonlinearity,
-                is_gated=activation.nonlinearity == "silu",
                 swiglu_limit=activation.swiglu_limit,
                 dtype=activation.io_dtype,
                 hidden_size=geometry.hidden_size,
@@ -628,7 +634,7 @@ def plan_weights(
             )
         ):
             raise ValueError(
-                "A4 prefill requires compatible packed NVFP4 BF16 SwiGLU weights"
+                "A4 prefill requires compatible packed NVFP4 BF16 SiLU or SiTU weights"
             )
 
     return WeightPlan(
@@ -848,7 +854,6 @@ def _prepare_weights(
                 prepared_layout=plan._impl.w4a16_weight_layout or "packed",
                 scale_format=plan._impl.w4a16_scale_format or "e4m3_k16",
                 activation=plan.activation.nonlinearity,
-                is_gated=plan.activation.nonlinearity == "silu",
                 swiglu_limit=plan.activation.swiglu_limit,
                 dtype=plan.activation.io_dtype,
                 hidden_size=plan.geometry.hidden_size,

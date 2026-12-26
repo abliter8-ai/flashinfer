@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import inspect
 from unittest import mock
 
@@ -143,15 +144,27 @@ def test_large_m_triton_route_planner_and_asym_csf_tuning_defaults() -> None:
         assert default_cfg.csf_inline_phase2 is True
         assert default_cfg.csf_inline_scales is False
 
-        # Large-M search space must allow racing route_planner="triton".
+        # Large-M search space must allow racing route_planner="triton", keep
+        # default search on asymmetric Phase-2 inline CSF for M >= 4096 on
+        # >=128-SM SM120, and lift that efficiency predicate under audit effort.
         space = tuning._tuning_parameters(q, sm120)
         knobs_by_name = {k.name: k.values for k in space.knobs}
         assert "triton" in knobs_by_name["route_planner"]
-        p2_vals = knobs_by_name["csf_inline_phase2"]
+        assert True in knobs_by_name["csf_inline_phase2"]
+        default_p2 = {
+            cfg.csf_inline_phase2 for _, cfg in tuning.TUNING.choices(q, sm120)
+        }
         if num_tokens >= 4096:
-            assert tuple(p2_vals) == (True,)
+            assert default_p2 == {True}
         else:
-            assert True in p2_vals
+            assert True in default_p2
+        audit_p2 = {
+            cfg.csf_inline_phase2
+            for _, cfg in tuning.TUNING.choices(
+                replace(q, autotune_effort="audit"), sm120
+            )
+        }
+        assert {False, True} <= audit_p2
 
 
 def test_w4a8_pdl_gating_and_source_invariants() -> None:

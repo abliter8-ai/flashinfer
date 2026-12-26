@@ -206,7 +206,7 @@ def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
         FUSED_MERGE_COOPERATIVE,
         TUNING,
         _equivalence,
-        _tuning_ctas,
+        _fp8_default_ctas_per_group,
         _validate_config,
     )
 
@@ -234,8 +234,21 @@ def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
         operands=FrozenMapping({}),
         reserve_sms=0,
     )
-    assert _tuning_ctas(fp8_query, dev) == 47
-    assert _tuning_ctas(replace(fp8_query, reserve_sms=28), dev) == 40
+    assert _fp8_default_ctas_per_group(fp8_query, dev) == 47
+    assert _fp8_default_ctas_per_group(replace(fp8_query, reserve_sms=28), dev) == 40
+    assert (
+        _equivalence(fp8_query, dev, TUNING.default_config(fp8_query, dev))[
+            "fp8_ctas_per_group"
+        ]
+        == 47
+    )
+    fp8_reserved = replace(fp8_query, reserve_sms=28)
+    assert (
+        _equivalence(fp8_reserved, dev, TUNING.default_config(fp8_reserved, dev))[
+            "fp8_ctas_per_group"
+        ]
+        == 40
+    )
     assert TUNING.query_schema_version == 26
 
     mxfp4_query = DsaIndexerQuery(

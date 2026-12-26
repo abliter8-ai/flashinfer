@@ -1,5 +1,8 @@
 """Prepared BF16 RMSNorm preserves Torch arithmetic and captured mutations."""
 
+from contextlib import contextmanager
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -23,6 +26,44 @@ def test_preparation_catalog_resolves_torch_rmsnorm_contract():
 def test_query_rejects_unsupported_vectorized_geometry(width):
     with pytest.raises(ValueError, match="multiple of four"):
         torch_rmsnorm.RMSNormQuery(hidden_size=width)
+
+
+def test_run_state_sets_cuda_device_context_before_stream_lookup(monkeypatch):
+    source = SimpleNamespace(
+        device=torch.device("cuda", 1), shape=(1, 4), data_ptr=lambda: 16
+    )
+    weight = torch.empty(4, dtype=torch.bfloat16)
+    output = torch.empty(1, 4, dtype=torch.bfloat16)
+    state = torch_rmsnorm.RMSNormState(
+        torch_rmsnorm.RMSNormQuery(hidden_size=4), object()
+    )
+    events = []
+    stream = object()
+
+    @contextmanager
+    def device_context(device):
+        events.append(("enter", device))
+        yield
+        events.append(("exit", device))
+
+    def current_stream():
+        events.append("stream")
+        return stream
+
+    def launch(compiled, args):
+        events.append(("launch", args[-1]))
+
+    monkeypatch.setattr(torch.cuda, "device", device_context)
+    monkeypatch.setattr(torch_rmsnorm, "_check", lambda *args: None)
+    monkeypatch.setattr(torch_rmsnorm, "current_cuda_stream", current_stream)
+    monkeypatch.setattr(torch_rmsnorm, "run_compiled", launch)
+    assert torch_rmsnorm._run_state(state, source, weight, output, 1e-5) is output
+    assert events == [
+        ("enter", source.device),
+        "stream",
+        ("launch", stream),
+        ("exit", source.device),
+    ]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned CUDA GPU")

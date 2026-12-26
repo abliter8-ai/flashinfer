@@ -35,6 +35,8 @@ from ._fused_act_prep import (
 from ._preparation import (
     Mxfp8Config,
     Mxfp8Query,
+    _check_disjoint_spans,
+    _has_real_storage,
     plan,
     query_from_call,
     quantize_dense_rows,
@@ -86,8 +88,16 @@ def dense_rows_from_bases(
             )
         if tensor.device != values_base.device or tensor.device.type != "cuda":
             raise ValueError("dense MXFP8 bases must share one CUDA device")
-        if tensor.data_ptr() % 16:
+        if _has_real_storage(tensor) and tensor.data_ptr() % 16:
             raise ValueError(f"dense MXFP8 {name} base must be 16-byte aligned")
+    _check_disjoint_spans(
+        (
+            ("values", values_base, values_base.nbytes),
+            ("scale_rows", scale_rows_base, scale_rows_base.nbytes),
+            ("scale_mma", scale_mma_base, scale_mma_base.nbytes),
+        ),
+        label="dense MXFP8 bases",
+    )
     return mxfp8_rows_from_bases(
         values_base, scale_rows_base, scale_mma_base, m, k, num_groups=1
     )
@@ -111,7 +121,7 @@ def dense_scale_storage(scale_mma: torch.Tensor) -> torch.Tensor:
         or scale_mma.stride() != logical_stride
         or scale_mma.dtype not in (torch.uint8, torch.float8_e8m0fnu)
         or scale_mma.device.type != "cuda"
-        or scale_mma.data_ptr() % 16
+        or (_has_real_storage(scale_mma) and scale_mma.data_ptr() % 16)
     ):
         raise ValueError("dense MXFP8 MMA scales differ from the canonical layout")
     physical_shape = (1, row_tiles, k_tiles, 32, 4, 4)
@@ -120,16 +130,20 @@ def dense_scale_storage(scale_mma: torch.Tensor) -> torch.Tensor:
 
 
 def dense_scale_view_from_storage(
-    scale_mma_base: torch.Tensor, rows: int, columns: int
+    scale_mma_base: torch.Tensor,
+    rows: int,
+    columns: int,
+    *,
+    k_alignment: int = 128,
 ) -> torch.Tensor:
     """Build the canonical UE8M0 MMA view over a contiguous physical base."""
-    expected = dense_rows_storage_shapes(rows, columns)[2]
+    expected = dense_rows_storage_shapes(rows, columns, k_alignment=k_alignment)[2]
     if (
         scale_mma_base.shape != expected
         or scale_mma_base.dtype != torch.uint8
         or scale_mma_base.device.type != "cuda"
         or not scale_mma_base.is_contiguous()
-        or scale_mma_base.data_ptr() % 16
+        or (_has_real_storage(scale_mma_base) and scale_mma_base.data_ptr() % 16)
     ):
         raise ValueError("dense MXFP8 MMA scale base differs from its storage contract")
     return scale_mma_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)

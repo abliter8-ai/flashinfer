@@ -148,9 +148,12 @@ are in `tests/experimental/b12x/attention/test_fused_mxfp4.py` and
 Planar-FP8 shared-page-table DSA prefill (`cache_format="fp8"`, `page_size=64`,
 `head_dim=128`, `score_mode="dsa"`, `1 <= num_q_heads <= 14`, `0 < topk <= 2048`)
 provides a fused multi-query route (`route="prefill_fused"`) in
-`fp8_prefill_fused.py`. It scores 16 queries per CTA directly against paged
-planar-FP8 keys in shared memory and trims candidates in bounded per-CTA carry
-scratch without materializing dense `[M, chunk_k]` FP32 logits.
+`fp8_prefill_fused.py`. It scores 16, 32, or 48 queries per CTA directly
+against paged planar-FP8 keys in shared memory (reusing K matrix fragments
+across all query heads and query subtiles) and trims candidates in bounded
+per-CTA carry scratch using exact 512-thread 10+10+6+6 in-SMEM radix selection
+inside the quiescent K stage without materializing dense `[M, chunk_k]` FP32
+logits.
 
 Requirements and opt-in policy:
 
@@ -159,11 +162,44 @@ Requirements and opt-in policy:
 - Prepared `prefill_fused` plans specialize `output_scores` presence and
   `query_weights` dtype (`float32` or `bfloat16`) and require contiguous
   `query_weights` and unit inner stride on `page_table` at bind/replay time.
-- Default `route="auto"` retains `packed_contiguous` so fixed-capacity serving
-  plans do not regress on short live contexts or small live query batches.
-  Callers opt in via explicit `route="prefill_fused"`, or set
-  `B12X_FUSED_FP8_PREFILL=1` to opt `route="auto"` in on SM121 4-head plans with
-  `max_q_rows >= 512`, `max_page_table_width * 64 >= 32768`, and 16-byte-aligned
-  cache stride and operand pointers.
+- With `--autotune-effort off` (the untuned default), `route="auto"` retains
+  `packed_contiguous` so fixed-capacity serving plans do not regress on short
+  live contexts or small live query batches unless `B12X_FUSED_FP8_PREFILL=1`
+  opts in on SM121 4-head plans with `max_q_rows >= 512`,
+  `max_page_table_width * 64 >= 32768`, and 16-byte-aligned cache stride and
+  operand pointers. With `--autotune-effort default` or `audit`, preparation
+  races `packed_contiguous` against `prefill_fused` on supported SM120/SM121
+  plans via `DsaIndexerConfig.fp8_route` without requiring an environment
+  variable (and decode plans similarly race `paged_fused` across
+  `fp8_ctas_per_group` rungs against `paged_tiled`). Callers can also select
+  `route="prefill_fused"` explicitly.
 - `benchmarks/experimental/b12x/benchmark_paged_indexer.py --mode supertile-topk --route prefill-fused`
   benchmarks the route directly.
+
+## Unpooled GLM-5.4 indexer preparation (`glm_unpooled`)
+
+`b12x.attention.dsa_indexer.glm_unpooled` provides prepared Triton kernels for
+unpooled (`index_group_size=1`) planar-FP8 index-key writes and query
+preparation on SM12x GPUs:
+
+- `plan_write_keys` / `write_unpooled_keys`: applies FP32 LayerNorm rounded to
+  BF16, optional interleaved 1D or 3D MRoPE (`mrope_section=(8, 12, 12)` by
+  default, sharing axis packing with `b12x.attention._shared.mrope`), optional
+  orthonormal 128-channel Walsh-Hadamard rotation, and FP8 E4M3 quantization
+  into caller-owned planar 64-record `uint8` pages (`132` bytes per record:
+  `64 * 128` FP8 bytes followed by `64` FP32 scales per page). Negative slots
+  are no-ops.
+- `plan_prepare_queries` / `prepare_unpooled_queries`: applies optional
+  interleaved MRoPE, optional 128-channel Walsh-Hadamard rotation, and FP8 E4M3
+  quantization while scaling head weights by `q_scales * weight_scale` (default
+  `(num_heads * head_dim) ** -0.5`). Pass `weights_out=None` to update
+  `weights` in place when `weights` is freshly produced upstream inside the
+  same CUDA graph, or pass a distinct `weights_out` buffer when `weights` is a
+  static graph input reused across replays.
+
+Compile-time specialization covers only static geometry and transform switches
+(`head_dim=128`, `rope_dim=64`, `page_size=64`, `hadamard`, `apply_mrope`,
+`position_axes`, `axes_mask`, `power_of_two_scale`, and `norm_dtype`). Token
+counts, head counts, strides, page byte strides, and runtime scalars do not
+trigger recompilation, bounding cubin count to one key-writer and one
+query-preparation cubin per model configuration.

@@ -150,11 +150,15 @@ class QsaConfig:
         }
 
 
-_VALID_SPLIT_CTA_CAPS = (0, 96, 256)
-
-
 _DIRECT_4WARP_CAPABILITIES = frozenset({(12, 0), (12, 1)})
 _DIRECT_4WARP_KV_DTYPES = frozenset({"bfloat16", "float8_e4m3fn"})
+
+
+def _active_sm_count(device: DeviceIdentity | None) -> int | None:
+    sm_count = getattr(device, "sm_count", None)
+    if isinstance(sm_count, int) and not isinstance(sm_count, bool) and sm_count > 0:
+        return sm_count
+    return None
 
 
 def _force_direct_4warps(
@@ -175,11 +179,12 @@ def _default_config(
     query: QsaQuery,
     device: DeviceIdentity | None,
 ) -> QsaConfig:
-    # On SM121 (GB10, 48 SMs), capping rows * kv_heads * splits <= 96 (two waves
-    # of 48 SMs) for small decode/verify batches (max_q_rows <= 4) eliminates
+    # On SM121, capping rows * kv_heads * splits <= 2 * sm_count (two waves of
+    # active SMs) for small decode/verify batches (max_q_rows <= 4) eliminates
     # 32/64-way oversplitting and FP32 partial-merge overhead across kv_heads=1/2/4
     # without underfilling odd 3-row batches, while max_q_rows > 4 retains the
-    # 256-CTA cap.
+    # 256-CTA cap. Non-SM121 devices keep 0 (uncapped) as their conservative
+    # default while autotuning races SM-relative caps.
     #
     # On SM120/SM121 BF16/FP8 direct sparse-GQA prefill (attention_splits == 0 and
     # max_q_rows > split_row_limit(kv_heads)) with qk_warps == 1 (q_heads //
@@ -192,7 +197,12 @@ def _default_config(
     # remain at 2 warps.
     is_sm121 = getattr(device, "compute_capability", None) == (12, 1)
     if is_sm121:
-        split_cta_cap = 96 if query.max_q_rows <= 4 else 256
+        sm_count = _active_sm_count(device)
+        split_cta_cap = (
+            (2 * sm_count if sm_count is not None else 0)
+            if query.max_q_rows <= 4
+            else 256
+        )
     else:
         split_cta_cap = 0
     direct_kv_warps = 4 if _force_direct_4warps(query, device) else 2
@@ -393,9 +403,9 @@ def _validate_config(
     if (
         not isinstance(config.sparse_gqa_split_cta_cap, int)
         or isinstance(config.sparse_gqa_split_cta_cap, bool)
-        or config.sparse_gqa_split_cta_cap not in _VALID_SPLIT_CTA_CAPS
+        or config.sparse_gqa_split_cta_cap < 0
     ):
-        raise ValueError("QSA sparse_gqa_split_cta_cap must be 0, 96, or 256")
+        raise ValueError("QSA sparse_gqa_split_cta_cap must be a non-negative integer")
 
 
 # The cache page counts size the caller's pools; they do not change which
@@ -412,14 +422,21 @@ def _encode_query(query: QsaQuery) -> dict[str, object]:
     }
 
 
-def _distinct_sm121_split_caps(
+def _distinct_split_caps(
     query: QsaQuery,
     default_cap: int,
+    sm_count: int,
 ) -> tuple[int, ...]:
     from ._contract import _qwen_row_splits
 
     max_split_rows = min(query.max_q_rows, split_row_limit(query.kv_heads))
-    ordered_caps = (default_cap, 0, 256) if query.max_q_rows <= 4 else (default_cap, 0)
+    two_wave = 2 * sm_count
+    four_wave = 4 * sm_count
+    ordered_caps = (
+        (default_cap, 0, two_wave, four_wave)
+        if default_cap in (0, two_wave, four_wave)
+        else (default_cap, 0, four_wave)
+    )
     seen_schedules: set[tuple[int, ...]] = set()
     distinct: list[int] = []
     for cap in ordered_caps:
@@ -436,11 +453,9 @@ def _distinct_sm121_split_caps(
 
 def _parameters(query: QsaQuery, device: DeviceIdentity | None) -> ParameterSpace:
     default_cap = _default_config(query, device).sparse_gqa_split_cta_cap
-    if (
-        getattr(device, "compute_capability", None) == (12, 1)
-        and query.attention_splits == 0
-    ):
-        cap_values = _distinct_sm121_split_caps(query, default_cap)
+    sm_count = _active_sm_count(device)
+    if query.attention_splits == 0 and sm_count is not None:
+        cap_values = _distinct_split_caps(query, default_cap, sm_count)
     else:
         cap_values = (default_cap,)
     values = {"sparse_gqa_split_cta_cap": cap_values}
@@ -480,12 +495,12 @@ TUNING = TuningContract(
         ),
         Knob(
             name="sparse_gqa_split_cta_cap",
-            values=_VALID_SPLIT_CTA_CAPS,
+            values=None,
             binding=ParameterBinding.COMPILE,
         ),
     ),
     parameters=_parameters,
-    candidate_contract_version=9,
+    candidate_contract_version=10,
 )
 
 

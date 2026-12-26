@@ -1088,3 +1088,40 @@ def test_each_producer_agrees_on_validation_and_cancellation_before_invoking_aga
                 job.close()
             assert compiler._call_cute_compile is original_compile
             assert knobs.compilation.listener is original_listener
+
+
+def test_selected_configs_override_on_bucketed_collective_preserves_cache_choices(
+    tmp_path, host_races
+):
+    """Overriding a prepared bucketed collective via selected_configs must not corrupt bucket_choices on disk."""
+    (item,) = grid_declarations((17,), [])
+    with session(tmp_path) as engine:
+        initial = engine.prepare((item,), coordinator=coordinate)
+        winner = initial.selections["rows-17"].config
+        assert winner == LaunchConfig(2, 2)
+        assert initial.selections["rows-17"].source == "tuned"
+        assert item.plan.prepared.cache_candidate_program_identity is None
+        cache_path = engine._cache.path
+        before_bytes = cache_path.read_bytes()
+
+        alternate = LaunchConfig(4, 1)
+        assert alternate != winner
+        overridden = engine.prepare(
+            (item,),
+            autotune=True,
+            selected_configs={item.plan: alternate},
+            coordinator=coordinate,
+        )
+        assert overridden.selections["rows-17"].config == alternate
+        assert overridden.selections["rows-17"].source == "override"
+        assert overridden.benchmarked_candidates == 0
+        assert cache_path.read_bytes() == before_bytes
+
+    # A fresh session must still load the uncorrupted collective cache record
+    # without raising ValueError from _validate_bucket_choices().
+    (fresh_item,) = grid_declarations((17,), [])
+    with session(tmp_path) as verify_engine:
+        reloaded = verify_engine.prepare((fresh_item,), coordinator=coordinate)
+        assert reloaded.selections["rows-17"].source == "cached"
+        assert reloaded.selections["rows-17"].config == winner
+        assert reloaded.benchmarked_candidates == 0

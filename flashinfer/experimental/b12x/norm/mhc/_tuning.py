@@ -15,6 +15,7 @@ from b12x.preparation.tuning import (
 )
 
 _MHC_L2_SIZE_BYTES = 96 << 20
+_MHC_SM121_L2_SIZE_BYTES = 24 << 20
 _MHC_MULT = 4
 _MIXES = 24
 _DECODE_SPLIT_THREADS = 256
@@ -246,6 +247,11 @@ def _is_sm121(device: DeviceIdentity | None) -> bool:
     return getattr(device, "compute_capability", None) == (12, 1)
 
 
+def _device_sm_count(device: DeviceIdentity | None) -> int | None:
+    raw = None if device is None else getattr(device, "sm_count", None)
+    return raw if type(raw) is int and raw > 0 else None
+
+
 def _sm121_fused_g4_k_splits(total_steps: int) -> tuple[int, ...]:
     """Return legal k_splits >= 4 that keep steps_per_split divisible by 4 (g_steps=4)."""
     if total_steps % 4 != 0:
@@ -264,8 +270,7 @@ def _sm121_fused_default_config(
 ) -> MhcConfig:
     total_steps = query.hidden_size // 32
     g4_splits = _sm121_fused_g4_k_splits(total_steps)
-    raw_sms = None if device is None else getattr(device, "sm_count", None)
-    sms = raw_sms if type(raw_sms) is int and raw_sms > 0 else 0
+    sms = _device_sm_count(device) or 0
     if sms > 0 and g4_splits and query.max_tokens < 1024:
         m_tiles = (query.max_tokens + 63) // 64
         budget = sms // m_tiles
@@ -468,8 +473,13 @@ def mhc_wave_align_enabled(query: MhcQuery | None = None, device=None) -> bool:
 def _wave_aligned_k_splits(
     query: MhcQuery,
     sm_count: int | None = None,
+    *,
+    min_ks: int = 8,
+    max_ks: int = 17,
+    min_tokens: int = 1024,
+    waves_grid: tuple[int, ...] = (1, 2, 3, 4),
 ) -> tuple[int, ...]:
-    """Compute wave-aligned non-uniform k_splits candidates for tile_m=64 prefill.
+    """Compute SM-relative wave-aligned non-uniform k_splits for tile_m=64 prefill.
 
     For 188 SMs at H=5120 (total_steps=160, g_steps=4 -> 40 macro units):
       - M=1024 (16 M-tiles): ks=11 -> 176 CTAs (0.94 waves)
@@ -478,39 +488,95 @@ def _wave_aligned_k_splits(
       - M=3072 (48 M-tiles): ks=11 (528=2.81w), ks=15 (720=3.83w)
     """
     total_steps = query.hidden_size // 32
-    if query.max_tokens < 1024 or total_steps % 4 != 0:
+    if query.max_tokens < min_tokens or total_steps % 4 != 0:
         return ()
-    if not sm_count or int(sm_count) <= 0:
+    if type(sm_count) is not int or sm_count <= 0:
         return ()
-    max_ks = min(17, total_steps // 4)
+    limit = min(int(max_ks), total_steps // 4)
+    if limit < min_ks:
+        return ()
     m_tiles = (query.max_tokens + 63) // 64
-    sms = int(sm_count)
     found: set[int] = set()
-    for waves in (1, 2, 3, 4):
-        ks = (waves * sms) // m_tiles
-        if 8 <= ks <= max_ks:
+    for waves in waves_grid:
+        ks = (waves * sm_count) // m_tiles
+        if min_ks <= ks <= limit:
             found.add(ks)
     return tuple(sorted(found))
+
+
+def mhc_l2_size_bytes(device: DeviceIdentity | object | None = None) -> int:
+    """Return the L2 cache byte threshold for fused mHC streaming ``.cs`` stores.
+
+    SM121 (GB10, 24 MiB L2) uses 24 MiB; SM120, SM103, and unspecified devices
+    keep the 96 MiB threshold.
+    """
+    if device is None:
+        return _MHC_L2_SIZE_BYTES
+    identity = getattr(device, "identity", None)
+    if isinstance(identity, DeviceIdentity):
+        device = identity
+    if isinstance(device, DeviceIdentity):
+        return _MHC_SM121_L2_SIZE_BYTES if _is_sm121(device) else _MHC_L2_SIZE_BYTES
+    capability = getattr(device, "compute_capability", None)
+    if capability is not None:
+        return _MHC_SM121_L2_SIZE_BYTES if capability == (12, 1) else _MHC_L2_SIZE_BYTES
+    from b12x._lib.intrinsics.arch import get_sm_version
+    from b12x._lib.utils.pdl import _normalize_cuda_ordinal
+
+    try:
+        ordinal = _normalize_cuda_ordinal(device)
+    except (RuntimeError, TypeError, ValueError):
+        return _MHC_L2_SIZE_BYTES
+    if ordinal is None:
+        return _MHC_L2_SIZE_BYTES
+    try:
+        sm = get_sm_version(ordinal)
+    except (RuntimeError, TypeError, ValueError):
+        return _MHC_L2_SIZE_BYTES
+    return _MHC_SM121_L2_SIZE_BYTES if sm == 121 else _MHC_L2_SIZE_BYTES
+
+
+def _fused_residual_bytes(query: MhcQuery) -> int:
+    return int(query.max_tokens) * _MHC_MULT * int(query.hidden_size) * 2
+
+
+def _fused_res_cs_store_in_sm121_race_band(
+    query: MhcQuery,
+    device: DeviceIdentity | None,
+) -> bool:
+    """Return True when SM121 lagged prefill residual bytes lie in [L2/2, 4*L2]."""
+    if not _is_sm121(device) or not query.lagged_mix:
+        return False
+    l2_bytes = mhc_l2_size_bytes(device)
+    residual_bytes = _fused_residual_bytes(query)
+    return (l2_bytes // 2) <= residual_bytes <= (4 * l2_bytes)
 
 
 def _fused_res_cs_store_candidates(
     query: MhcQuery,
     device: DeviceIdentity | None = None,
 ) -> tuple[int, ...]:
-    """Return fused_res_cs_store knob values (-1=auto, 0=off, 1=on).
+    """Return default-effort fused_res_cs_store knob values (-1=auto, 0=off, 1=on).
 
-    At ``residual_bytes > 96 MiB`` (e.g. ``T >= 2560`` at ``H = 5120``),
-    ``-1`` (auto) enables streaming ``.cs`` stores. At ``T >= 1024`` with
-    ``residual_bytes <= 96 MiB`` (e.g. ``T = 1024..2048`` at ``H = 5120``),
-    races both ``(0, 1)`` on non-SM121 devices so autotuning can select ``.cs``
-    when beneficial while keeping the default off (``0``).
+    The first element defines `_fused_config(..., res_cs_store=None)`:
+    - On SM121 (24 MiB L2), `-1` (auto, enabling `.cs` once
+      `residual_bytes > 24 MiB`) stays first so `default_config` is unchanged
+      under `autotune_effort="off"`. For lagged prefill in the `[12 MiB, 96 MiB]`
+      L2 crossover band, the opposite explicit policy (`1` when auto is `.wb`,
+      `0` when auto is `.cs`) is paired with `-1` so `autotune_effort="default"`
+      races both `.wb` and `.cs` without duplicate trials.
+    - On non-SM121 devices (96 MiB threshold), `T >= 1024` with
+      `residual_bytes <= 96 MiB` races `(0, 1)` (default `0`), and otherwise
+      returns `(-1,)`.
     """
+    l2_bytes = mhc_l2_size_bytes(device)
+    residual_bytes = _fused_residual_bytes(query)
     if _is_sm121(device):
+        if query.lagged_mix and (l2_bytes // 2) <= residual_bytes <= (4 * l2_bytes):
+            return (-1, 0 if residual_bytes > l2_bytes else 1)
         return (-1,)
-    if query.max_tokens >= 1024:
-        residual_bytes = int(query.max_tokens) * _MHC_MULT * int(query.hidden_size) * 2
-        if residual_bytes <= _MHC_L2_SIZE_BYTES:
-            return (0, 1)
+    if query.max_tokens >= 1024 and residual_bytes <= l2_bytes:
+        return (0, 1)
     return (-1,)
 
 
@@ -521,29 +587,75 @@ def _fused_k_splits_legal(
     *,
     device: DeviceIdentity | None = None,
 ) -> bool:
-    del tile_m
+    del tile_m, device
     if k_splits <= 0 or k_splits > total_steps:
         return False
     if total_steps % k_splits == 0:
         return True
-    if _is_sm121(device):
-        # Preserve prior SM121 non-uniform legality (k_splits=15 for H=5120).
-        return k_splits == 15 and total_steps == 160
     # Non-uniform k_splits when macro units (g_steps=4) cover every split.
     if total_steps % 4 == 0 and k_splits <= total_steps // 4:
         return True
     return False
 
 
+def _fused_k_splits_legal_values(total_steps: int) -> tuple[int, ...]:
+    """Return every legal fused TF32 k_splits value in [1, total_steps]."""
+    return tuple(
+        ks
+        for ks in range(1, total_steps + 1)
+        if _fused_k_splits_legal(total_steps, ks, 64)
+    )
+
+
 def _fused_k_splits_candidates(query, device=None):
     total_steps = query.hidden_size // 32
-    if _is_sm121(device) and query.max_tokens < 1024:
-        g4_splits = _sm121_fused_g4_k_splits(total_steps)
-        pool = (8, 10, 16, 20) if query.max_tokens < 512 else (8, 10, 16, 20, 40, 80)
-        cands = tuple(
-            sorted({ks for ks in pool if total_steps % ks == 0}.union(g4_splits))
+    if _is_sm121(device):
+        sms = _device_sm_count(device)
+        if query.max_tokens < 1024:
+            g4_splits = _sm121_fused_g4_k_splits(total_steps)
+            pool = (8, 10, 16, 20)
+            extra = _wave_aligned_k_splits(
+                query,
+                sms,
+                min_ks=1,
+                max_ks=total_steps // 4,
+                min_tokens=128,
+                waves_grid=(1, 2),
+            )
+            cands = tuple(
+                sorted(
+                    {ks for ks in pool if total_steps % ks == 0}.union(g4_splits).union(
+                        extra
+                    )
+                )
+            )
+            return (*cands, total_steps) if cands else (total_steps,)
+        # At M >= 1024 on SM121, race SM-relative 1..4 wave k_splits plus
+        # bounded uniform g_steps=4 divisors <= 20 (avoiding ks=40/80 scratch
+        # thrash on 24 MiB L2) while retaining the M >= 1024 default fallback.
+        m_tiles = (query.max_tokens + 63) // 64
+        fallback_ks = 8 if total_steps % 8 == 0 else total_steps
+        wave = _wave_aligned_k_splits(
+            query,
+            sms,
+            min_ks=1,
+            max_ks=20,
+            min_tokens=1024,
+            waves_grid=(1, 2, 3, 4),
         )
-        return (*cands, total_steps) if cands else (total_steps,)
+        if sms is not None:
+            lo = max(1, sms // m_tiles)
+            hi = max(
+                fallback_ks if fallback_ks <= 20 else 8,
+                min(20, (4 * sms) // m_tiles),
+            )
+            uniform = {
+                ks for ks in _sm121_fused_g4_k_splits(total_steps) if lo <= ks <= hi
+            }
+        else:
+            uniform = {ks for ks in (8, 10, 16, 20) if total_steps % ks == 0}
+        cands = tuple(sorted(uniform.union(wave).union({fallback_ks})))
+        return cands if cands else (total_steps,)
     if query.max_tokens < 512:
         return (total_steps,)
     # At M >= 1024 on >=128-SM GPUs, cap k_splits <= 20 so hot-L2 Stage 1 never picks ks=40/80
@@ -553,18 +665,14 @@ def _fused_k_splits_candidates(query, device=None):
     else:
         pool = (8, 10, 16, 20, 40, 80)
     cands = tuple(ks for ks in pool if total_steps % ks == 0)
-    extra: list[int] = []
-    if (
-        query.max_tokens >= 1024
-        and not _is_sm121(device)
-        and mhc_wave_align_enabled(query, device)
-    ):
-        sms = None if device is None else device.sm_count
-        extra.extend(_wave_aligned_k_splits(query, sm_count=sms))
+    extra_non_sm121: list[int] = []
+    if query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device):
+        sms = _device_sm_count(device)
+        extra_non_sm121.extend(_wave_aligned_k_splits(query, sm_count=sms))
     if query.max_tokens >= 1024 and total_steps == 160:
-        extra.append(15)
-    if extra:
-        cands = tuple(sorted(set(cands).union(extra)))
+        extra_non_sm121.append(15)
+    if extra_non_sm121:
+        cands = tuple(sorted(set(cands).union(extra_non_sm121)))
     if query.max_tokens < 1024:
         return (*cands, total_steps) if cands else (total_steps,)
     return cands if cands else (total_steps,)
@@ -876,22 +984,21 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
                 backends = ("native",)
         elif decode_pin:
             backends = ("native",)
+    total_steps = query.hidden_size // 32
     partials = query.controls.get("B12X_MHC_PARTIALS_PER_CTA")
+    default_fused_k_splits = frozenset(_fused_k_splits_candidates(query, device))
+    default_res_cs_candidates = _fused_res_cs_store_candidates(query, device)
+    default_fused_res_cs = frozenset(default_res_cs_candidates)
+    sm121_cs_race_band = _fused_res_cs_store_in_sm121_race_band(query, device)
+    # Place the default-effort representative first so CandidateIterator
+    # equivalence_key deduplication keeps default_config and preserves
+    # default_cfgs < audit_cfgs while still exposing {-1, 0, 1} in space.knobs.
+    res_cs_values = (0, 1, -1) if default_res_cs_candidates[0] == 0 else (-1, 0, 1)
     values = {
         "backend": backends,
-        "fused_tile_m": (
-            (16, 32, 64)
-            if _is_sm121(device)
-            else (
-                (16,)
-                if query.max_tokens < 128
-                else (16, 32)
-                if query.max_tokens < 256
-                else (16, 32, 64)
-            )
-        ),
-        "fused_k_splits": _fused_k_splits_candidates(query, device),
-        "fused_res_cs_store": _fused_res_cs_store_candidates(query, device),
+        "fused_tile_m": (16, 32, 64),
+        "fused_k_splits": _fused_k_splits_legal_values(total_steps),
+        "fused_res_cs_store": res_cs_values,
         "lagged_prepare": (
             (False, True) if (query.lagged_mix and not decode_pin) else (False,)
         ),
@@ -908,24 +1015,54 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
         ),
     }
 
-    def fused_prefill_tile_m(p):
-        # On prefill M >= 1024 with wave alignment on non-SM121 parts, tile_m=64
-        # unlocks fast_mma + dbuf_b and dominates smaller M tiles; audit lifts
-        # this predicate.
-        if (
-            p["backend"] == "tf32_fused"
-            and query.max_tokens >= 1024
-            and not _is_sm121(device)
-            and mhc_wave_align_enabled(query, device)
-        ):
+    def fused_tile_m_policy(p):
+        # Default-effort M-tile pruning for tf32_fused; audit lifts this predicate
+        # to explore all legal (16, 32, 64) M tiles.
+        if p["backend"] != "tf32_fused":
+            return True
+        if _is_sm121(device):
+            return query.max_tokens < 1024 or p["fused_tile_m"] == 64
+        if query.max_tokens < 128:
+            return p["fused_tile_m"] == 16
+        if query.max_tokens < 256:
+            return p["fused_tile_m"] in (16, 32)
+        if query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device):
             return p["fused_tile_m"] == 64
         return True
+
+    def fused_k_splits_policy(p):
+        # Default-effort SM-relative k_splits subset; audit lifts this predicate
+        # to explore every legal k_splits value in [1, total_steps].
+        if p["backend"] != "tf32_fused":
+            return True
+        return p["fused_k_splits"] in default_fused_k_splits
+
+    def fused_res_cs_store_policy(p):
+        # Default-effort .cs/.wb store policy racing; audit lifts this predicate
+        # to explore (-1, 0, 1) across all fused configurations.
+        if p["backend"] != "tf32_fused":
+            return True
+        if _is_sm121(device):
+            if (
+                sm121_cs_race_band
+                and p["fused_tile_m"] == 64
+                and p["fused_k_splits"] < total_steps
+            ):
+                return p["fused_res_cs_store"] in default_fused_res_cs
+            return p["fused_res_cs_store"] == -1
+        return p["fused_res_cs_store"] in default_fused_res_cs
+
+    fused_efficiency_predicates = (
+        fused_tile_m_policy,
+        fused_k_splits_policy,
+        fused_res_cs_store_policy,
+    )
 
     if "tf32_tma" not in backends:
         return ParameterSpace.create(
             TUNING.knobs,
             values=values,
-            efficiency_predicates=(fused_prefill_tile_m,),
+            efficiency_predicates=fused_efficiency_predicates,
             autotune_effort=_autotune_effort(query),
         )
 
@@ -971,7 +1108,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             for smaller in m_warp_values
         )
 
-    sms = None if device is None else device.sm_count
+    sms = _device_sm_count(device)
 
     def resident_grid(p):
         # Winning grids fill at least 40% of the SMs unless no legal K split
@@ -1036,7 +1173,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             query.lagged_mix
             and pin is None
             and query.max_tokens >= 1024
-            and mhc_wave_align_enabled(query, device)
+            and (mhc_wave_align_enabled(query, device) or _is_sm121(device))
         ):
             return p["backend"] == "tf32_fused"
         return True
@@ -1086,7 +1223,7 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
         # devices whose SM count differs from the reference part.
         efficiency_predicates=(
             lagged_prefill_fused,
-            fused_prefill_tile_m,
+            *fused_efficiency_predicates,
             resident_grid,
             warp_layout,
             tile_shape,
@@ -1121,6 +1258,41 @@ def _materialize_tuning(query, device, choice):
     return config
 
 
+def _equivalence_key(
+    query: MhcQuery,
+    device: DeviceIdentity | None,
+    config: MhcConfig,
+) -> tuple[object, ...]:
+    """Fold fused_res_cs_store assignments that lower to identical store policy."""
+    if config.backend != "tf32_fused":
+        return (
+            config.backend,
+            config.projection_tile_m,
+            config.projection_tile_n,
+            config.projection_tile_k,
+            config.projection_num_stages,
+            config.projection_num_m_warps,
+            config.projection_num_n_warps,
+            config.projection_k_splits,
+            config.lagged_prepare,
+            config.partials_per_cta,
+            config.fused_res_cs_store,
+        )
+    total_steps = query.hidden_size // 32
+    if config.projection_k_splits == total_steps or not query.lagged_mix:
+        effective_cs: bool | None = None
+    elif config.fused_res_cs_store < 0:
+        effective_cs = _fused_residual_bytes(query) > mhc_l2_size_bytes(device)
+    else:
+        effective_cs = bool(config.fused_res_cs_store)
+    return (
+        config.backend,
+        config.projection_tile_m,
+        config.projection_k_splits,
+        effective_cs,
+    )
+
+
 TUNING = TuningContract(
     component_id="norm.mhc",
     query_schema_version=23,
@@ -1133,7 +1305,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=47,
+    candidate_contract_version=48,
     knobs=(
         Knob(
             name="backend",
@@ -1232,6 +1404,7 @@ TUNING = TuningContract(
             otherwise=1,
         ),
     ),
+    equivalence_key=_equivalence_key,
     parameters=_tuning_parameters,
     materialize=_materialize_tuning,
 )

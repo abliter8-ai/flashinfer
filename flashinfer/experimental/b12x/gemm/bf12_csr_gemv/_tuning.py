@@ -21,14 +21,21 @@ from ._weight import (
     BF12_CHUNK_K,
     BF12_LUT_SIZE,
     BF12_MAX_K,
+    BF12_MAX_STATIC_SMEM_BYTES,
+    BF12_MAX_WARPS_PER_CTA,
     BF12_OUTLIER_CODE,
     BF12_TILE_N,
     MAX_SINGLE_LAUNCH_M as _MAX_SINGLE_LAUNCH_M,
-    VALID_SCHEDULES as _VALID_SCHEDULES,
+    effective_schedule as _effective_schedule,
+    schedule_smem_bytes as _schedule_smem_bytes,
     select_schedule as _default_schedule,
 )
 
 _VALID_OUTPUT_DTYPES = frozenset(("bfloat16", "float32"))
+_WARPS_PER_N_VALUES: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
+_N_GROUPS_VALUES: tuple[int, ...] = (1, 2, 3, 4, 6, 8)
+_SMEM_M_TILES_VALUES: tuple[int, ...] = (1, 2, 4)
+_MAX_DEFAULT_CANDIDATES = 8
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -79,6 +86,11 @@ def _encode_query(query: BF12CSRGemvQuery) -> dict[str, object]:
     return {
         name: getattr(query, name) for name in BF12CSRGemvQuery.__dataclass_fields__
     }
+
+
+def _device_sm_count(device: DeviceIdentity | None) -> int | None:
+    raw = None if device is None else getattr(device, "sm_count", None)
+    return raw if type(raw) is int and raw > 0 else None
 
 
 def _default_config(
@@ -132,40 +144,264 @@ def _validate_query(
             )
 
 
+def _is_legal_tuple(
+    query: BF12CSRGemvQuery,
+    warps_per_n: int,
+    n_groups: int,
+    smem_m_tiles: int,
+) -> bool:
+    if warps_per_n <= 0 or n_groups <= 0 or smem_m_tiles <= 0:
+        return False
+    if warps_per_n * n_groups > BF12_MAX_WARPS_PER_CTA:
+        return False
+    smem_bytes = _schedule_smem_bytes(
+        query.max_rows, query.in_features, warps_per_n, n_groups, smem_m_tiles
+    )
+    return smem_bytes <= BF12_MAX_STATIC_SMEM_BYTES
+
+
 def _validate_config(
     query: BF12CSRGemvQuery,
     config: BF12CSRGemvConfig,
     _device: DeviceIdentity | None,
 ) -> None:
-    del query
     if not isinstance(config, BF12CSRGemvConfig):
         raise TypeError("config must be BF12CSRGemvConfig")
     if config.warps_per_n <= 0 or config.n_groups <= 0 or config.smem_m_tiles <= 0:
         raise ValueError("BF12 + CSR GEMV config parameters must be positive")
-    if config.warps_per_n * config.n_groups > 32:
-        raise ValueError("warps_per_n * n_groups must be <= 32")
+    if config.warps_per_n * config.n_groups > BF12_MAX_WARPS_PER_CTA:
+        raise ValueError(f"warps_per_n * n_groups must be <= {BF12_MAX_WARPS_PER_CTA}")
+    smem_bytes = _schedule_smem_bytes(
+        query.max_rows,
+        query.in_features,
+        config.warps_per_n,
+        config.n_groups,
+        config.smem_m_tiles,
+    )
+    if smem_bytes > BF12_MAX_STATIC_SMEM_BYTES:
+        raise ValueError(
+            f"BF12 + CSR GEMV config requires {smem_bytes} bytes of static SMEM, "
+            f"exceeding {BF12_MAX_STATIC_SMEM_BYTES}"
+        )
 
 
-def _tuning_parameters(query: BF12CSRGemvQuery, _device: DeviceIdentity | None):
-    default_tuple = _default_schedule(query.max_rows)
+def _equivalence_key(
+    query: BF12CSRGemvQuery,
+    _device: DeviceIdentity | None,
+    config: BF12CSRGemvConfig,
+) -> tuple[int, int, int]:
+    """Identify configs that compile to the identical clamped kernel schedule."""
+    return _effective_schedule(
+        query.max_rows,
+        query.in_features,
+        config.warps_per_n,
+        config.n_groups,
+        config.smem_m_tiles,
+    )
 
-    def _is_valid_schedule(choice) -> bool:
-        return (
+
+def _ordered_values(default_value: int, domain: tuple[int, ...]) -> tuple[int, ...]:
+    return (default_value, *(value for value in domain if value != default_value))
+
+
+def _ranked_wpns(chunks: int, pool: tuple[int, ...]) -> tuple[int, ...]:
+    """Rank candidate ``warps_per_n`` values by K-chunk load balance."""
+    eligible = [w for w in pool if w <= chunks]
+    if not eligible:
+        eligible = list(pool)
+
+    def _score(item: tuple[int, int]) -> tuple[float, int]:
+        idx, w = item
+        eff_w = min(w, chunks)
+        iters = (chunks + eff_w - 1) // eff_w
+        efficiency = chunks / (eff_w * iters)
+        return (-efficiency, idx)
+
+    return tuple(w for _, w in sorted(enumerate(eligible), key=_score))
+
+
+def _default_candidate_effective_keys(
+    query: BF12CSRGemvQuery,
+    device: DeviceIdentity | None,
+) -> frozenset[tuple[int, int, int]]:
+    """Build a compact SM- and geometry-aware default-effort candidate set."""
+    capped_rows = min(query.max_rows, _MAX_SINGLE_LAUNCH_M)
+    max_m_tiles = (capped_rows + 7) // 8
+    chunks = query.in_features // BF12_CHUNK_K
+    n_tiles = query.out_features // BF12_TILE_N
+    sms = _device_sm_count(device)
+
+    selected: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int, int]] = set()
+
+    def _fits_wave(n_groups: int) -> bool:
+        if n_groups == 1:
+            return True
+        if n_tiles < n_groups:
+            return False
+        if sms is None:
+            return True
+        grid_x = (n_tiles + n_groups - 1) // n_groups
+        return grid_x >= sms
+
+    def _add(wpn: int, ng: int, smt: int) -> bool:
+        if len(selected) >= _MAX_DEFAULT_CANDIDATES:
+            return False
+        if (
+            wpn not in _WARPS_PER_N_VALUES
+            or ng not in _N_GROUPS_VALUES
+            or smt not in _SMEM_M_TILES_VALUES
+        ):
+            return False
+        if not _is_legal_tuple(query, wpn, ng, smt):
+            return False
+        eff = _effective_schedule(query.max_rows, query.in_features, wpn, ng, smt)
+        if eff in seen:
+            return False
+        seen.add(eff)
+        selected.append(eff)
+        return True
+
+    def _add_ranked(
+        ng: int,
+        pool: tuple[int, ...],
+        smt: int,
+        limit: int,
+    ) -> None:
+        added = 0
+        for wpn in _ranked_wpns(chunks, pool):
+            if added >= limit or len(selected) >= _MAX_DEFAULT_CANDIDATES:
+                break
+            if _add(wpn, ng, smt):
+                added += 1
+
+    default_wpn, default_ng, default_smt = _default_schedule(query.max_rows)
+    _add(default_wpn, default_ng, default_smt)
+
+    if capped_rows <= 16:
+        smt = min(2, max_m_tiles)
+        _add_ranked(1, (8, 16, 12, 4, 32, 6), smt, limit=2)
+        if _fits_wave(2):
+            _add_ranked(2, (8, 4, 12, 16, 6, 2), smt, limit=2)
+        if _fits_wave(4):
+            _add_ranked(4, (4, 8, 2, 6, 3), smt, limit=2)
+        if _fits_wave(8):
+            _add_ranked(8, (4, 2, 1), smt, limit=1)
+        if len(selected) < 6:
+            _add_ranked(1, (32, 16, 12, 8, 6, 4, 2, 1), smt, limit=6 - len(selected))
+        if len(selected) < 6 and n_tiles >= 2:
+            _add_ranked(2, (8, 4, 6, 2), smt, limit=6 - len(selected))
+    elif capped_rows <= 32:
+        _add_ranked(1, (16, 12, 4, 6), 2, limit=1)
+        _add_ranked(1, (12, 4, 6, 16), 4, limit=1)
+        if _fits_wave(2):
+            _add_ranked(2, (8, 4, 6, 12, 2), 4, limit=2)
+        if _fits_wave(4):
+            _add_ranked(4, (4, 2, 6, 3), 4, limit=2)
+            _add(4, 4, 2)
+        if _fits_wave(8):
+            _add(1, 8, 1)
+        elif _fits_wave(6):
+            _add(1, 6, 1)
+        if len(selected) < 6:
+            _add_ranked(1, (16, 12, 6, 4, 2, 1), 4, limit=6 - len(selected))
+            if n_tiles >= 2:
+                _add_ranked(2, (8, 4, 2), 4, limit=6 - len(selected))
+    elif capped_rows <= 64:
+        if _fits_wave(4) or n_tiles >= 4:
+            _add_ranked(4, (4, 2, 6, 3), 2, limit=1)
+            _add(2, 4, 4)
+        if _fits_wave(2) or not _fits_wave(4):
+            _add_ranked(2, (4, 8, 6, 2), 4, limit=2)
+        if not _fits_wave(4):
+            _add_ranked(1, (8, 4, 12, 6), 4, limit=2)
+        if _fits_wave(6):
+            _add(1, 6, 1)
+            _add(2, 6, 2)
+        if _fits_wave(8):
+            _add(1, 8, 1)
+            _add(2, 8, 2)
+        if len(selected) < 6:
+            _add(4, 2, 4)
+            _add(8, 1, 4)
+            _add(4, 1, 4)
+            _add(1, 4, 1)
+    elif capped_rows <= 96:
+        _add(2, 4, 4)
+        _add(4, 4, 2)
+        if _fits_wave(2) or not _fits_wave(4):
+            _add(4, 2, 4)
+            _add(2, 2, 4)
+        if not _fits_wave(4):
+            _add(4, 1, 4)
+            _add(8, 1, 4)
+        if _fits_wave(6):
+            _add(1, 6, 1)
+            _add(2, 6, 2)
+        if _fits_wave(8):
+            _add(1, 8, 1)
+            _add(2, 8, 2)
+        if len(selected) < 6:
+            _add(1, 4, 1)
+            _add(1, 2, 1)
+    else:
+        if _fits_wave(4) or n_tiles >= 4:
+            _add(1, 4, 1)
+        if _fits_wave(8):
+            _add(1, 8, 1)
+        if _fits_wave(2) or not _fits_wave(4):
+            _add(1, 2, 1)
+        if not _fits_wave(2):
+            _add(1, 1, 1)
+        if _fits_wave(4) or n_tiles >= 4:
+            _add(2, 4, 2)
+            _add(2, 4, 4)
+        if _fits_wave(6):
+            _add(2, 6, 2)
+        if _fits_wave(2) or not _fits_wave(4):
+            _add(4, 2, 2)
+            _add(2, 2, 4)
+        if not _fits_wave(2):
+            _add(4, 1, 4)
+
+    return frozenset(selected)
+
+
+def _tuning_parameters(query: BF12CSRGemvQuery, device: DeviceIdentity | None):
+    default_wpn, default_ng, default_smt = _default_schedule(query.max_rows)
+    default_effective_keys = _default_candidate_effective_keys(query, device)
+
+    def _is_legal_schedule(choice) -> bool:
+        return _is_legal_tuple(
+            query,
             choice["warps_per_n"],
             choice["n_groups"],
             choice["smem_m_tiles"],
-        ) in _VALID_SCHEDULES
+        )
 
     def _is_efficient(choice) -> bool:
-        return (
+        eff = _effective_schedule(
+            query.max_rows,
+            query.in_features,
             choice["warps_per_n"],
             choice["n_groups"],
             choice["smem_m_tiles"],
-        ) == default_tuple
+        )
+        return eff in default_effective_keys
+
+    # Place default_config's knob values first so CandidateIterator visits
+    # default_config first and retains it under equivalence_key deduplication
+    # across both DEFAULT and AUDIT efforts, guaranteeing default <= audit.
+    values = {
+        "warps_per_n": _ordered_values(default_wpn, _WARPS_PER_N_VALUES),
+        "n_groups": _ordered_values(default_ng, _N_GROUPS_VALUES),
+        "smem_m_tiles": _ordered_values(default_smt, _SMEM_M_TILES_VALUES),
+    }
 
     return ParameterSpace.create(
         TUNING.knobs,
-        predicates=(_is_valid_schedule,),
+        values=values,
+        predicates=(_is_legal_schedule,),
         efficiency_predicates=(_is_efficient,),
         autotune_effort=query.autotune_effort,
     )
@@ -183,21 +419,22 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=1,
+    equivalence_key=_equivalence_key,
+    candidate_contract_version=2,
     knobs=(
         Knob(
             name="warps_per_n",
-            values=(1, 2, 3, 8, 24),
+            values=_WARPS_PER_N_VALUES,
             binding=ParameterBinding.COMPILE,
         ),
         Knob(
             name="n_groups",
-            values=(1, 4, 6),
+            values=_N_GROUPS_VALUES,
             binding=ParameterBinding.COMPILE,
         ),
         Knob(
             name="smem_m_tiles",
-            values=(1, 2, 4),
+            values=_SMEM_M_TILES_VALUES,
             binding=ParameterBinding.COMPILE,
         ),
     ),

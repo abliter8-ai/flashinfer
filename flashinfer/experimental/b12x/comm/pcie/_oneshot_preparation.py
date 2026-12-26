@@ -34,6 +34,10 @@ from .pcie_oneshot import (
     _is_weak_contiguous,
     _validate_plain_io,
 )
+from ._oneshot_transports import (
+    _PAYLOAD_READY_TRANSPORTS,
+    _is_tagged_plain_transport,
+)
 from ._tuning import PcieConfig, PcieQuery, TUNING
 
 _PLAIN_SURFACES = frozenset(
@@ -888,6 +892,48 @@ def _prepare_fused_call(
     )
 
 
+def _validate_plain_query_against_runtime(query: PcieQuery, runtime, native) -> None:
+    call = query.call
+    eager_transport = str(call.get("eager_transport", "pull"))
+    if eager_transport != "pull":
+        raise ValueError(
+            f"plain oneshot eager transport must be 'pull', got {eager_transport!r}"
+        )
+    transport = str(call.get("transport", "pull"))
+    if _is_tagged_plain_transport(transport):
+        if not bool(native.transport_policy[2]):
+            raise ValueError(
+                f"tagged transport {transport!r} requires allocated tagged storage "
+                "(include_tagged_storage=True)"
+            )
+        if transport.startswith("tp2_remote_push") and int(runtime.world_size) != 2:
+            raise ValueError(f"tagged transport {transport!r} requires world_size == 2")
+        region_packs = int(call.get("remote_push_region_packs", 0))
+        if region_packs <= 0:
+            raise ValueError(
+                f"tagged transport {transport!r} requires positive remote_push_region_packs"
+            )
+        native_packs = getattr(native, "plain_remote_push_region_packs", None)
+        if native_packs is not None and region_packs != int(native_packs):
+            raise ValueError(
+                f"tagged transport {transport!r} remote_push_region_packs ({region_packs}) "
+                f"does not match runtime allocation ({int(native_packs)})"
+            )
+    elif transport in _PAYLOAD_READY_TRANSPORTS:
+        pr_packs = int(call.get("payload_ready_region_packs", 0))
+        if pr_packs <= 0:
+            raise ValueError(
+                f"payload-ready transport {transport!r} requires positive "
+                "payload_ready_region_packs"
+            )
+        native_pr_packs = getattr(native, "plain_payload_ready_region_packs", None)
+        if native_pr_packs is not None and pr_packs != int(native_pr_packs):
+            raise ValueError(
+                f"payload-ready transport {transport!r} payload_ready_region_packs "
+                f"({pr_packs}) does not match runtime allocation ({int(native_pr_packs)})"
+            )
+
+
 def plan(
     query: PcieQuery,
     *,
@@ -913,6 +959,8 @@ def plan(
         return _OneshotExecutionState(query, runtime, MappingProxyType(launchers))
 
     native = _state(runtime)
+    if query.surface in _PLAIN_SURFACES:
+        _validate_plain_query_against_runtime(query, runtime, native)
     rank_data_nbytes, slab_nbytes, owned_slab_count = _owned_resident_layout(
         runtime, native
     )

@@ -95,7 +95,6 @@ from b12x._lib.utils.device import (
     current_cuda_stream,
     effective_cooperative_sms,
     get_hardware_info,
-    get_visible_sm_count,
 )
 from b12x.moe._shared.p8.options import GLM53_SERVING_OPTIONS, P8RuntimeOptions
 
@@ -150,7 +149,7 @@ P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
 #: Compile-cache version of ``glm53.p8.native.tp`` arm programs.
-P8_NATIVE_COMPILE_VERSION = 50
+P8_NATIVE_COMPILE_VERSION = 51
 
 #: Maximum expert count supported by the 388-entry cooperative prefill SMEM
 #: routing headers (indices ``0..experts`` inclusive).
@@ -1659,11 +1658,7 @@ class P8NativeTPMoE:
                 layout, start=clear_start, skip=(ROUTE_OUTPUT,)
             ):
                 arena.narrow(0, offset, nbytes).zero_()
-        effective_sms = effective_cooperative_sms(
-            self.device,
-            reserve_sms,
-            available_sms=get_visible_sm_count(self.device),
-        )
+        effective_sms = effective_cooperative_sms(self.device, reserve_sms)
         config_mac = 0 if config is None else config.mac
         noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
         if noncoop_grouped and self.mac_override is None and not config_mac:
@@ -2069,11 +2064,7 @@ class P8NativeTPMoE:
         # The reducer writes the caller's storage directly.
         output = out
         kernel_output = buffers[ROUTE_OUTPUT] if self.deterministic_output else output
-        effective_sms = effective_cooperative_sms(
-            self.device,
-            reserve_sms,
-            available_sms=get_visible_sm_count(self.device),
-        )
+        effective_sms = effective_cooperative_sms(self.device, reserve_sms)
         config_mac = 0 if config is None else config.mac
         noncoop_grouped = bool(is_m16_1plane or is_m64_prefill)
         if noncoop_grouped and self.mac_override is None and not config_mac:

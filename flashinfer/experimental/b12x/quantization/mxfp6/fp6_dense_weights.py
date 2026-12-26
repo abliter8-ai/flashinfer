@@ -171,7 +171,7 @@ def _quantize_matrix_fp6(
         compile_bf16_to_fp6_tma,
     )
 
-    launch = compile_bf16_to_fp6_tma(m, k, fmt=fmt)
+    launch = compile_bf16_to_fp6_tma(m, k, fmt=fmt, device=mat_bf16.device)
     out = allocate_bf16_to_fp6_tma_outputs(m, k, device=mat_bf16.device)
     launch(mat_bf16.contiguous(), global_scale, out.packed_a_flat, out.scale_flat)
     # No host sync: the kernel writes packed/scale on the current stream and every
@@ -205,7 +205,9 @@ def _quantize_matrix_fp6_bytes(
         compile_bf16_to_fp6_tma,
     )
 
-    launch = compile_bf16_to_fp6_tma(m, k, fmt=fmt, emit="bytes")
+    launch = compile_bf16_to_fp6_tma(
+        m, k, fmt=fmt, emit="bytes", device=mat_bf16.device
+    )
     # m and k are 128-aligned by the guard above, so the buffers have no padding
     # row or column and the quantizer writes every byte: the zero-fill would be
     # pure extra HBM traffic on the prefill path (see allocate_...'s zero_init).
@@ -252,12 +254,14 @@ def _quantize_matrix_fp6_bytes_per_row(
 
     device = mat_bf16.device
     x = mat_bf16.contiguous()
-    gs_launch = compile_fp6_row_gs(m, k, fmt=fmt)
+    gs_launch = compile_fp6_row_gs(m, k, fmt=fmt, device=device)
     gs_pr = torch.empty(m, dtype=torch.float32, device=device)
     inv_gs = torch.empty(m, dtype=torch.bfloat16, device=device)
     alpha = torch.empty(1, dtype=torch.float32, device=device)
     gs_launch(x, w_global_scale, gs_pr, inv_gs, alpha)
-    launch = compile_bf16_to_fp6_tma(m, k, fmt=fmt, emit="bytes", per_row=True)
+    launch = compile_bf16_to_fp6_tma(
+        m, k, fmt=fmt, emit="bytes", per_row=True, device=device
+    )
     # Padding-aligned inputs leave no unwritten rows or scale columns, so the
     # output workspace does not need initialization.
     out = allocate_bf16_to_fp6_tma_outputs(

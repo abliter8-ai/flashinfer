@@ -66,6 +66,7 @@ from ._fused_ar_nonlagged import (
 )
 from ._split_lagged import (
     CLUSTER_AR_MHC_MAX_TOKENS,
+    MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE,
     MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18,
     SPLIT_LAGGED_FUSED_MAX_TOKENS,
     SPLIT_LAGGED_MAX_TOKENS,

@@ -159,3 +159,58 @@ def test_race_cache_schema_ready_fast_path_recreates_index_and_keeps_synchronous
         assert reopened.connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     finally:
         reopened.close()
+
+
+def test_race_checkpoint_playoff_metadata_is_backward_compatible_and_monotonic(
+    tmp_path,
+):
+    path = tmp_path / "progress.sqlite3"
+    cache = RaceCache(path)
+    try:
+        # Legacy payloads omit batches_run, playoff_done, and batch_winners.
+        cache.connection.execute(
+            "INSERT INTO races_v1 (key, measured_count, payload) VALUES (?, ?, ?)",
+            ("legacy", 2, '{"measurements":[[0,3.0],[1,1.0]],"champion":1}'),
+        )
+        legacy = cache.load("legacy")
+        assert legacy == RaceCheckpoint({0: 3.0, 1: 1.0}, 1)
+        assert legacy.batches_run is None
+        assert legacy.playoff_done is False
+        assert legacy.batch_winners == ()
+
+        done_checkpoint = RaceCheckpoint(
+            {0: 9.5, 1: 10.8, 2: 11.5, 3: 10.5},
+            0,
+            batches_run=4,
+            playoff_done=True,
+            batch_winners=(0, 3, 1),
+        )
+        cache.save("race", done_checkpoint)
+        assert cache.load("race") == done_checkpoint
+
+        # A slower writer at the same measured_count without playoff_done must
+        # not regress a completed playoff checkpoint.
+        cache.save(
+            "race",
+            RaceCheckpoint(
+                {0: 11.8, 1: 10.8, 2: 13.0, 3: 11.1},
+                1,
+                batches_run=4,
+                playoff_done=False,
+                batch_winners=(0, 3, 1),
+            ),
+        )
+        assert cache.load("race") == done_checkpoint
+
+        # Strictly more measured candidates still supersede an earlier entry.
+        larger = RaceCheckpoint(
+            {0: 9.5, 1: 10.8, 2: 11.5, 3: 10.5, 4: 12.0},
+            0,
+            batches_run=5,
+            playoff_done=False,
+            batch_winners=(0, 3, 1),
+        )
+        cache.save("race", larger)
+        assert cache.load("race") == larger
+    finally:
+        cache.close()

@@ -193,20 +193,28 @@ def test_tuning_space_effort_nesting_validity_and_reachability(
     q_def = _make_query(**q_kwargs, autotune_effort=AutotuneEffort.DEFAULT)
     q_aud = _make_query(**q_kwargs, autotune_effort=AutotuneEffort.AUDIT)
 
+    from b12x.attention._shared._relative_prep import compile_key
+
     default_cfg = TUNING.default_config(q_def, device)
     off_cfgs = [cfg for _, cfg in TUNING.eligible_plan(q_off, device).candidates]
-    def_cfgs = [cfg for _, cfg in TUNING.eligible_plan(q_def, device).candidates]
-    aud_cfgs = [cfg for _, cfg in TUNING.eligible_plan(q_aud, device).candidates]
+    def_entries = TUNING.eligible_plan(q_def, device).candidates
+    def_cfgs = [cfg for _, cfg in def_entries]
+    aud_space = TUNING.parameter_space(q_aud, device)
 
     assert off_cfgs == [default_cfg]
     assert default_cfg in def_cfgs
-    assert set(off_cfgs) <= set(def_cfgs) <= set(aud_cfgs)
-    assert len(def_cfgs) <= 6
+    assert set(off_cfgs) <= set(def_cfgs)
+    # Joint (num_consumer_warps, split_kv, max_splits) with runtime-bound max_splits
+    # keeps compiled cubins <= 7 and total default candidates <= 16.
+    assert len({compile_key(TUNING, q_def, cfg) for cfg in def_cfgs}) <= 7
+    assert len(def_cfgs) <= 16
 
-    for cfg in aud_cfgs:
-        TUNING.validate_config(q_aud, cfg, device)
+    for assign, cfg in def_entries:
+        TUNING.validate_config(q_def, cfg, device)
         assert cfg.split_kv == (cfg.max_splits > 1)
         assert 1 <= cfg.max_splits <= MAX_SPLITS
+        aud_space.validate(assign)
+        assert TUNING.lower(q_aud, device, assign) == cfg
 
     # For single-row-group queries, both 1-warp (legacy) and 2-warp (SM121 default)
     # and 4-warp configs must be reachable under DEFAULT autotuning.

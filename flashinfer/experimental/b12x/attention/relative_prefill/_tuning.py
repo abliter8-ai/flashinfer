@@ -330,18 +330,78 @@ def _validate_config(
         raise ValueError("config exceeds SM120 shared-memory limit")
 
 
+def _default_min_stages_per_split(query: RelativePrefillQuery) -> int:
+    return 16 if (query.window_left >= 0 or query.max_total_q >= 2048) else 4
+
+
+def _default_split_ladder(
+    query: RelativePrefillQuery, *, q_tile_tokens: int, grouped: bool
+) -> frozenset[int]:
+    split_cap = _split_kv_max_splits(query)
+    if split_cap < 2:
+        return frozenset()
+    base_splits = _default_split_count(
+        query, q_tile_tokens=q_tile_tokens, grouped=grouped
+    )
+    anchor = base_splits if base_splits >= 2 else 2
+    return frozenset(
+        {
+            max(2, anchor // 2),
+            min(split_cap, anchor),
+            min(split_cap, 2 * anchor),
+        }
+    )
+
+
+def _allow_ungrouped_q64_default(query: RelativePrefillQuery) -> bool:
+    if query.num_q_heads > _CUDA_MAX_GRID_YZ or query.sm_count <= 0:
+        return False
+    if query.max_total_q >= 64:
+        return True
+    # Admit ungrouped 64-token Q tiles under default effort on any architecture
+    # when windowed 16-token tiles spill past one 2-CTA/SM residency wave.
+    return (
+        query.window_left >= 0
+        and query.max_total_q >= 24
+        and query.max_total_q > 16 * query.max_batch
+        and ((query.max_total_q + 15) // 16) * query.num_q_heads > 2 * query.sm_count
+    )
+
+
+def _equivalence_key(
+    query: RelativePrefillQuery,
+    device: DeviceIdentity | None,
+    config: RelativePrefillConfig,
+) -> tuple[object, ...]:
+    del query, device
+    return (
+        config.q_tile_tokens,
+        config.grouped,
+        config.stage_rows,
+        config.bn_sub,
+        config.num_stages,
+        config.q_in_smem,
+        config.split_kv,
+        config.max_splits if config.split_kv else 1,
+        config.min_stages_per_split if config.split_kv else None,
+    )
+
+
 def _tuning_parameters(
     query: RelativePrefillQuery, device: DeviceIdentity | None
 ) -> ParameterSpace:
     default = _default_config(query, device)
     base = _base_default_config(query)
-    can_split = query.window_left < 0 and _split_kv_max_splits(query) >= 2
+    split_cap = _split_kv_max_splits(query)
+    can_split = query.window_left < 0 and split_cap >= 2
+    default_min_stages = _default_min_stages_per_split(query)
+    allow_ungrouped_q64 = _allow_ungrouped_q64_default(query)
 
     default_q_tiles = frozenset(
         {
             default.q_tile_tokens,
             base.q_tile_tokens,
-            *((64,) if query.max_total_q >= 64 else ()),
+            *((64,) if allow_ungrouped_q64 else ()),
         }
     )
     default_grouped = frozenset(
@@ -352,14 +412,49 @@ def _tuning_parameters(
             *((True,) if query.group_size <= 6 else ()),
         }
     )
-    default_stages = frozenset({default.num_stages, base.num_stages})
     default_q_in_smem = frozenset({default.q_in_smem, base.q_in_smem, False})
+    base_stages = frozenset({default.num_stages, base.num_stages})
+    stage_anchors_set = {
+        (
+            default.q_tile_tokens,
+            default.grouped,
+            default.q_in_smem,
+            default.split_kv,
+            default.max_splits,
+        ),
+        (
+            base.q_tile_tokens,
+            base.grouped,
+            base.q_in_smem,
+            base.split_kv,
+            base.max_splits,
+        ),
+    }
+    if allow_ungrouped_q64:
+        stage_anchors_set.add((64, False, False, False, 1))
+    stage_anchors = frozenset(stage_anchors_set)
+    split_ladders = (
+        {
+            (q_tile, grouped): _default_split_ladder(
+                query, q_tile_tokens=q_tile, grouped=grouped
+            )
+            for q_tile in default_q_tiles
+            for grouped in default_grouped
+        }
+        if can_split
+        else {}
+    )
 
     def _is_legal(p) -> bool:
         head_grid = query.num_kv_heads if p["grouped"] else query.num_q_heads
         if head_grid > _CUDA_MAX_GRID_YZ:
             return False
-        if p["split_kv"] and not can_split:
+        if p["split_kv"]:
+            if not can_split:
+                return False
+            if not 2 <= int(p["max_splits"]) <= split_cap:
+                return False
+        elif int(p["max_splits"]) != 1:
             return False
         warps_per_head = int(p["q_tile_tokens"]) // 16
         ncw = (query.group_size * warps_per_head) if p["grouped"] else warps_per_head
@@ -371,12 +466,29 @@ def _tuning_parameters(
         return smem + 2048 <= SMEM_LIMIT
 
     def _default_effort(p) -> bool:
-        return (
-            p["q_tile_tokens"] in default_q_tiles
-            and p["grouped"] in default_grouped
-            and p["num_stages"] in default_stages
-            and p["q_in_smem"] in default_q_in_smem
-        )
+        if p["split_kv"] and p["min_stages_per_split"] != default_min_stages:
+            return False
+        q_tile = int(p["q_tile_tokens"])
+        grouped = bool(p["grouped"])
+        q_in_smem = bool(p["q_in_smem"])
+        split_kv = bool(p["split_kv"])
+        max_splits = int(p["max_splits"])
+        # Race every SMEM-legal pipeline depth in (2, 3, 4) on the primary
+        # anchors (default, base, and ungrouped Q64) while keeping the rest
+        # of the tile/grouping/split neighborhood anchored at base_stages.
+        if (q_tile, grouped, q_in_smem, split_kv, max_splits) in stage_anchors:
+            return True
+        if int(p["num_stages"]) not in base_stages:
+            return False
+        if (
+            q_tile not in default_q_tiles
+            or grouped not in default_grouped
+            or q_in_smem not in default_q_in_smem
+        ):
+            return False
+        if split_kv:
+            return max_splits in split_ladders.get((q_tile, grouped), ())
+        return True
 
     num_stages = tuple(sorted({2, 3, 4, default.num_stages}))
     return ParameterSpace.create(
@@ -387,6 +499,8 @@ def _tuning_parameters(
             "num_stages": num_stages,
             "q_in_smem": (False, True),
             "split_kv": (False, True) if can_split else (False,),
+            "max_splits": tuple(range(2, split_cap + 1)) if can_split else (2,),
+            "min_stages_per_split": (4, 16),
         },
         predicates=(_is_legal,),
         efficiency_predicates=(_default_effort,),
@@ -405,15 +519,13 @@ def _materialize_config(
     num_stages = int(choice["num_stages"])
     q_in_smem = bool(choice["q_in_smem"])
     split_kv = bool(choice["split_kv"])
-    if split_kv:
-        split_cap = _split_kv_max_splits(query)
-        splits = _default_split_count(
-            query, q_tile_tokens=q_tile_tokens, grouped=grouped
-        )
-        max_splits = splits if splits >= 2 else min(2, split_cap)
-    else:
-        max_splits = 1
-    min_stages = 16 if (query.window_left >= 0 or query.max_total_q >= 2048) else 4
+    max_splits = int(choice["max_splits"]) if split_kv else 1
+    raw_min_stages = choice["min_stages_per_split"]
+    min_stages = (
+        int(raw_min_stages)
+        if split_kv and raw_min_stages is not None
+        else _default_min_stages_per_split(query)
+    )
     return RelativePrefillConfig(
         q_tile_tokens=q_tile_tokens,
         grouped=grouped,
@@ -465,10 +577,25 @@ TUNING = TuningContract(
             values=(False, True),
             binding=ParameterBinding.COMPILE,
         ),
+        Knob(
+            name="max_splits",
+            values=None,
+            binding=ParameterBinding.RUNTIME,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=1,
+        ),
+        Knob(
+            name="min_stages_per_split",
+            values=(4, 16),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"split_kv": True}),
+            otherwise=None,
+        ),
     ),
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     parameters=_tuning_parameters,
     materialize=_materialize_config,
+    equivalence_key=_equivalence_key,
 )
 
 __all__ = [

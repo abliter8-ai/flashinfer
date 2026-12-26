@@ -710,16 +710,30 @@ def _kernel(
     num_stages=3,
     prefill_tile=None,
     direct_vec: bool = True,
+    evict_b: bool | None = None,
 ):
     if prefill_tile is None:
         return Bf16PrefillKernel(
-            n, k, has_alpha=has_alpha, tile_m=tile_m, num_stages=num_stages
+            n,
+            k,
+            has_alpha=has_alpha,
+            tile_m=tile_m,
+            num_stages=num_stages,
+            evict_b=evict_b,
         )
     t_m, t_n, t_k, m_w, n_w = prefill_tile
     use_dv = bool(direct_vec)
-    # Keep small/medium weights (e.g. router 3.9 MB, compress 5.2 MB) L2-resident
-    # across M-tiles; evict only >= 32 MiB weights (e.g. LM head).
-    evict_thresh = (32 << 20) if use_dv else (4 << 20)
+    if evict_b is None:
+        if not use_dv:
+            resolved_evict_b = int(n) * int(k) * 2 >= (4 << 20)
+        else:
+            from ._tuning import bf16_prefill_default_evict_b
+
+            resolved_evict_b = bf16_prefill_default_evict_b(
+                n, k, prefill_tile=prefill_tile
+            )
+    else:
+        resolved_evict_b = bool(evict_b)
     return Bf16PrefillKernel(
         n,
         k,
@@ -730,7 +744,7 @@ def _kernel(
         num_stages=3 if int(t_k) == 64 else 2,
         m_warps=m_w,
         n_warps=n_w,
-        evict_b=(int(n) * int(k) * 2 >= evict_thresh),
+        evict_b=resolved_evict_b,
         k_chunk_flush=0 if use_dv else 16,
         direct_fp32_acc=use_dv,
         vec_epilogue=use_dv,
@@ -833,6 +847,7 @@ def compile_prefill(
     has_alpha: bool = False,
     prefill_tile=None,
     direct_vec: bool = True,
+    evict_b: bool | None = None,
 ):
     """Retain the native TMA prefill launcher without allocating CUDA operands."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -841,6 +856,17 @@ def compile_prefill(
     if prefill_tile is not None:
         prefill_tile = tuple(int(v) for v in prefill_tile)
     use_dv = bool(direct_vec)
+    if evict_b is None:
+        if not use_dv:
+            resolved_evict_b = int(n) * int(k) * 2 >= (4 << 20)
+        else:
+            from ._tuning import bf16_prefill_default_evict_b
+
+            resolved_evict_b = bf16_prefill_default_evict_b(
+                n, k, prefill_tile=prefill_tile, device=ordinal
+            )
+    else:
+        resolved_evict_b = bool(evict_b)
     with torch.cuda.device(ordinal), FakeTensorMode():
         device = torch.device("cuda", ordinal)
         x = torch.empty((max_rows, k), dtype=torch.bfloat16, device=device)
@@ -862,8 +888,14 @@ def compile_prefill(
         ) + (has_alpha,)
         if prefill_tile is None:
             tile_m = _select_tile_m(max_rows, n)
-            kernel = _kernel(n, k, has_alpha=has_alpha, tile_m=tile_m)
-            spec_key = (*key, ("tile_m", tile_m))
+            kernel = _kernel(
+                n,
+                k,
+                has_alpha=has_alpha,
+                tile_m=tile_m,
+                evict_b=resolved_evict_b,
+            )
+            spec_key = (*key, ("tile_m", tile_m), ("evict_b", resolved_evict_b))
         else:
             kernel = _kernel(
                 n,
@@ -871,8 +903,14 @@ def compile_prefill(
                 has_alpha=has_alpha,
                 prefill_tile=prefill_tile,
                 direct_vec=use_dv,
+                evict_b=resolved_evict_b,
             )
-            spec_key = (*key, ("prefill_tile", prefill_tile), ("direct_vec", use_dv))
+            spec_key = (
+                *key,
+                ("prefill_tile", prefill_tile),
+                ("direct_vec", use_dv),
+                ("evict_b", resolved_evict_b),
+            )
         entry = kernel.launch_alpha if has_alpha else kernel
         raw = b12x_compile(
             entry,
@@ -888,4 +926,5 @@ def compile_prefill(
                 raw, _prepared_args(x, weight, out, alpha=alpha, has_alpha=has_alpha)
             )
 
+    run.evict_b = resolved_evict_b
     return attach_programs(run, raw)

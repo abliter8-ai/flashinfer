@@ -55,8 +55,12 @@ from b12x._lib.compiler import (
     tensor_key,
 )
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     get_ptr_as_int64,
     ld_global_nc_f32,
+    ld_global_nc_l2_hint_v4_u32,
+    ld_global_nc_noalloc_evict_first_v8_b32,
     ld_global_nc_u32,
     ld_global_nc_v4_u32,
     u32_as_f32,
@@ -549,6 +553,7 @@ class TensorCoreVocabSummarySmallMKernel:
         use_probe: bool = False,
         use_gumbel: bool = False,
         write_logits: bool = False,
+        weight_aligned_32: bool = False,
     ):
         if k <= 0 or k % TC_K_MULTIPLE:
             raise ValueError(
@@ -575,6 +580,7 @@ class TensorCoreVocabSummarySmallMKernel:
         self.use_probe = bool(use_probe)
         self.use_gumbel = bool(use_gumbel)
         self.write_logits = bool(write_logits)
+        self.weight_aligned_32 = bool(weight_aligned_32)
 
     def _shared_storage_cls(self):
         class SharedStorage:
@@ -690,18 +696,32 @@ class TensorCoreVocabSummarySmallMKernel:
             for e in cutlass.range_constexpr(4):
                 acc[mt, e] = Float32(0.0)
 
+        # Each CTA streams disjoint weight rows once while all CTAs reuse x and
+        # Stage-2 reads the L2-resident tile summaries; mark weight loads evict-first.
+        use_v8_evict = cutlass.const_expr(self.chunk_k == 64 and self.weight_aligned_32)
+        if cutlass.const_expr(not use_v8_evict):
+            w_policy = create_l2_evict_first_policy()
+
         for step in cutlass.range_constexpr(self.chunks_per_warp):
             chunk = step * self.warps + warp
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                if cutlass.const_expr(use_v8_evict):
+                    wa = ld_global_nc_noalloc_evict_first_v8_b32(pa)
+                    wb = ld_global_nc_noalloc_evict_first_v8_b32(pb)
+                else:
+                    wa0, wa1, wa2, wa3 = ld_global_nc_l2_hint_v4_u32(pa, w_policy)
+                    wa4, wa5, wa6, wa7 = ld_global_nc_l2_hint_v4_u32(
+                        pa + Int64(16), w_policy
+                    )
+                    wb0, wb1, wb2, wb3 = ld_global_nc_l2_hint_v4_u32(pb, w_policy)
+                    wb4, wb5, wb6, wb7 = ld_global_nc_l2_hint_v4_u32(
+                        pb + Int64(16), w_policy
+                    )
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_stride * 2 + offset
@@ -727,8 +747,8 @@ class TensorCoreVocabSummarySmallMKernel:
                 offset = Int64(chunk * 64 + quad * 16)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                wa0, wa1, wa2, wa3 = ld_global_nc_l2_hint_v4_u32(pa, w_policy)
+                wb0, wb1, wb2, wb3 = ld_global_nc_l2_hint_v4_u32(pb, w_policy)
                 wa = (wa0, wa1, wa2, wa3)
                 wb = (wb0, wb1, wb2, wb3)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -1069,15 +1089,27 @@ class TensorCoreVocabSummaryLargeMKernel:
             for e in cutlass.range_constexpr(4):
                 acc[lmt, e] = Float32(0.0)
 
+        # Stream weights with L2::evict_first when a single M-block (grid_y == 1)
+        # owns each N-tile; keep L2 normal caching when multiple M-blocks share
+        # weights, and keep L1 caching so sibling M-warps in the CTA reuse weights.
+        _, grid_y, _ = cute.arch.grid_dim()
+        w_policy = create_l2_evict_first_policy()
+        if grid_y > Int32(1):
+            w_policy = create_l2_evict_normal_policy()
+
         for chunk in range(self.chunks):
             if cutlass.const_expr(self.chunk_k == 64):
                 offset = Int64(chunk * 128 + quad * 32)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
+                wa0, wa1, wa2, wa3 = ld_global_nc_l2_hint_v4_u32(pa, w_policy)
+                wa4, wa5, wa6, wa7 = ld_global_nc_l2_hint_v4_u32(
+                    pa + Int64(16), w_policy
+                )
+                wb0, wb1, wb2, wb3 = ld_global_nc_l2_hint_v4_u32(pb, w_policy)
+                wb4, wb5, wb6, wb7 = ld_global_nc_l2_hint_v4_u32(
+                    pb + Int64(16), w_policy
+                )
                 wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                 wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                 for lmt in cutlass.range_constexpr(self.mt_per_wm):
@@ -1106,8 +1138,8 @@ class TensorCoreVocabSummaryLargeMKernel:
                 offset = Int64(chunk * 64 + quad * 16)
                 pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
                 pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
+                wa0, wa1, wa2, wa3 = ld_global_nc_l2_hint_v4_u32(pa, w_policy)
+                wb0, wb1, wb2, wb3 = ld_global_nc_l2_hint_v4_u32(pb, w_policy)
                 wa = (wa0, wa1, wa2, wa3)
                 wb = (wb0, wb1, wb2, wb3)
                 for lmt in cutlass.range_constexpr(self.mt_per_wm):
@@ -1860,6 +1892,13 @@ class TmaVocabSummaryLargeMKernel:
                 pipeline.PipelineUserType.Producer,
                 self.num_stages,
             )
+            # Stream weight B tiles with L2::evict_first when a single M-tile
+            # (grid_m == 1) owns each N-tile; keep normal L2 caching when
+            # multiple M-tiles share weights, and keep activation A cached.
+            grid_m, _, _ = cute.arch.grid_dim()
+            b_policy = create_l2_evict_first_policy().to(Int64)
+            if grid_m > Int32(1):
+                b_policy = create_l2_evict_normal_policy().to(Int64)
             for k_tile in cutlass.range(self.k_tiles, unroll_full=False):
                 load_pipeline.producer_acquire(producer_state)
                 cute.arch.fence_view_async_shared()
@@ -1874,6 +1913,7 @@ class TmaVocabSummaryLargeMKernel:
                     tBgB[(None, n_tile, k_tile)],
                     tBsB[(None, producer_state.index)],
                     tma_bar_ptr=load_pipeline.producer_get_barrier(producer_state),
+                    cache_policy=b_policy,
                 )
                 load_pipeline.producer_commit(producer_state)
                 producer_state.advance()
@@ -2226,7 +2266,7 @@ def _compile_vocab_summary_stage1_tma(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_vocab_summary.tma_large_m", 4, key
+                "gemm.bf16_vocab_summary.tma_large_m", 5, key
             ),
         )
 
@@ -2418,9 +2458,15 @@ def _compile_vocab_summary_stage1(
     use_gumbel: bool,
     write_logits: bool,
     logits_dtype_name: str,
+    weight_aligned_32: bool = False,
 ):
     y_type = getattr(torch, logits_dtype_name)
     ct_y = Float32 if y_type == torch.float32 else BFloat16
+    use_weight_v8 = bool(
+        weight_aligned_32
+        and max_rows_bucket <= _SMALL_M_THRESHOLD
+        and tc_chunk_k(k) == 64
+    )
     if max_rows_bucket <= _SMALL_M_THRESHOLD:
         kernel = TensorCoreVocabSummarySmallMKernel(
             n,
@@ -2432,6 +2478,7 @@ def _compile_vocab_summary_stage1(
             use_probe=use_probe,
             use_gumbel=use_gumbel,
             write_logits=write_logits,
+            weight_aligned_32=use_weight_v8,
         )
         spec_name = "gemm.bf16_vocab_summary.tc_small_m"
     else:
@@ -2459,6 +2506,7 @@ def _compile_vocab_summary_stage1(
         bool(use_gumbel),
         bool(write_logits),
         logits_dtype_name,
+        use_weight_v8,
     )
     fake_bf16 = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_f32 = make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4)
@@ -2492,7 +2540,7 @@ def _compile_vocab_summary_stage1(
             Int64((n + 31) // 32),
             Int64(n),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key(spec_name, 1, key),
+            compile_spec=KernelCompileSpec.from_key(spec_name, 2, key),
         )
 
     def run(
@@ -3124,6 +3172,11 @@ def bf16_gemv_vocab_summary_stage1(
             use_gumbel,
             bool(write_logits),
             logits_dtype_name,
+            weight_aligned_32=bool(
+                bucket <= _SMALL_M_THRESHOLD
+                and tc_chunk_k(k) == 64
+                and weight.data_ptr() % 32 == 0
+            ),
         )
     launcher(
         x,

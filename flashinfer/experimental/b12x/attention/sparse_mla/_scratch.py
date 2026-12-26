@@ -59,6 +59,9 @@ class B12XSparseMLAScratchCaps:
     cache_record_bytes: int | None = None
     fp8_rope: bool | None = None
     latent_scale_per_token: bool = False
+    has_extra_cache: bool = False
+    max_extra_width: int = 0
+    extra_page_size: int = 64
     cache_traits: UnifiedMLATraits | None = field(
         default=None,
         init=False,
@@ -69,7 +72,7 @@ class B12XSparseMLAScratchCaps:
     max_batch: int | None = None
     max_kv_rows: int = 0
     max_page_table_width: int | None = None
-    max_chunks_per_row: int = 64
+    max_chunks_per_row: int | None = None
     max_q_chunks: int | None = None
     page_size: int = 64
     head_major_output: bool = False
@@ -103,11 +106,36 @@ class B12XSparseMLAScratchCaps:
                         "ModelType.GLM_NEXT requires head_dim=512 and "
                         f"v_head_dim=512; got {self.head_dim} and {self.v_head_dim}"
                     )
+        has_extra_cache = bool(self.has_extra_cache)
+        if isinstance(self.max_extra_width, bool):
+            raise TypeError("max_extra_width must be an integer")
+        max_extra_width = int(self.max_extra_width)
+        if has_extra_cache:
+            if max_extra_width <= 0:
+                raise ValueError(
+                    "max_extra_width must be positive when has_extra_cache=True, "
+                    f"got {max_extra_width}"
+                )
+        elif max_extra_width != 0:
+            raise ValueError(
+                "max_extra_width must be 0 when has_extra_cache=False, "
+                f"got {max_extra_width}"
+            )
+        if isinstance(self.extra_page_size, bool):
+            raise TypeError("extra_page_size must be an integer")
+        extra_page_size = int(self.extra_page_size)
+        if extra_page_size <= 0:
+            raise ValueError(f"extra_page_size must be positive, got {extra_page_size}")
         model_type, compute_mode, default_scale_format = infer_model_type(
             int(self.head_dim),
             self.kv_dtype,
             model_type=requested_model_type,
         )
+        if has_extra_cache and model_type != ModelType.GLM_NSA:
+            raise ValueError(
+                "sparse MLA dual-bank attention (has_extra_cache=True) requires "
+                f"ModelType.GLM_NSA; got model_type={model_type!r}"
+            )
         scale_format = (
             int(default_scale_format)
             if self.scale_format is None
@@ -119,6 +147,7 @@ class B12XSparseMLAScratchCaps:
             scale_format,
             fp8_rope=self.fp8_rope,
             latent_scale_per_token=bool(self.latent_scale_per_token),
+            has_extra_cache=has_extra_cache,
         )
         record_bytes = int(traits.kv_gmem_stride)
         if (
@@ -138,12 +167,15 @@ class B12XSparseMLAScratchCaps:
             "latent_scale_per_token",
             bool(traits.latent_scale_per_token),
         )
+        object.__setattr__(self, "has_extra_cache", has_extra_cache)
+        object.__setattr__(self, "max_extra_width", max_extra_width)
+        object.__setattr__(self, "extra_page_size", extra_page_size)
         object.__setattr__(self, "cache_traits", traits)
         max_batch = self.max_q_rows if self.max_batch is None else self.max_batch
         object.__setattr__(self, "max_batch", max(int(max_batch), 1))
         object.__setattr__(self, "max_kv_rows", max(int(self.max_kv_rows), 0))
         max_page_table_width = (
-            self.max_width
+            self.max_width + max_extra_width
             if self.max_page_table_width is None
             else self.max_page_table_width
         )
@@ -152,10 +184,21 @@ class B12XSparseMLAScratchCaps:
             "max_page_table_width",
             max(int(max_page_table_width), 1),
         )
+        bi = int(traits.bi)
+        if self.max_chunks_per_row is None:
+            if has_extra_cache:
+                combined_chunks = (self.max_width + bi - 1) // bi + (
+                    max_extra_width + bi - 1
+                ) // bi
+                resolved_max_chunks = max(64, combined_chunks)
+            else:
+                resolved_max_chunks = 64
+        else:
+            resolved_max_chunks = max(int(self.max_chunks_per_row), 1)
         object.__setattr__(
             self,
             "max_chunks_per_row",
-            max(int(self.max_chunks_per_row), 1),
+            resolved_max_chunks,
         )
         if self.max_q_chunks is not None:
             object.__setattr__(self, "max_q_chunks", max(int(self.max_q_chunks), 1))
@@ -213,6 +256,9 @@ class B12XSparseMLAScratch:
     cache_record_bytes: int | None = None
     fp8_rope: bool = False
     latent_scale_per_token: bool = False
+    has_extra_cache: bool = False
+    extra_topk: int = 0
+    extra_page_size: int = 64
     cache_traits: UnifiedMLATraits | None = None
 
     def set_split_chunk_config(self, *, kv_chunk_size: int, num_chunks: int) -> None:
@@ -239,6 +285,9 @@ class B12XSparseMLAScratch:
         cache_seqlens_int32: torch.Tensor,
         nsa_cache_seqlens_int32: torch.Tensor,
         kv_cache: torch.Tensor | None = None,
+        extra_kv_cache: torch.Tensor | None = None,
+        extra_selected_indices: torch.Tensor | None = None,
+        extra_selected_lengths: torch.Tensor | None = None,
     ) -> "B12XSparseMLABinding":
         return build_sparse_mla_binding(
             scratch=self,
@@ -247,6 +296,9 @@ class B12XSparseMLAScratch:
             cache_seqlens_int32=cache_seqlens_int32,
             nsa_cache_seqlens_int32=nsa_cache_seqlens_int32,
             kv_cache=kv_cache,
+            extra_kv_cache=extra_kv_cache,
+            extra_selected_indices=extra_selected_indices,
+            extra_selected_lengths=extra_selected_lengths,
         )
 
 
@@ -264,6 +316,9 @@ class B12XSparseMLABinding:
     latent_scale_per_token: bool | None = None
     cache_traits: UnifiedMLATraits | None = None
     kv_cache: torch.Tensor | None = None
+    extra_kv_cache: torch.Tensor | None = None
+    extra_selected_indices: torch.Tensor | None = None
+    extra_selected_lengths: torch.Tensor | None = None
 
 
 def _validate_device(
@@ -366,6 +421,76 @@ def _validate_i32_vector(
     return tensor
 
 
+def _validate_kv_cache(
+    kv_cache: torch.Tensor,
+    *,
+    scratch: object,
+    name: str,
+    expected_page_size: int,
+) -> torch.Tensor:
+    if kv_cache.ndim != 3:
+        raise ValueError(f"{name} must be rank-3, got {tuple(kv_cache.shape)}")
+    _validate_device(kv_cache, scratch=scratch, name=name)
+    if kv_cache.dtype != scratch.kv_dtype:
+        raise TypeError(
+            f"{name} must have dtype {scratch.kv_dtype}, got {kv_cache.dtype}"
+        )
+    if int(kv_cache.shape[-1]) != int(scratch.cache_record_bytes):
+        raise ValueError(
+            f"{name} record width does not match the sparse MLA plan: "
+            f"got {int(kv_cache.shape[-1])}, expected "
+            f"{int(scratch.cache_record_bytes)}"
+        )
+    # Contiguous caches are flat record storage; their first two dimensions may
+    # be reshaped without changing the address contract. A strided cache encodes
+    # physical page boundaries and must match the planned page size.
+    if not kv_cache.is_contiguous() and int(kv_cache.shape[1]) != int(
+        expected_page_size
+    ):
+        raise ValueError(
+            f"{name} page size does not match the sparse MLA plan: "
+            f"got {int(kv_cache.shape[1])}, expected {int(expected_page_size)}"
+        )
+    return kv_cache
+
+
+def _validate_extra_selected_indices(
+    extra_selected_indices: torch.Tensor,
+    *,
+    scratch: object,
+    rows: int,
+) -> torch.Tensor:
+    if extra_selected_indices.ndim != 2:
+        raise ValueError(
+            "extra_selected_indices must be rank-2, got "
+            f"{tuple(extra_selected_indices.shape)}"
+        )
+    if extra_selected_indices.dtype != torch.int32:
+        raise TypeError(
+            "extra_selected_indices must have dtype torch.int32, got "
+            f"{extra_selected_indices.dtype}"
+        )
+    if not extra_selected_indices.is_contiguous():
+        raise ValueError("extra_selected_indices must be contiguous")
+    _validate_device(
+        extra_selected_indices, scratch=scratch, name="extra_selected_indices"
+    )
+    if int(extra_selected_indices.shape[0]) != int(rows):
+        raise ValueError(
+            f"extra_selected_indices rows {int(extra_selected_indices.shape[0])} "
+            f"do not match q rows {rows}"
+        )
+    extra_width = int(extra_selected_indices.shape[1])
+    planned_extra_width = int(getattr(scratch, "extra_topk", 0))
+    if extra_width != planned_extra_width:
+        raise ValueError(
+            "dual-bank sparse MLA extra_selected_indices width must match the "
+            f"planned extra width {planned_extra_width}, got {extra_width}; "
+            "carry the live valid count in extra_selected_lengths"
+        )
+    return extra_selected_indices
+
+
 def build_sparse_mla_binding(
     *,
     scratch: object,
@@ -374,6 +499,9 @@ def build_sparse_mla_binding(
     cache_seqlens_int32: torch.Tensor,
     nsa_cache_seqlens_int32: torch.Tensor,
     kv_cache: torch.Tensor | None = None,
+    extra_kv_cache: torch.Tensor | None = None,
+    extra_selected_indices: torch.Tensor | None = None,
+    extra_selected_lengths: torch.Tensor | None = None,
 ) -> B12XSparseMLABinding:
     q = _validate_q(q, scratch=scratch)
     rows = int(q.shape[0])
@@ -395,29 +523,42 @@ def build_sparse_mla_binding(
         rows=rows,
     )
     if kv_cache is not None:
-        if kv_cache.ndim != 3:
-            raise ValueError(f"kv_cache must be rank-3, got {tuple(kv_cache.shape)}")
-        _validate_device(kv_cache, scratch=scratch, name="kv_cache")
-        if kv_cache.dtype != scratch.kv_dtype:
-            raise TypeError(
-                f"kv_cache must have dtype {scratch.kv_dtype}, got {kv_cache.dtype}"
-            )
-        if int(kv_cache.shape[-1]) != int(scratch.cache_record_bytes):
+        kv_cache = _validate_kv_cache(
+            kv_cache,
+            scratch=scratch,
+            name="kv_cache",
+            expected_page_size=int(scratch.page_size),
+        )
+    has_extra = bool(getattr(scratch, "has_extra_cache", False))
+    extra_args = (extra_kv_cache, extra_selected_indices, extra_selected_lengths)
+    if has_extra:
+        if any(arg is None for arg in extra_args):
             raise ValueError(
-                "kv_cache record width does not match the sparse MLA plan: "
-                f"got {int(kv_cache.shape[-1])}, expected "
-                f"{int(scratch.cache_record_bytes)}"
+                "dual-bank sparse MLA binding requires extra_kv_cache, "
+                "extra_selected_indices, and extra_selected_lengths"
             )
-        # Contiguous caches are flat record storage; their first two dimensions
-        # may be reshaped without changing the address contract. A strided cache
-        # encodes physical page boundaries and must match the planned page size.
-        if not kv_cache.is_contiguous() and int(kv_cache.shape[1]) != int(
-            scratch.page_size
-        ):
-            raise ValueError(
-                "kv_cache page size does not match the sparse MLA plan: "
-                f"got {int(kv_cache.shape[1])}, expected {int(scratch.page_size)}"
-            )
+        extra_kv_cache = _validate_kv_cache(
+            extra_kv_cache,
+            scratch=scratch,
+            name="extra_kv_cache",
+            expected_page_size=int(getattr(scratch, "extra_page_size", 64)),
+        )
+        extra_selected_indices = _validate_extra_selected_indices(
+            extra_selected_indices,
+            scratch=scratch,
+            rows=rows,
+        )
+        extra_selected_lengths = _validate_i32_vector(
+            extra_selected_lengths,
+            scratch=scratch,
+            name="extra_selected_lengths",
+            rows=rows,
+        )
+    elif any(arg is not None for arg in extra_args):
+        raise ValueError(
+            "extra_kv_cache, extra_selected_indices, and extra_selected_lengths "
+            "require a dual-bank sparse MLA plan (has_extra_cache=True)"
+        )
     return B12XSparseMLABinding(
         scratch=scratch,
         q=q,
@@ -431,6 +572,9 @@ def build_sparse_mla_binding(
         latent_scale_per_token=getattr(scratch, "latent_scale_per_token", None),
         cache_traits=getattr(scratch, "cache_traits", None),
         kv_cache=kv_cache,
+        extra_kv_cache=extra_kv_cache,
+        extra_selected_indices=extra_selected_indices,
+        extra_selected_lengths=extra_selected_lengths,
     )
 
 
@@ -615,6 +759,9 @@ def _materialize_sparse_mla_scratch(
         cache_record_bytes=caps.cache_record_bytes,
         fp8_rope=bool(caps.fp8_rope),
         latent_scale_per_token=bool(caps.latent_scale_per_token),
+        has_extra_cache=bool(caps.has_extra_cache),
+        extra_topk=int(caps.max_extra_width),
+        extra_page_size=int(caps.extra_page_size),
         cache_traits=caps.cache_traits,
         topk=caps.max_width,
         max_total_q=caps.max_q_rows,
@@ -656,6 +803,9 @@ class B12XSparseMLAScratchPlan:
         cache_seqlens_int32: torch.Tensor,
         nsa_cache_seqlens_int32: torch.Tensor,
         kv_cache: torch.Tensor | None = None,
+        extra_kv_cache: torch.Tensor | None = None,
+        extra_selected_indices: torch.Tensor | None = None,
+        extra_selected_lengths: torch.Tensor | None = None,
     ) -> B12XSparseMLABinding:
         scratch_storage = scratch_tensor(
             scratch,
@@ -674,6 +824,9 @@ class B12XSparseMLAScratchPlan:
             cache_seqlens_int32=cache_seqlens_int32,
             nsa_cache_seqlens_int32=nsa_cache_seqlens_int32,
             kv_cache=kv_cache,
+            extra_kv_cache=extra_kv_cache,
+            extra_selected_indices=extra_selected_indices,
+            extra_selected_lengths=extra_selected_lengths,
         )
 
 

@@ -26,7 +26,7 @@ from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_u32
 from b12x._lib.runtime_control import (
     raise_if_kernel_resolution_frozen,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 
 _THREADS = 256
@@ -420,7 +420,7 @@ def _get_compiled_wo_quant(
         total_tasks = m * (total_k // 32 // groups_per_warp_tile)
         warps_per_cta = _THREADS // 32
         natural_grid = max(1, (total_tasks + warps_per_cta - 1) // warps_per_cta)
-        sm_count = torch.cuda.get_device_properties(source.device).multi_processor_count
+        sm_count = int(get_active_sm_count(source.device))
         grid_x = min(natural_grid, sm_count * _GRID_CTAS_PER_SM)
         raw(
             make_ptr(

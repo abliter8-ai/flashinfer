@@ -20,7 +20,7 @@ from b12x.attention.compressed_sparse_mla._tuning import (
     SparseMlaConfig,
     TUNING,
     _single_pass,
-    _sm121_decode_single_pass_supported,
+    _decode_single_pass_supported,
     contract_for_query,
 )
 from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
@@ -165,8 +165,10 @@ def test_sm121_autotuner_races_both_single_pass_and_split_decode(
         indexed_width=512,
         cache_format=cache_format,
     )
-    assert _sm121_decode_single_pass_supported(query, SM121) is True
-    assert _sm121_decode_single_pass_supported(query, SM120) is False
+    assert _decode_single_pass_supported(query, SM121) is True
+    assert _decode_single_pass_supported(query, SM120) is True
+    assert _decode_single_pass_supported(query, SM103) is False
+    assert _decode_single_pass_supported(query, None) is False
 
     contract = contract_for_query(query)
     previous = set()
@@ -184,9 +186,10 @@ def test_sm121_autotuner_races_both_single_pass_and_split_decode(
             assert {cfg.single_pass for cfg in configs} == {False, True}
         previous = configs
 
-    # Non-SM121 remains strictly split-only on decode and rejects single_pass=True.
+    # SM120 races single_pass in (False, True) while preserving split decode default.
     sm120_configs = {cfg for _, cfg in contract.choices(query, SM120)}
-    assert {cfg.single_pass for cfg in sm120_configs} == {False}
+    assert {cfg.single_pass for cfg in sm120_configs} == {False, True}
+    assert contract.default_config(query, SM120).single_pass is False
     sp_cfg = SparseMlaConfig(
         max_chunks_per_row=1,
         split_chunk_size=1,
@@ -195,8 +198,12 @@ def test_sm121_autotuner_races_both_single_pass_and_split_decode(
         v41_heads_per_block=16,
     )
     assert contract.configure(query, device=SM121, override=sp_cfg).pinned == sp_cfg
+    assert contract.configure(query, device=SM120, override=sp_cfg).pinned == sp_cfg
+    # Non-SM120+ devices (SM103) and device=None remain split-only and reject single_pass=True.
+    sm103_configs = {cfg for _, cfg in contract.choices(query, SM103)}
+    assert {cfg.single_pass for cfg in sm103_configs} == {False}
     with pytest.raises(ValueError, match="does not match the declared query"):
-        contract.validate_config(query, sp_cfg, SM120)
+        contract.validate_config(query, sp_cfg, SM103)
     with pytest.raises(ValueError, match="does not match the declared query"):
         contract.validate_config(query, sp_cfg, None)
 
@@ -237,7 +244,7 @@ def test_dsv4_rejects_glm_only_swa_widths_for_sm121_single_pass(swa_width: int) 
         indexed_width=512,
         cache_format="deepseek_v4",
     )
-    assert _sm121_decode_single_pass_supported(query, SM121) is False
+    assert _decode_single_pass_supported(query, SM121) is False
     assert _single_pass(query, SM121) is False
     assert TUNING.default_config(query, SM121).single_pass is False
     assert {cfg.single_pass for _, cfg in TUNING.choices(query, SM121)} == {False}
@@ -298,6 +305,18 @@ def test_compile_compressed_sparse_mla_resolves_device_for_bf16_single_pass(
         device_mod,
         "detect_device",
         lambda _dev=None: SimpleNamespace(identity=SM120),
+    )
+    programs_sm120 = prep_mod.compile_compressed_sparse_mla.__wrapped__(
+        TUNING.encode_query(query),
+        TUNING.encode_config(sp_cfg),
+        0,
+    )
+    assert programs_sm120.launch is fake_launch
+
+    monkeypatch.setattr(
+        device_mod,
+        "detect_device",
+        lambda _dev=None: SimpleNamespace(identity=SM103),
     )
     with pytest.raises(ValueError, match="does not match the declared query"):
         prep_mod.compile_compressed_sparse_mla.__wrapped__(
@@ -587,7 +606,7 @@ def test_sm121_single_pass_q_angles_precision_compatibility() -> None:
             ),
             q_angles_present=True,
         )
-        assert _sm121_decode_single_pass_supported(q, SM121) is False
+        assert _decode_single_pass_supported(q, SM121) is False
         assert _single_pass(q, SM121) is False
         cfg = TUNING.default_config(q, SM121)
         assert cfg.single_pass is False
@@ -619,7 +638,7 @@ def test_sm121_single_pass_q_angles_precision_compatibility() -> None:
             ),
             q_angles_present=True,
         )
-        assert _sm121_decode_single_pass_supported(q_dual_fp8, SM121) is False
+        assert _decode_single_pass_supported(q_dual_fp8, SM121) is False
         assert TUNING.default_config(q_dual_fp8, SM121).single_pass is False
 
     # DSV4 BF16 single-pass widths (128 SWA-only; 128/512 dual-cache) still allow single-pass.
@@ -634,7 +653,7 @@ def test_sm121_single_pass_q_angles_precision_compatibility() -> None:
             ),
             q_angles_present=True,
         )
-        assert _sm121_decode_single_pass_supported(q_bf16, SM121) is True
+        assert _decode_single_pass_supported(q_bf16, SM121) is True
         cfg_bf16 = TUNING.default_config(q_bf16, SM121)
         assert cfg_bf16.single_pass is True
         TUNING.validate_config(q_bf16, cfg_bf16, SM121)

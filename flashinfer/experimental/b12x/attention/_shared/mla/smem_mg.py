@@ -110,11 +110,11 @@ class SmemLayoutMG:
 def make_smem_layout_mg(
     traits: UnifiedMLATraits, mg_n_hg: int = _MG_N_HG
 ) -> SmemLayoutMG:
-    # DSV4 (has_extra_cache) staged the 448B NoPE only (rope from global, UE8M0
-    # footer in kv_sc). GLM (ARBITRARY_FP32, no extra cache) stages the 528B
-    # NoPE+inline-fp32-scales row (scales inline, NO footer) PLUS a kv_rope buffer
-    # (GLM has no global-rope path in MG). Both share the rest of the MG layout.
-    is_glm = not traits.has_extra_cache or traits.d_rope == 0
+    # DSV4 (UE8M0 footer) stages the 448B NoPE payload with a separate 8B/token
+    # kv_sc footer buffer and dedicated FP8 q_rope region. Inline-scale and
+    # NVFP4 layouts (GLM_NSA, GLM_NEXT, DSV41) carry scales inside the KV row
+    # (or per-token/FP8-internal sidecars) and alias Q-RoPE onto W_FP8.
+    is_glm = not traits.has_ue8m0_footer
     if mg_n_hg not in (1, 2):
         raise ValueError(
             f"MG prefill layout supports mg_n_hg in {{1, 2}}, got {mg_n_hg}"
@@ -397,7 +397,7 @@ def get_prefill_mg_shared_storage_cls(
     class SharedStorageMG:
         pass
 
-    is_glm = not traits.has_extra_cache or traits.d_rope == 0
+    is_glm = not traits.has_ue8m0_footer
 
     # Tail (kv_fp8 .. w_fp8) is identical across DSV4 compute modes. DSV4
     # stages a separate UE8M0 footer ``kv_sc`` (rope from global/L2). GLM has NO
@@ -635,8 +635,16 @@ def _run_module_asserts() -> None:
     glm = make_unified_traits(
         ModelType.GLM_NSA, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32
     )
+    glm_dual = make_unified_traits(
+        ModelType.GLM_NSA,
+        ComputeMode.FP8,
+        ScaleFormat.ARBITRARY_FP32,
+        has_extra_cache=True,
+    )
     for nhg in (1, 2):
         gl = make_smem_layout_mg(glm, mg_n_hg=nhg)
+        gl_dual = make_smem_layout_mg(glm_dual, mg_n_hg=nhg)
+        assert gl_dual == gl
         assert not gl.bf16_qk
         assert gl.heads_per_cta == nhg * 16
         assert gl.kv_smem_stride == 528
@@ -649,6 +657,7 @@ def _run_module_asserts() -> None:
             f"{SM120_SMEM_CARVEOUT_BYTES}B (mg_n_hg={nhg})"
         )
         get_prefill_mg_shared_storage_cls(glm, mg_n_hg=nhg)
+        get_prefill_mg_shared_storage_cls(glm_dual, mg_n_hg=nhg)
 
     glm_next = make_unified_traits(
         ModelType.GLM_NEXT, ComputeMode.FP8, ScaleFormat.ARBITRARY_FP32

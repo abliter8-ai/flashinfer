@@ -13,6 +13,8 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec
@@ -48,6 +50,43 @@ def _pointer(tensor, dtype):
 
 def _fake(dtype):
     return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=dtype.width // 8)
+
+
+@dsl_user_op
+def _ld_global_cs_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Coherent 32-bit FP32 streaming global load (ld.global.cs.f32)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_cs_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
+    """Coherent 32-bit FP32 streaming global store (st.global.cs.f32)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class _RecurrentPrefill:
@@ -145,11 +184,15 @@ class _RecurrentPrefill:
         key_lane: Int32,
     ):
         if not self._is_null(slot):
-            base = slot * state_stride + head.to(Int64) * Int64(128 * 128)
-            base += row.to(Int64) * Int64(128)
+            base = (
+                slot * state_stride
+                + head.to(Int64) * Int64(128 * 128)
+                + row.to(Int64) * Int64(128)
+                + key_lane.to(Int64)
+            )
+            lane_addr = Int64(pool.toint()) + base * Int64(4)
             for item in cutlass.range_constexpr(16):
-                column = key_lane + Int32(item * 8)
-                pool[base + column.to(Int64)] = state[item]
+                _st_global_cs_f32(lane_addr + Int64(item * 32), state[item])
 
     @cute.kernel
     def kernel(
@@ -223,13 +266,17 @@ class _RecurrentPrefill:
             start, end = Int32(cu[seq]), Int32(cu[seq + Int32(1)])
             source = Int64(initial[seq])
             state = cute.make_rmem_tensor((16,), Float32)
-            source_base = source * state_stride + head.to(Int64) * Int64(128 * 128)
-            source_base += row.to(Int64) * Int64(128)
+            source_base = (
+                source * state_stride
+                + head.to(Int64) * Int64(128 * 128)
+                + row.to(Int64) * Int64(128)
+                + key_lane.to(Int64)
+            )
+            source_lane_addr = Int64(state_pool.toint()) + source_base * Int64(4)
             for item in cutlass.range_constexpr(16):
                 state[item] = Float32(0)
                 if not self._is_null(source):
-                    column = key_lane + Int32(item * 8)
-                    state[item] = Float32(state_pool[source_base + column.to(Int64)])
+                    state[item] = _ld_global_cs_f32(source_lane_addr + Int64(item * 32))
             rate, bias = Float32(0), Float32(0)
             if thread == Int32(0):
                 rate = cute.math.exp(Float32(A_log[head]), fastmath=False)
@@ -375,7 +422,7 @@ def compile_binding(binding):
         Float32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_prefill.recurrent_fp32", 1, key[:-1]
+            "sequence.gdn_prefill.recurrent_fp32", 2, key[:-1]
         ),
     )
 

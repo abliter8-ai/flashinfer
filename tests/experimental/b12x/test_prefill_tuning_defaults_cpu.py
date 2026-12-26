@@ -176,9 +176,9 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     assert _fused_tf32.mhc_default_res_cs_store(t2048_bytes, is_decode=False) is False
     assert _fused_tf32.mhc_default_res_cs_store(t3072_bytes, is_decode=False) is True
     assert _fused_tf32.mhc_default_res_cs_store(t1024_bytes, is_decode=True) is True
-    # SM121 preserves prior non-uniform k_splits legality (only ks=15 at total_steps=160).
+    # Non-uniform k_splits (g_steps=4) legality is uniform across SM120 and SM121.
     assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM120) is True
-    assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM121) is False
+    assert _tuning._fused_k_splits_legal(160, 11, 64, device=SM121) is True
     assert _tuning._fused_k_splits_legal(160, 15, 64, device=SM121) is True
     # Unknown SM count does not synthesize 188-SM-specific wave splits.
     assert (
@@ -253,9 +253,11 @@ def test_mhc_wave_ksplits_cs_threshold_and_t1024_knob() -> None:
     assert _tuning._fused_res_cs_store_candidates(q1024, SM120) == (0, 1)
     assert _tuning._fused_res_cs_store_candidates(q1536, SM120) == (0, 1)
     assert _tuning._fused_res_cs_store_candidates(q3072, SM120) == (-1,)
-    # SM121 preserves auto (-1) fused_res_cs_store.
-    assert _tuning._fused_res_cs_store_candidates(q1024, SM121) == (-1,)
-    assert _tuning._fused_res_cs_store_candidates(q1536, SM121) == (-1,)
+    # SM121 races (-1, 0) inside the [12 MiB, 96 MiB] L2 crossover band
+    # (T=1024 -> 40 MiB, T=1536 -> 60 MiB) and stays auto (-1) outside (T=3072 -> 120 MiB).
+    assert _tuning._fused_res_cs_store_candidates(q1024, SM121) == (-1, 0)
+    assert _tuning._fused_res_cs_store_candidates(q1536, SM121) == (-1, 0)
+    assert _tuning._fused_res_cs_store_candidates(q3072, SM121) == (-1,)
 
     # Efficiency predicate locks fused_tile_m=64 in default effort and lifts in audit.
     default_cfgs = {c for _, c in _tuning.TUNING.choices(q1024, SM120)}
@@ -311,8 +313,8 @@ def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
 
     # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
     # default membership and off <= default <= audit while pruning dominated configs.
-    assert DENSE_TUNING.candidate_contract_version == 53
-    assert BS_TUNING.candidate_contract_version == 85
+    assert DENSE_TUNING.candidate_contract_version == 55
+    assert BS_TUNING.candidate_contract_version == 89
     dq = DenseGemmQuery(
         recipe="mxfp8",
         entry_point="gemm.mm",
@@ -750,9 +752,12 @@ def test_blockscaled_sm120_decode_tuning_and_sm121_invariance() -> None:
                 for c in choices
             )
 
-    # 2. Short-K wide SM120 decode (M <= 16, K <= 1536, N >= 3072): exclude TMA A16 so
-    #    tc_gemv wins autotune and fuses Q-RoPE; narrow N < 3072 retains TMA A16.
+    # 2. Short-K wide SM120 decode (M <= 16, 1024 <= K <= 1536, N >= 3072,
+    #    identity input): exclude TMA A16 so tc_gemv wins autotune and fuses
+    #    Q-RoPE; narrow N < 3072, K < 1024 (e.g. TP=4 shared.down K=576/640,
+    #    N=5120), and SwiGLU-input projections retain TMA A16.
     for m, k, n in (
+        (1, 1024, 4096),
         (1, 1536, 3072),
         (1, 1536, 4096),
         (8, 1280, 12288),
@@ -778,10 +783,26 @@ def test_blockscaled_sm120_decode_tuning_and_sm121_invariance() -> None:
             c.mode == "a16" and c.a16_backend == "tc_gemv" for c in choices_sm120
         )
 
-        # SM121 stays strictly invariant (still admits TMA A16 K256 candidates).
+        # On SM121, 1024 <= N < 16384 with K >= 1280 prunes TMA A16 at default
+        # effort in favor of cold-L2 tc_gemv, while K < 1280, N >= 16384 (for
+        # M > 8), and audit effort still admit TMA A16 K256 candidates.
         choices_sm121 = {c for _, c in BS_TUNING.choices(q_short, SM121)}
         assert BS_TUNING.default_config(q_short, SM121) in choices_sm121
-        assert any(c.mode == "a16" and c.a16_backend == "auto" for c in choices_sm121)
+        if n >= 16384 or k < 1280:
+            assert any(
+                c.mode == "a16" and c.a16_backend == "auto" for c in choices_sm121
+            )
+        else:
+            assert all(
+                not (c.mode == "a16" and c.a16_backend == "auto") for c in choices_sm121
+            )
+            audit_sm121 = {
+                c
+                for _, c in BS_TUNING.choices(
+                    replace(q_short, autotune_effort="audit"), SM121
+                )
+            }
+            assert any(c.mode == "a16" and c.a16_backend == "auto" for c in audit_sm121)
 
     # Narrow non-Q-RoPE short-K shape (N=2048 < 3072) retains TMA A16 on SM120 as well.
     q_narrow = BlockscaledQuery(
@@ -797,3 +818,143 @@ def test_blockscaled_sm120_decode_tuning_and_sm121_invariance() -> None:
     )
     choices_narrow = {c for _, c in BS_TUNING.choices(q_narrow, SM120)}
     assert any(c.mode == "a16" and c.a16_backend == "auto" for c in choices_narrow)
+
+    # Very-short-K non-Q-RoPE decode shape (TP=4 shared.down K=576/576 and
+    # K=576/640, N=5120) and boundary K=896 (< 1024) retain TMA A16
+    # DenseGemmKernel on SM120, with SM121 and SM103 invariant.
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "Synthetic SM103")
+    for m in (1, 6, 8):
+        for in_k, padded_k in ((576, 576), (576, 640), (896, 896)):
+            q_shared_down = BlockscaledQuery(
+                recipe="mxfp8",
+                num_tokens=m,
+                out_features=5120,
+                in_features=in_k,
+                padded_in_features=padded_k,
+                activation_mode="auto",
+                expected_m=m,
+                workspace_form="provided",
+                autotune_effort="default",
+            )
+            for dev in (SM120, SM121):
+                choices_sd = {c for _, c in BS_TUNING.choices(q_shared_down, dev)}
+                assert BS_TUNING.default_config(q_shared_down, dev) in choices_sd
+                assert any(
+                    c.mode == "a16"
+                    and c.a16_backend == "auto"
+                    and c.tile_m == 16
+                    and c.tile_n == 32
+                    and c.tile_k == 256
+                    for c in choices_sd
+                )
+            if padded_k % 128 == 0:
+                choices_sm103 = {c for _, c in BS_TUNING.choices(q_shared_down, sm103)}
+                assert BS_TUNING.default_config(q_shared_down, sm103) in choices_sm103
+                assert all(c.mode == "quantized" for c in choices_sm103)
+
+    # SwiGLU-input down-projection (source_activation="swiglu_bf16") at
+    # K=1152/1280 N=5120 retains TMA A16 on SM120, with SM121 and SM103 invariant.
+    q_swiglu_down = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        out_features=5120,
+        in_features=1152,
+        padded_in_features=1280,
+        source_activation="swiglu_bf16",
+        activation_mode="auto",
+        expected_m=8,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    for dev in (SM120, SM121):
+        choices_sw = {c for _, c in BS_TUNING.choices(q_swiglu_down, dev)}
+        assert BS_TUNING.default_config(q_swiglu_down, dev) in choices_sw
+        assert any(c.mode == "a16" and c.a16_backend == "auto" for c in choices_sw)
+    choices_sw_sm103 = {c for _, c in BS_TUNING.choices(q_swiglu_down, sm103)}
+    assert BS_TUNING.default_config(q_swiglu_down, sm103) in choices_sw_sm103
+    assert all(c.mode == "quantized" for c in choices_sw_sm103)
+
+
+def test_sm121_blockscaled_nvfp4_and_dsmem_compact_search_predicates() -> None:
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING as BS_TUNING
+
+    # SM121 NVFP4 automatic-A16 (1024 <= N < 24576, K >= 1024) prunes non-TC-GEMV
+    # modes and chunk_k-halving mma_warps=8 candidates at default effort while
+    # keeping them reachable at audit effort.
+    q_nv = BlockscaledQuery(
+        recipe="nvfp4",
+        num_tokens=8,
+        out_features=4096,
+        in_features=1024,
+        padded_in_features=1024,
+        activation_mode="auto",
+        activation_scale_available=True,
+        expected_m=8,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    nv_def = {c for _, c in BS_TUNING.choices(q_nv, SM121)}
+    nv_aud = {
+        c for _, c in BS_TUNING.choices(replace(q_nv, autotune_effort="audit"), SM121)
+    }
+    assert BS_TUNING.default_config(q_nv, SM121) in nv_def
+    assert nv_def <= nv_aud
+    assert all(c.mode == "a16" and c.a16_backend == "tc_gemv" for c in nv_def)
+    assert all(
+        not (c.mma_warps == 8 and c.tile_n in (16, 32) and c.split_k == 1)
+        for c in nv_def
+    )
+    assert any(c.mode == "quantized" for c in nv_aud)
+
+    # SM121 MXFP8 M=32 shapes whose default selects TC-GEMV (including
+    # N=3072, K=6144) prune non-TC-GEMV candidates at default effort while
+    # keeping quantized candidates reachable at audit effort.
+    q_m32 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=32,
+        out_features=3072,
+        in_features=6144,
+        padded_in_features=6144,
+        activation_mode="auto",
+        expected_m=32,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    m32_def = {c for _, c in BS_TUNING.choices(q_m32, SM121)}
+    m32_aud = {
+        c for _, c in BS_TUNING.choices(replace(q_m32, autotune_effort="audit"), SM121)
+    }
+    assert BS_TUNING.default_config(q_m32, SM121) in m32_def
+    assert m32_def <= m32_aud
+    assert all(c.mode == "a16" and c.a16_backend == "tc_gemv" for c in m32_def)
+    assert any(c.mode == "quantized" for c in m32_aud)
+
+    # SM121 MXFP8 M<=16, 4096<=N<8192, K=2048 keeps only automatic tc_gemv_dsmem=None
+    # at default effort (avoiding duplicate explicit True and dropping non-DSMEM False),
+    # while audit effort keeps both False and True reachable.
+    q_sh2 = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        out_features=5120,
+        in_features=2048,
+        padded_in_features=2048,
+        activation_mode="auto",
+        expected_m=8,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    sh2_def = {c for _, c in BS_TUNING.choices(q_sh2, SM121)}
+    sh2_aud = {
+        c for _, c in BS_TUNING.choices(replace(q_sh2, autotune_effort="audit"), SM121)
+    }
+    assert BS_TUNING.default_config(q_sh2, SM121) in sh2_def
+    assert sh2_def <= sh2_aud
+    assert all(c.tc_gemv_dsmem is None for c in sh2_def if c.a16_backend == "tc_gemv")
+    assert any(
+        c.a16_backend == "tc_gemv" and c.split_k == 2 and c.tc_gemv_dsmem is False
+        for c in sh2_aud
+    )
+    assert any(
+        c.a16_backend == "tc_gemv" and c.split_k == 2 and c.tc_gemv_dsmem is True
+        for c in sh2_aud
+    )

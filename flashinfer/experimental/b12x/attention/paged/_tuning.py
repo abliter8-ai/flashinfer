@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from b12x.preparation._efficiency import (
@@ -86,6 +87,7 @@ class GqaQuery:
     force_split_kv: bool | None
     abi: FrozenMapping
     controls: FrozenMapping
+    use_cuda_graph: bool = True
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     @property
@@ -113,6 +115,7 @@ class GqaQuery:
             "force_split_kv": self.force_split_kv,
             "abi": self.abi,
             "controls": self.controls,
+            "use_cuda_graph": self.use_cuda_graph,
             "autotune_effort": self.autotune_effort,
         }
 
@@ -129,6 +132,8 @@ class GqaConfig:
     max_effective_kv_pages: int
     worst_page_count: int
     base_chunk_pages_runs: tuple[tuple[int, int], ...]
+    extend_bf16_wide_tile: bool | None = None
+    extend_fp8_pv_repack: bool | None = None
 
     @classmethod
     def from_capacity(cls, capacity: object) -> "GqaConfig":
@@ -154,7 +159,7 @@ class GqaConfig:
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "GqaConfig":
-        fields = {
+        required_fields = {
             "graph_ctas_per_sm",
             "cta_tile_q",
             "query_tiles_per_request",
@@ -166,7 +171,14 @@ class GqaConfig:
             "worst_page_count",
             "base_chunk_pages_runs",
         }
-        if set(payload) != fields:
+        optional_bool_fields = {
+            "extend_bf16_wide_tile",
+            "extend_fp8_pv_repack",
+        }
+        payload_keys = set(payload)
+        if not (
+            required_fields <= payload_keys <= (required_fields | optional_bool_fields)
+        ):
             raise ValueError("paged GQA config fields do not match schema")
         raw_runs = payload["base_chunk_pages_runs"]
         if not isinstance(raw_runs, tuple):
@@ -183,16 +195,26 @@ class GqaConfig:
                 raise TypeError("paged GQA chunk-pages runs must contain integers")
             runs.append((end, chunk_pages))
         scalar_values = {
-            field: payload[field] for field in fields - {"base_chunk_pages_runs"}
+            field: payload[field]
+            for field in required_fields - {"base_chunk_pages_runs"}
         }
         if any(
             not isinstance(value, int) or isinstance(value, bool)
             for value in scalar_values.values()
         ):
             raise TypeError("paged GQA scalar config fields must be integers")
+        optional_values: dict[str, bool | None] = {}
+        for field_name in optional_bool_fields:
+            value = payload.get(field_name)
+            if value is not None and not isinstance(value, bool):
+                raise TypeError(
+                    f"paged GQA {field_name} config field must be bool or None"
+                )
+            optional_values[field_name] = value
         return cls(
             **scalar_values,
             base_chunk_pages_runs=tuple(runs),
+            **optional_values,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -209,6 +231,8 @@ class GqaConfig:
             "max_effective_kv_pages": self.max_effective_kv_pages,
             "worst_page_count": self.worst_page_count,
             "base_chunk_pages_runs": [list(run) for run in self.base_chunk_pages_runs],
+            "extend_bf16_wide_tile": self.extend_bf16_wide_tile,
+            "extend_fp8_pv_repack": self.extend_fp8_pv_repack,
         }
 
     def chunk_pages_lut(self) -> tuple[int, ...]:
@@ -285,11 +309,181 @@ def _sm121_prefers_direct_short_span_decode(
     return 0 < effective_tokens <= _SM121_DIRECT_DECODE_MAX_TOKENS[query.kv_dtype]
 
 
+def _extend_total_q(query: GqaQuery) -> int:
+    q_desc = query.abi.get("q")
+    if isinstance(q_desc, Mapping):
+        shape = q_desc.get("shape")
+        if isinstance(shape, (tuple, list)) and shape:
+            return max(int(shape[0]), 1)
+    return max(int(query.query_len), max(int(query.batch_size), 1))
+
+
+def _extend_cta_tile_q_is_64(query: GqaQuery) -> bool:
+    import torch
+
+    from .planner import _extend_cta_tile_q
+
+    pages = max(
+        (int(query.cache_tokens) + int(query.page_size) - 1) // int(query.page_size), 1
+    )
+    return (
+        _extend_cta_tile_q(
+            total_q=_extend_total_q(query),
+            batch=query.batch_size,
+            gqa_group_size=query.q_heads // query.kv_heads,
+            head_dim_qk=query.head_dim_qk,
+            kv_dtype=getattr(torch, query.kv_dtype),
+            page_size=query.page_size,
+            max_effective_kv_pages=pages,
+            enable_cuda_graph=bool(query.use_cuda_graph),
+        )
+        == 64
+    )
+
+
+def _extend_num_qo_tiles(query: GqaQuery) -> int:
+    from .planner import _extend_num_qo_tiles as _planner_extend_num_qo_tiles
+
+    return _planner_extend_num_qo_tiles(
+        total_q=_extend_total_q(query),
+        batch=query.batch_size,
+        gqa_group_size=query.q_heads // query.kv_heads,
+        cta_tile_q=64,
+        enable_cuda_graph=bool(query.use_cuda_graph),
+    )
+
+
+def _pinned_extend_bf16_wide_tile(query: GqaQuery) -> bool | None:
+    if query.controls.get("B12X_PAGED_EXTEND_BF16_N16") == "1":
+        return False
+    if query.controls.get("B12X_PAGED_EXTEND_BF16_N32") == "1":
+        return True
+    return None
+
+
+def _pinned_extend_fp8_pv_repack(query: GqaQuery) -> bool | None:
+    raw = query.controls.get("B12X_PAGED_EXTEND_QWEN_FP8_PV_REPACK")
+    if raw is None:
+        return None
+    return raw == "1"
+
+
+def _extend_bf16_wide_tile_shape_eligible(query: GqaQuery) -> bool:
+    return (
+        query.mode == "extend"
+        and bool(query.use_cuda_graph)
+        and query.q_dtype == "bfloat16"
+        and query.kv_dtype == "bfloat16"
+        and query.head_dim_qk == 256
+        and query.head_dim_vo == 256
+        and query.abi.get("q2k_indices") is None
+        and _extend_cta_tile_q_is_64(query)
+    )
+
+
+def _extend_bf16_wide_tile_eligible(
+    query: GqaQuery,
+    device: DeviceIdentity | None,
+) -> bool:
+    return (
+        device is not None
+        and device.compute_capability in ((12, 0), (12, 1))
+        and query.force_split_kv is not True
+        and _extend_bf16_wide_tile_shape_eligible(query)
+    )
+
+
+def _extend_fp8_pv_repack_shape_eligible(query: GqaQuery) -> bool:
+    return (
+        query.mode == "extend"
+        and query.q_dtype == "bfloat16"
+        and query.kv_dtype == "float8_e4m3fn"
+        and query.head_dim_qk == 256
+        and query.head_dim_vo == 256
+        and query.page_size == 64
+        and query.window_left < 0
+        and query.abi.get("q2k_indices") is None
+        and query.abi.get("relative_attention_bias") is None
+        and query.abi.get("relative_bias_factors") is None
+        and query.controls.get("B12X_PAGED_EXTEND_QWEN_FP8_QK_QUARTER_REPACK") != "0"
+        and query.controls.get("B12X_TURBO_ATTN") != "1"
+        and _extend_cta_tile_q_is_64(query)
+    )
+
+
+def _extend_fp8_pv_repack_eligible(
+    query: GqaQuery,
+    device: DeviceIdentity | None,
+) -> bool:
+    return (
+        device is not None
+        and device.compute_capability in ((12, 0), (12, 1))
+        and _extend_fp8_pv_repack_shape_eligible(query)
+    )
+
+
+def _default_extend_bf16_wide_tile(
+    query: GqaQuery,
+    device: DeviceIdentity,
+) -> bool:
+    pinned = _pinned_extend_bf16_wide_tile(query)
+    if pinned is not None:
+        return pinned
+    from .planner import _extend_unsplit_kv_chunk_size
+    from .traits import _decide_extend_bf16_wide_tile
+
+    batch_capacity = max(int(query.batch_size), 1)
+    total_q = _extend_total_q(query)
+    average_q_len = (total_q + batch_capacity - 1) // batch_capacity
+    kv_chunk_size = _extend_unsplit_kv_chunk_size(
+        cache_tokens=query.cache_tokens,
+        total_q=total_q,
+        batch=batch_capacity,
+        page_size=query.page_size,
+        window_left=query.window_left,
+        enable_cuda_graph=bool(query.use_cuda_graph),
+    )
+    average_visible_kv = max(kv_chunk_size - average_q_len // 2, 1)
+    if query.window_left >= 0:
+        average_visible_kv = min(average_visible_kv, int(query.window_left) + 1)
+    # Narrow BF16 H256 extend uses cta_tile_kv=16 (2 CTAs/SM) and wide uses
+    # cta_tile_kv=32 (1 CTA/SM) on SM12x 100 KiB SMEM.
+    narrow_loop_iters = (average_visible_kv + 15) // 16
+    active_ctas = _extend_num_qo_tiles(query) * int(query.kv_heads)
+    return _decide_extend_bf16_wide_tile(
+        narrow_loop_iters=narrow_loop_iters,
+        lost_resident_ctas=1,
+        active_ctas=active_ctas,
+        num_sms=device.sm_count,
+    )
+
+
+def _default_extend_fp8_pv_repack(
+    query: GqaQuery,
+    device: DeviceIdentity,
+) -> bool:
+    pinned = _pinned_extend_fp8_pv_repack(query)
+    if pinned is not None:
+        return pinned
+    from .planner import _decide_extend_fp8_pv_repack
+
+    active_ctas = _extend_num_qo_tiles(query) * int(query.kv_heads)
+    # H256 BF16-Q / FP8-KV CTA_TILE_Q=64 extend fits 2 resident CTAs/SM on SM12x.
+    return _decide_extend_fp8_pv_repack(
+        active_ctas=active_ctas,
+        resident_ctas_per_sm=2,
+        num_sms=device.sm_count,
+    )
+
+
 def _heuristic(
     query: GqaQuery,
     device: DeviceIdentity | None,
     *,
     apply_chunk_efficiency_policy: bool = True,
+    extend_bf16_wide_tile: bool | None = None,
+    extend_fp8_pv_repack: bool | None = None,
+    resolve_extend_defaults: bool = True,
 ) -> GqaConfig:
     import torch
 
@@ -329,10 +523,27 @@ def _heuristic(
             apply_chunk_efficiency_policy=apply_chunk_efficiency_policy,
         )
     config = GqaConfig.from_capacity(capacity)
-    return (
-        replace(config, query_tiles_per_request=query.query_len)
-        if query.selected_verify
-        else config
+    if query.selected_verify:
+        config = replace(config, query_tiles_per_request=query.query_len)
+    if resolve_extend_defaults:
+        resolved_bf16_wide = (
+            _default_extend_bf16_wide_tile(query, device)
+            if config.max_partial_rows == 0
+            and _extend_bf16_wide_tile_eligible(query, device)
+            else None
+        )
+        resolved_fp8_repack = (
+            _default_extend_fp8_pv_repack(query, device)
+            if _extend_fp8_pv_repack_eligible(query, device)
+            else None
+        )
+    else:
+        resolved_bf16_wide = extend_bf16_wide_tile
+        resolved_fp8_repack = extend_fp8_pv_repack
+    return replace(
+        config,
+        extend_bf16_wide_tile=resolved_bf16_wide,
+        extend_fp8_pv_repack=resolved_fp8_repack,
     )
 
 
@@ -412,6 +623,39 @@ def _validate(
     direct_work = query.batch_size * config.query_tiles_per_request
     if config.max_work_items < direct_work:
         raise ValueError("paged GQA profile cannot hold the direct schedule")
+    if config.extend_bf16_wide_tile is not None:
+        if not isinstance(config.extend_bf16_wide_tile, bool):
+            raise TypeError("paged GQA extend_bf16_wide_tile must be bool or None")
+        if (
+            config.max_partial_rows != 0
+            or not _extend_bf16_wide_tile_shape_eligible(query)
+            or (
+                _device is not None
+                and _device.compute_capability not in ((12, 0), (12, 1))
+            )
+        ):
+            raise ValueError(
+                "paged GQA extend_bf16_wide_tile is only valid for unsplit SM12x BF16 H256 graph extend"
+            )
+        pinned_bf16 = _pinned_extend_bf16_wide_tile(query)
+        if pinned_bf16 is not None and config.extend_bf16_wide_tile is not pinned_bf16:
+            raise ValueError(
+                "paged GQA extend_bf16_wide_tile conflicts with pinned control"
+            )
+    if config.extend_fp8_pv_repack is not None:
+        if not isinstance(config.extend_fp8_pv_repack, bool):
+            raise TypeError("paged GQA extend_fp8_pv_repack must be bool or None")
+        if not _extend_fp8_pv_repack_shape_eligible(query) or (
+            _device is not None and _device.compute_capability not in ((12, 0), (12, 1))
+        ):
+            raise ValueError(
+                "paged GQA extend_fp8_pv_repack is only valid for SM12x FP8 H256 page-64 full extend"
+            )
+        pinned_fp8 = _pinned_extend_fp8_pv_repack(query)
+        if pinned_fp8 is not None and config.extend_fp8_pv_repack is not pinned_fp8:
+            raise ValueError(
+                "paged GQA extend_fp8_pv_repack conflicts with pinned control"
+            )
 
 
 def _validate_query(query: GqaQuery, _device: DeviceIdentity | None) -> None:
@@ -459,15 +703,6 @@ def _tuning_parameters(
         # enough slots for every query tile and stage, not a residency favorite.
         # Higher positive residencies are accepted by production, but cannot
         # expose more nonempty work than this captured-capacity saturation.
-        stages_per_page = max(query.page_size // 64, 1)
-        work_ctas = (
-            query.batch_size * query_tiles * pages * stages_per_page * query.kv_heads
-        )
-        maximum = max(1, (work_ctas + device.sm_count - 1) // device.sm_count)
-        graph_options = range(1, maximum + 1)
-    if query.requested_graph_ctas_per_sm is not None:
-        residencies = frozenset(graph_options)
-    else:
         import torch
         from ._controls import paged_controls
         from .planner import resolve_decode_graph_ctas_per_sm
@@ -482,7 +717,33 @@ def _tuning_parameters(
                 head_dim_vo=query.head_dim_vo,
                 gqa_group_size=query.q_heads // query.kv_heads,
             )
+        stages_per_page = max(query.page_size // 64, 1)
+        work_ctas = (
+            query.batch_size * query_tiles * pages * stages_per_page * query.kv_heads
+        )
+        maximum = max(
+            1,
+            default_residency,
+            (work_ctas + device.sm_count - 1) // device.sm_count,
+        )
+        graph_options = range(1, maximum + 1)
         residencies = powers_of_two(maximum) | {3, 6, maximum, default_residency}
+    if query.requested_graph_ctas_per_sm is not None:
+        residencies = frozenset(graph_options)
+    if _extend_bf16_wide_tile_eligible(query, device):
+        pinned_bf16 = _pinned_extend_bf16_wide_tile(query)
+        extend_bf16_values: tuple[bool | None, ...] = (
+            (pinned_bf16,) if pinned_bf16 is not None else (False, True)
+        )
+    else:
+        extend_bf16_values = (None,)
+    if _extend_fp8_pv_repack_eligible(query, device):
+        pinned_fp8 = _pinned_extend_fp8_pv_repack(query)
+        extend_fp8_values: tuple[bool | None, ...] = (
+            (pinned_fp8,) if pinned_fp8 is not None else (False, True)
+        )
+    else:
+        extend_fp8_values = (None,)
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -492,6 +753,8 @@ def _tuning_parameters(
                 if query.force_split_kv is not None
                 else (False, True)
             ),
+            "extend_bf16_wide_tile": extend_bf16_values,
+            "extend_fp8_pv_repack": extend_fp8_values,
         },
         autotune_effort=query.autotune_effort,
         efficiency_predicates=(
@@ -519,6 +782,14 @@ def _materialize_tuning(
         and choice["force_split_kv"] is not query.force_split_kv
     ):
         raise ValueError("GQA tuning choice conflicts with requested split policy")
+    extend_bf16_wide_tile = choice["extend_bf16_wide_tile"]
+    if extend_bf16_wide_tile is not None and not isinstance(
+        extend_bf16_wide_tile, bool
+    ):
+        raise ValueError("GQA extend_bf16_wide_tile choice must be bool or None")
+    extend_fp8_pv_repack = choice["extend_fp8_pv_repack"]
+    if extend_fp8_pv_repack is not None and not isinstance(extend_fp8_pv_repack, bool):
+        raise ValueError("GQA extend_fp8_pv_repack choice must be bool or None")
     # Only independent planner inputs are choices. Tile geometry, LUTs and
     # workspace capacities remain derived from residency and caller bounds.
     return _heuristic(
@@ -529,15 +800,18 @@ def _materialize_tuning(
         ),
         device,
         apply_chunk_efficiency_policy=choice["apply_chunk_efficiency_policy"],
+        extend_bf16_wide_tile=extend_bf16_wide_tile,
+        extend_fp8_pv_repack=extend_fp8_pv_repack,
+        resolve_extend_defaults=False,
     )
 
 
 TUNING = TuningContract(
     component_id="attention.gqa",
-    query_schema_version=23,
-    config_schema_version=22,
+    query_schema_version=24,
+    config_schema_version=23,
     semantic_version=1,
-    candidate_contract_version=9,
+    candidate_contract_version=10,
     query_fields=frozenset(GqaQuery.__dataclass_fields__) - {"device"},
     config_fields=frozenset(GqaConfig.__dataclass_fields__),
     encode_query=GqaQuery.to_dict,
@@ -560,6 +834,18 @@ TUNING = TuningContract(
         Knob(
             name="apply_chunk_efficiency_policy",
             values=(True, False),
+            binding=ParameterBinding.COMPILE,
+        ),
+        Knob(
+            name="extend_bf16_wide_tile",
+            values=None,
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"force_split_kv": False}),
+            otherwise=None,
+        ),
+        Knob(
+            name="extend_fp8_pv_repack",
+            values=None,
             binding=ParameterBinding.COMPILE,
         ),
     ),

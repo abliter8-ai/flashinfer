@@ -186,6 +186,7 @@ def _query_from_caps(
         controls=FrozenMapping(invocation["controls"]),
         requested_max_partial_rows=requested_max_partial_rows,
         force_split_kv=force_split_kv,
+        use_cuda_graph=caps.use_cuda_graph,
     )
 
 

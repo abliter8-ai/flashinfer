@@ -47,6 +47,7 @@ from b12x._lib.utils.dsmem import (
     sm120_dsmem_auto_enabled,
     sm120_dsmem_auto_requires_single_wave,
     sm120_dsmem_cluster_feasible,
+    validate_explicit_dsmem_cluster,
     validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
@@ -622,8 +623,14 @@ class MXFP8MultiRowTCGemvKernel:
         rope_head_dim: int = 0,
         rope_dim: int = 64,
         use_pdl: bool = False,
+        rhs_prefetch_ready: bool = False,
         use_dsmem: bool = False,
     ):
+        """Initialize kernel parameters.
+
+        Set ``rhs_prefetch_ready=True`` only when RHS weight and scale tensors
+        are ready before a dependent launch and remain unchanged until completion.
+        """
         self.n = int(n)
         self.in_features = int(in_features)
         self.k = int(padded_k)
@@ -631,6 +638,9 @@ class MXFP8MultiRowTCGemvKernel:
         self.split_k = int(split_k)
         self.n_per_cta = int(n_per_cta)
         self.use_pdl = bool(use_pdl)
+        if type(rhs_prefetch_ready) is not bool:
+            raise TypeError("rhs_prefetch_ready must be a boolean")
+        self.rhs_prefetch_ready = rhs_prefetch_ready and self.use_pdl
         self.use_dsmem = bool(use_dsmem)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
@@ -946,21 +956,34 @@ class MXFP8MultiRowTCGemvKernel:
             row_a = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b = cutlass.min(first_n + group + 8, Int32(self.n - 1))
             pair_steps = self.pair_steps
-            # Wait on prior grid before ANY global weight, scale, or activation
-            # load so a same-stream producer writing RHS weights/scales cannot
-            # race with consumer PDL (matching the n_tiles == 2 path below).
+            if cutlass.const_expr(pair_steps > 0):
+                chunk0 = split_chunk_base + warp * self.chunks_per_warp
+                k_col0 = chunk0 * Int32(64) + quad * Int32(32)
+                g0 = chunk0 * Int32(2) + quad
+                wa_base = w_base + Int64(row_a) * Int64(self.k) + Int64(k_col0)
+                wb_base = w_base + Int64(row_b) * Int64(self.k) + Int64(k_col0)
+                sa_base = s_base + _f8_128x4_offset(row_a, g0, self.k_blocks4)
+                sb_base = s_base + _f8_128x4_offset(row_b, g0, self.k_blocks4)
+            # When rhs_prefetch_ready is set, weights and scales are immutable
+            # prior to launch, so pair-step 0 weight and scale loads execute
+            # before griddepcontrol_wait() to overlap DRAM/L2 fetch with the
+            # preceding producer tail while activation loads stay post-wait.
+            if cutlass.const_expr(
+                self.use_pdl and self.rhs_prefetch_ready and pair_steps > 0
+            ):
+                if cutlass.const_expr(self.max_m_tiles == 1):
+                    pre_pa = _load_weight_v8_u32(wa_base, True)
+                    pre_pb = _load_weight_v8_u32(wb_base, True)
+                else:
+                    pre_pa = _load_weight_v8_u32_checked(w_base, wa_base, True)
+                    pre_pb = _load_weight_v8_u32_checked(w_base, wb_base, True)
+                pre_sa_u8 = _load_u8(sa_base, True)
+                pre_sb_u8 = _load_u8(sb_base, True)
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
                 cute.arch.griddepcontrol_launch_dependents()
             if cutlass.const_expr(pair_steps > 0):
                 if cutlass.const_expr(self.max_m_tiles == 1):
-                    chunk0 = split_chunk_base + warp * self.chunks_per_warp
-                    k_col0 = chunk0 * Int32(64) + quad * Int32(32)
-                    g0 = chunk0 * Int32(2) + quad
-                    wa_base = w_base + Int64(row_a) * Int64(self.k) + Int64(k_col0)
-                    wb_base = w_base + Int64(row_b) * Int64(self.k) + Int64(k_col0)
-                    sa_base = s_base + _f8_128x4_offset(row_a, g0, self.k_blocks4)
-                    sb_base = s_base + _f8_128x4_offset(row_b, g0, self.k_blocks4)
                     x_row_stride_bytes = x_stride_elems * Int64(2)
                     x_ptr0 = (
                         x_base
@@ -968,10 +991,16 @@ class MXFP8MultiRowTCGemvKernel:
                         + Int64(k_col0) * Int64(2)
                     )
                     if cutlass.const_expr(pair_steps >= 2):
-                        cur_pa = _load_weight_v8_u32(wa_base, self.use_pdl)
-                        cur_pb = _load_weight_v8_u32(wb_base, self.use_pdl)
-                        cur_sa_u8 = _load_u8(sa_base, self.use_pdl)
-                        cur_sb_u8 = _load_u8(sb_base, self.use_pdl)
+                        if cutlass.const_expr(self.rhs_prefetch_ready):
+                            cur_pa = pre_pa
+                            cur_pb = pre_pb
+                            cur_sa_u8 = pre_sa_u8
+                            cur_sb_u8 = pre_sb_u8
+                        else:
+                            cur_pa = _load_weight_v8_u32(wa_base, self.use_pdl)
+                            cur_pb = _load_weight_v8_u32(wb_base, self.use_pdl)
+                            cur_sa_u8 = _load_u8(sa_base, self.use_pdl)
+                            cur_sb_u8 = _load_u8(sb_base, self.use_pdl)
                         for pstep in cutlass.range_constexpr(pair_steps):
                             if cutlass.const_expr(pstep + 1 < pair_steps):
                                 next_pa = _load_weight_v8_u32(
@@ -1039,10 +1068,16 @@ class MXFP8MultiRowTCGemvKernel:
                                 cur_sa_u8 = next_sa_u8
                                 cur_sb_u8 = next_sb_u8
                     else:
-                        pa_words = _load_weight_v8_u32(wa_base, self.use_pdl)
-                        pb_words = _load_weight_v8_u32(wb_base, self.use_pdl)
-                        sa = _ue8m0_to_bf16x2_sm120(_load_u8(sa_base, self.use_pdl))
-                        sb = _ue8m0_to_bf16x2_sm120(_load_u8(sb_base, self.use_pdl))
+                        if cutlass.const_expr(self.rhs_prefetch_ready):
+                            pa_words = pre_pa
+                            pb_words = pre_pb
+                            sa = _ue8m0_to_bf16x2_sm120(pre_sa_u8)
+                            sb = _ue8m0_to_bf16x2_sm120(pre_sb_u8)
+                        else:
+                            pa_words = _load_weight_v8_u32(wa_base, self.use_pdl)
+                            pb_words = _load_weight_v8_u32(wb_base, self.use_pdl)
+                            sa = _ue8m0_to_bf16x2_sm120(_load_u8(sa_base, self.use_pdl))
+                            sb = _ue8m0_to_bf16x2_sm120(_load_u8(sb_base, self.use_pdl))
                         for quarter in cutlass.range_constexpr(4):
                             wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
                                 pa_words[quarter * 2], sa
@@ -1097,28 +1132,34 @@ class MXFP8MultiRowTCGemvKernel:
                         g = chunk * Int32(2) + quad
                         w_off = Int64(k_col)
                         x_off = Int64(k_col) * Int64(2)
-                        pa_words = _load_weight_v8_u32_checked(
-                            w_base,
-                            w_base + Int64(row_a) * Int64(self.k) + w_off,
-                            self.use_pdl,
-                        )
-                        pb_words = _load_weight_v8_u32_checked(
-                            w_base,
-                            w_base + Int64(row_b) * Int64(self.k) + w_off,
-                            self.use_pdl,
-                        )
-                        sa = _ue8m0_to_bf16x2_sm120(
-                            _load_u8(
-                                s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                        if cutlass.const_expr(self.rhs_prefetch_ready and pstep == 0):
+                            pa_words = pre_pa
+                            pb_words = pre_pb
+                            sa = _ue8m0_to_bf16x2_sm120(pre_sa_u8)
+                            sb = _ue8m0_to_bf16x2_sm120(pre_sb_u8)
+                        else:
+                            pa_words = _load_weight_v8_u32_checked(
+                                w_base,
+                                w_base + Int64(row_a) * Int64(self.k) + w_off,
                                 self.use_pdl,
                             )
-                        )
-                        sb = _ue8m0_to_bf16x2_sm120(
-                            _load_u8(
-                                s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                            pb_words = _load_weight_v8_u32_checked(
+                                w_base,
+                                w_base + Int64(row_b) * Int64(self.k) + w_off,
                                 self.use_pdl,
                             )
-                        )
+                            sa = _ue8m0_to_bf16x2_sm120(
+                                _load_u8(
+                                    s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
+                                    self.use_pdl,
+                                )
+                            )
+                            sb = _ue8m0_to_bf16x2_sm120(
+                                _load_u8(
+                                    s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
+                                    self.use_pdl,
+                                )
+                            )
                         for quarter in cutlass.range_constexpr(4):
                             wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
                                 pa_words[quarter * 2], sa
@@ -1710,6 +1751,7 @@ def _compile_mxfp8_tc_gemv_cached(
     warps: int,
     n_per_cta: int,
     use_pdl: bool,
+    rhs_prefetch_ready: bool,
     use_dsmem: bool,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
@@ -1717,6 +1759,9 @@ def _compile_mxfp8_tc_gemv_cached(
     eff_warps = effective_mxfp8_tc_gemv_warps(active_k, split_k, warps)
     n_per_cta = int(n_per_cta)
     use_pdl = bool(use_pdl)
+    if type(rhs_prefetch_ready) is not bool:
+        raise TypeError("rhs_prefetch_ready must be a boolean")
+    rhs_prefetch_ready = rhs_prefetch_ready and use_pdl
     use_dsmem = bool(use_dsmem)
     kernel = MXFP8MultiRowTCGemvKernel(
         n,
@@ -1727,6 +1772,7 @@ def _compile_mxfp8_tc_gemv_cached(
         warps=eff_warps,
         n_per_cta=n_per_cta,
         use_pdl=use_pdl,
+        rhs_prefetch_ready=rhs_prefetch_ready,
         use_dsmem=use_dsmem,
     )
     key = (
@@ -1738,6 +1784,7 @@ def _compile_mxfp8_tc_gemv_cached(
         eff_warps,
         n_per_cta,
         use_pdl,
+        rhs_prefetch_ready,
         use_dsmem,
     )
     w_align = 32 if (kernel.pair_steps > 0 and max_m_tiles == 1) else 16
@@ -1762,7 +1809,7 @@ def _compile_mxfp8_tc_gemv_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 21, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 22, key
             ),
         )
 
@@ -1924,13 +1971,18 @@ def compile_mxfp8_tc_gemv(
     n_per_cta: int = 16,
     *,
     use_pdl: bool | None = None,
+    rhs_prefetch_ready: bool = False,
     use_dsmem: bool | None = None,
 ):
+    """Compile MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
         if use_pdl is None
         else bool(use_pdl)
     )
+    if type(rhs_prefetch_ready) is not bool:
+        raise TypeError("rhs_prefetch_ready must be a boolean")
+    resolved_rhs_prefetch = rhs_prefetch_ready and resolved_pdl
     auto_dsmem = use_dsmem is None
     if auto_dsmem:
         resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(
@@ -1945,11 +1997,11 @@ def compile_mxfp8_tc_gemv(
         )
     else:
         resolved_dsmem = bool(use_dsmem)
-        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
-            ordinal, num_splits=split_k
-        ):
-            raise ValueError(
-                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+        if resolved_dsmem:
+            validate_explicit_dsmem_cluster(
+                ordinal,
+                num_splits=split_k,
+                feasible_fn=sm120_dsmem_cluster_feasible,
             )
     launcher = _compile_mxfp8_tc_gemv_cached(
         ordinal,
@@ -1961,6 +2013,7 @@ def compile_mxfp8_tc_gemv(
         warps,
         n_per_cta,
         resolved_pdl,
+        resolved_rhs_prefetch,
         resolved_dsmem,
     )
     if resolved_dsmem:
@@ -1994,6 +2047,7 @@ def compile_mxfp8_tc_gemv(
                     warps,
                     n_per_cta,
                     resolved_pdl,
+                    resolved_rhs_prefetch,
                     False,
                 )
             from b12x.preparation.types import CandidateResourceIneligibleError
@@ -2021,6 +2075,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
     head_dim: int,
     rope_dim: int,
     use_pdl: bool,
+    rhs_prefetch_ready: bool,
     use_dsmem: bool,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
@@ -2030,6 +2085,9 @@ def _compile_mxfp8_tc_gemv_rope_cached(
     head_dim = int(head_dim)
     rope_dim = int(rope_dim)
     use_pdl = bool(use_pdl)
+    if type(rhs_prefetch_ready) is not bool:
+        raise TypeError("rhs_prefetch_ready must be a boolean")
+    rhs_prefetch_ready = rhs_prefetch_ready and use_pdl
     use_dsmem = bool(use_dsmem)
     kernel = MXFP8MultiRowTCGemvKernel(
         n,
@@ -2042,6 +2100,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
         rope_head_dim=head_dim,
         rope_dim=rope_dim,
         use_pdl=use_pdl,
+        rhs_prefetch_ready=rhs_prefetch_ready,
         use_dsmem=use_dsmem,
     )
     key = (
@@ -2055,6 +2114,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
         head_dim,
         rope_dim,
         use_pdl,
+        rhs_prefetch_ready,
         use_dsmem,
     )
     w_align = 32 if (kernel.pair_steps > 0 and max_m_tiles == 1) else 16
@@ -2080,7 +2140,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 15, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 16, key
             ),
         )
 
@@ -2217,13 +2277,18 @@ def compile_mxfp8_tc_gemv_rope(
     rope_dim: int = 64,
     *,
     use_pdl: bool | None = None,
+    rhs_prefetch_ready: bool = False,
     use_dsmem: bool | None = None,
 ):
+    """Compile fused-RoPE MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
         if use_pdl is None
         else bool(use_pdl)
     )
+    if type(rhs_prefetch_ready) is not bool:
+        raise TypeError("rhs_prefetch_ready must be a boolean")
+    resolved_rhs_prefetch = rhs_prefetch_ready and resolved_pdl
     auto_dsmem = use_dsmem is None
     if auto_dsmem:
         resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(
@@ -2238,11 +2303,11 @@ def compile_mxfp8_tc_gemv_rope(
         )
     else:
         resolved_dsmem = bool(use_dsmem)
-        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
-            ordinal, num_splits=split_k
-        ):
-            raise ValueError(
-                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+        if resolved_dsmem:
+            validate_explicit_dsmem_cluster(
+                ordinal,
+                num_splits=split_k,
+                feasible_fn=sm120_dsmem_cluster_feasible,
             )
     launcher = _compile_mxfp8_tc_gemv_rope_cached(
         ordinal,
@@ -2256,6 +2321,7 @@ def compile_mxfp8_tc_gemv_rope(
         head_dim,
         rope_dim,
         resolved_pdl,
+        resolved_rhs_prefetch,
         resolved_dsmem,
     )
     if resolved_dsmem:
@@ -2291,6 +2357,7 @@ def compile_mxfp8_tc_gemv_rope(
                     head_dim,
                     rope_dim,
                     resolved_pdl,
+                    resolved_rhs_prefetch,
                     False,
                 )
             from b12x.preparation.types import CandidateResourceIneligibleError

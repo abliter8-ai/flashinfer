@@ -30,7 +30,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8
+from cutlass import BFloat16, Float32, Int32, Int64, Uint64, Uint8
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
@@ -119,6 +119,29 @@ def _sigmoid_triton(x):
     """``1 / (1 + exp(-x))`` as Triton lowers it (mul by -log2 e, ex2.approx, div.full)."""
     return _div_full(
         Float32(1.0), _addrn(_ex2(_mul(x, Float32(_LOG2E_NEG))), Float32(1.0))
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_hint_f32(
+    addr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Float32:
+    """32-bit read-only global load with L2::evict_first cache hint."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.f32 $0, [$1], $2;",
+            "=f,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -457,13 +480,17 @@ class _FusedVerify:
             cute.arch.cluster_arrive()
             s = cute.make_rmem_tensor((16,), Float32)
             if source != self.null:
-                base = (
+                state_l2_policy = create_l2_evict_first_policy()
+                state_row_addr = Int64(state.toint()) + (
                     source * state_stride
                     + head.to(Int64) * self.strides[7]
                     + row.to(Int64) * self.strides[8]
-                )
+                ) * Int64(4)
                 for j in cutlass.range_constexpr(16):
-                    s[j] = Float32(state[base + Int64(key_lane + j * 8)])
+                    s[j] = _ld_global_nc_l2_hint_f32(
+                        state_row_addr + Int64((key_lane + j * 8) * 4),
+                        state_l2_policy,
+                    )
             cute.arch.cluster_wait()
 
             # ---- 2. recovery verification (arithmetic of _recovery._Verify) ----
@@ -1056,15 +1083,17 @@ class _ScalarGdnFusedVerify:
                                 + Int64(tid)
                             )
                             decay_out[decay_off] = dec
+                    state_l2_policy = create_l2_evict_first_policy()
                     state_row_addr = Int64(state.toint()) + (
                         source * state_stride
                         + head.to(Int64) * Int64(128 * 128)
                         + row.to(Int64) * Int64(128)
                     ) * Int64(4)
                     for j in cutlass.range_constexpr(4):
-                        word_vec = ld_global_nc_v4_u32(
+                        word_vec = ld_global_nc_l2_hint_v4_u32(
                             state_row_addr
-                            + Int64((j * 32 + key_lane * Int32(4)) * Int32(4))
+                            + Int64((j * 32 + key_lane * Int32(4)) * Int32(4)),
+                            state_l2_policy,
                         )
                         for elem in cutlass.range_constexpr(4):
                             s[j * 4 + elem] = u32_as_f32(word_vec[elem])
@@ -2598,7 +2627,7 @@ def _compile_fused_verify(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify", 3, key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify", 4, key
                 ),
             )
         return attach_programs(launch, launch)
@@ -2660,7 +2689,7 @@ def _compile_fused_verify(
             Float32(1e-6),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdn_decode.kda_fused_verify", 3, key
+                "sequence.gdn_decode.kda_fused_verify", 4, key
             ),
         )
     return attach_programs(launch, launch)
@@ -3285,7 +3314,7 @@ def _prepare_scalar_gdn(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.scalar_gdn_fused_verify", 3, key
+                    "sequence.gdn_decode.scalar_gdn_fused_verify", 4, key
                 ),
             )
 
@@ -3658,7 +3687,7 @@ def prepare(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.kda_fused_verify", 3, key
+                    "sequence.gdn_decode.kda_fused_verify", 4, key
                 ),
             )
 

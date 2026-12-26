@@ -62,11 +62,16 @@ def test_effort_domains_are_nested_and_contain_heuristic(rows, width):
 def test_default_races_power_of_two_geometries_without_broadening_arithmetic():
     query = declaration().query
     medium = configurations(replace(query, autotune_effort=AutotuneEffort.DEFAULT))
-    assert {(c.max_chunks_per_row, c.split_chunk_size) for c in medium} == {
+    assert {
+        (c.max_chunks_per_row, c.split_chunk_size) for c in medium if not c.single_pass
+    } == {
         (1, 1024),
         (10, 64),
         (54, 12),
     }
+    assert {
+        (c.max_chunks_per_row, c.split_chunk_size) for c in medium if c.single_pass
+    } == {(1, 1)}
     assert {(c.v41_compute_mode, c.v41_heads_per_block) for c in medium} == {
         ("fp8", 8),
         ("fp8", 16),
@@ -88,9 +93,20 @@ def test_audit_covers_every_distinct_split_contract_on_the_ladder():
         for n in (*range(1, 33), *range(40, 257, 8))
     }
     configs = configurations(query)
-    assert {(c.max_chunks_per_row, c.split_chunk_size) for c in configs} == supported
+    assert {
+        (c.max_chunks_per_row, c.split_chunk_size) for c in configs if not c.single_pass
+    } == supported
+    assert {
+        (c.max_chunks_per_row, c.split_chunk_size) for c in configs if c.single_pass
+    } == {(1, 1)}
     assert len(supported) > len(
-        configurations(replace(query, autotune_effort=AutotuneEffort.DEFAULT))
+        {
+            (c.max_chunks_per_row, c.split_chunk_size)
+            for c in configurations(
+                replace(query, autotune_effort=AutotuneEffort.DEFAULT)
+            )
+            if not c.single_pass
+        }
     )
 
 

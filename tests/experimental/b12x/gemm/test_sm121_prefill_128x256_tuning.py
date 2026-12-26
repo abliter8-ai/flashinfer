@@ -93,13 +93,14 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 53
+    assert DENSE_TUNING.candidate_contract_version == 55
 
 
 @pytest.mark.parametrize(
     ("m", "n", "k", "want_raster"),
     [
         # 1024 <= expected_m < 3072: unswizzled M-fast raster (preserve_raster=False).
+        (1024, 1024, 4096, False),
         (1024, 1280, 1536, False),
         (1024, 1536, 2048, False),
         (1024, 2560, 3072, False),
@@ -110,6 +111,7 @@ def test_dense_candidate_contract_version_bumped() -> None:
         (1024, 9216, 3072, False),
         (1024, 12288, 3072, False),
         (1024, 18432, 3072, False),
+        (1536, 1024, 2048, False),
         (1536, 2048, 3072, False),
         (1536, 3072, 1536, False),
         (1536, 12288, 4096, False),
@@ -127,11 +129,13 @@ def test_dense_candidate_contract_version_bumped() -> None:
         (2560, 8256, 2560, False),
         (2049, 8256, 2560, False),
         # expected_m >= 3072: non-pow2 strip swizzle (preserve_raster=True).
+        (3072, 1024, 4096, True),
         (3072, 2048, 2048, True),
         (3072, 4096, 4096, True),
         (3072, 8256, 2560, True),
         (3072, 12352, 2048, True),
         (3073, 4096, 4096, True),
+        (4096, 1024, 4096, True),
         (4096, 1280, 4096, True),
         (4096, 1536, 4096, True),
         (4096, 1664, 4096, True),
@@ -174,6 +178,7 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
     want_sk = (
         entry_point == "gemm.mm"
         and m >= 1536
+        and n >= 1280
         and k >= 3072
         and tiles_256 > 48
         and 0 < rem <= 24
@@ -203,15 +208,16 @@ def test_sm121_default_selects_prefill_128x256_in_qualified_region(
         (1024, 1024, 8192, 2048, {}),
         (1024, 1024, 8192, 4096, {}),
         (1536, 1536, 1536, 4096, {"workspace_form": "owned", "workspace_nbytes": None}),
+        (2048, 2048, 1024, 4096, {"workspace_form": "owned", "workspace_nbytes": None}),
         (2048, 2048, 4096, 3072, {"workspace_form": "owned", "workspace_nbytes": None}),
         (2048, 2048, 4096, 4096, {"workspace_form": "owned", "workspace_nbytes": None}),
         (2048, 2048, 4096, 8192, {"workspace_form": "owned", "workspace_nbytes": None}),
         # expected_m=None preserves M-independent frozen-resolution reuse.
         (4096, None, 4096, 4096, {}),
         (8192, None, 8256, 2560, {}),
-        # Below N=1280 lower bound.
-        (2048, 2048, 1024, 4096, {}),
-        (4096, 4096, 1024, 4096, {}),
+        # Below N=1024 lower bound.
+        (2048, 2048, 768, 4096, {}),
+        (4096, 4096, 768, 4096, {}),
         # Below K=1536 or non-128-aligned K.
         (2048, 2048, 4096, 1024, {}),
         (4096, 4096, 8192, 1024, {}),
@@ -256,14 +262,14 @@ def test_architecture_isolation_sm120_sm103_none_and_simplenamespace() -> None:
     assert DENSE_TUNING.default_config(q, GB10).tile_n == 256
 
     # Low-SM non-SM121 (e.g. SM120 green-context or SimpleNamespace without cc)
-    # retains the existing low-SM block on tile_n=256 and (128, 128, 64) default.
+    # retains the (128, 128, 64) default while admitting legal tile_n=256 candidates.
     for low_sm_other in (SM120_LOW, SimpleNamespace(sm_count=48)):
-        with pytest.raises(ValueError, match="128x256x64"):
-            DENSE_TUNING.validate_config(q, cfg_256, low_sm_other)
+        DENSE_TUNING.validate_config(q, cfg_256, low_sm_other)
         other_def = DENSE_TUNING.default_config(q, low_sm_other)
         assert other_def.tile_n == 128
         other_choices = [c for _, c in DENSE_TUNING.choices(q, low_sm_other)]
-        assert all(c.tile_n != 256 for c in other_choices)
+        assert other_def in other_choices
+        assert any(c.tile_n == 256 for c in other_choices)
 
     # High-SM SM120 and SM103 keep their existing non-256 defaults and valid choices.
     for dev in (SM120_170, SM120_188, SM103):
@@ -294,18 +300,35 @@ def test_sm121_candidate_reachability_zero_pruning_and_compile_efficiency() -> N
     assert all(c.large_m_unroll is True for c in c256)
     assert len(c256) == 6
 
-    # Non-winning SM121 shapes (M<1024, N<1280, K<1536): zero extra candidates at default effort,
+    # Non-winning SM121 shapes (M<1024, N<1024, K<1536): zero extra candidates at default effort,
     # still reachable at audit effort.
     for m, n, k in (
         (512, 4096, 4096),
         (768, 8192, 4096),
-        (4096, 1024, 4096),
+        (4096, 768, 4096),
         (4096, 4096, 1024),
     ):
         q_def = _query(m, n, k, expected_m=m, autotune_effort="default")
         assert all(c.tile_n != 256 for _, c in DENSE_TUNING.choices(q_def, GB10))
         q_aud = replace(q_def, autotune_effort="audit")
         assert any(c.tile_n == 256 for _, c in DENSE_TUNING.choices(q_aud, GB10))
+
+    # Wide K=1280 prefill (N >= 16384, M >= 2048) selects 128x128 TMA with
+    # preserve_raster=True for M <= 3072 and preserve_raster=False for M >= 4096.
+    for m, n, want_raster in (
+        (2048, 16384, True),
+        (3072, 16384, True),
+        (4096, 24576, False),
+    ):
+        q_k1280 = _query(m, n, 1280, expected_m=m, autotune_effort="default")
+        cfg_k1280 = DENSE_TUNING.default_config(q_k1280, GB10)
+        assert (cfg_k1280.tile_m, cfg_k1280.tile_n, cfg_k1280.tile_k) == (128, 128, 64)
+        assert cfg_k1280.load_path == "tma"
+        assert cfg_k1280.large_m_unroll is True
+        assert cfg_k1280.preserve_raster is want_raster
+        assert cfg_k1280.prefill_variant is None
+        DENSE_TUNING.validate_config(q_k1280, cfg_k1280, GB10)
+        assert cfg_k1280 in {c for _, c in DENSE_TUNING.choices(q_k1280, GB10)}
 
 
 def test_sm121_matrix_parameter_space_validation_and_off_singletons() -> None:
@@ -383,7 +406,7 @@ def test_sm121_matrix_parameter_space_validation_and_off_singletons() -> None:
 
 
 def test_sm121_unaligned_n_falls_back_to_swapped_default() -> None:
-    for m, n, k in ((2048, 1284, 2048), (4096, 1284, 4096)):
+    for m, n, k in ((2048, 1284, 2048), (4096, 1284, 4096), (2048, 16388, 1280)):
         for entry_point in ("gemm.mm", "gemm.blockscaled.mm"):
             q = _query(
                 m,

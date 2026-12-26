@@ -101,9 +101,13 @@ def compile_a16_wo_b(
     warps,
     tile_n,
     use_dsmem=None,
+    *,
+    rhs_prefetch_ready: bool = False,
 ):
     from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
 
+    if type(rhs_prefetch_ready) is not bool:
+        raise TypeError("WO rhs_prefetch_ready must be a boolean")
     kwargs = {"use_dsmem": use_dsmem} if use_dsmem is not None else {}
     return compile_mxfp8_tc_gemv(
         ordinal,
@@ -114,6 +118,7 @@ def compile_a16_wo_b(
         split_k,
         warps,
         tile_n,
+        rhs_prefetch_ready=rhs_prefetch_ready,
         **kwargs,
     )
 
@@ -151,6 +156,7 @@ def _query(
         "sfb_k_replicated",
         "wo_a_tiled",
         "wo_b_tiled",
+        "rhs_prefetch_ready",
     }
     if set(invocation) - allowed:
         raise ValueError("unknown WO invocation field")
@@ -166,6 +172,9 @@ def _query(
         raise ValueError(
             "inverse-RoPE WO requires int32/int64 positions and BF16/FP16/FP32 cos/sin"
         )
+    rhs_prefetch_ready = invocation.get("rhs_prefetch_ready", False)
+    if type(rhs_prefetch_ready) is not bool:
+        raise TypeError("WO rhs_prefetch_ready must be a boolean")
     from .._shared.wo_mxfp8 import _WO_QUANT_CHUNKS_PER_PROGRAM
 
     return WoProjectionQuery(
@@ -186,6 +195,7 @@ def _query(
         sfb_k_replicated=invocation.get("sfb_k_replicated", False),
         wo_a_tiled=invocation.get("wo_a_tiled", False),
         wo_b_tiled=invocation.get("wo_b_tiled", False),
+        rhs_prefetch_ready=rhs_prefetch_ready,
         codegen=FrozenMapping(
             {
                 "quant_chunks_per_program": _WO_QUANT_CHUNKS_PER_PROGRAM,
@@ -235,6 +245,10 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     requires the exact planned count and preserves decode specialization.
     Packed loaders may declare ``sfb_k_replicated``, ``wo_a_tiled`` and ``wo_b_tiled`` in
     ``invocation``; binding verifies those weight-layout contracts.
+    ``invocation["rhs_prefetch_ready"]=True`` declares that WO-B weights and
+    scales are ready before a dependent launch and remain unchanged until
+    completion, opting A16 TC-GEMV WO-B into pre-wait RHS prefetch when
+    consumer PDL is enabled.
     """
     if not isinstance(caps, WOProjectionScratchCaps):
         raise TypeError("caps must be WOProjectionScratchCaps")
@@ -314,6 +328,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def ordinary_states(config, device):
         key = (
             device.identity,
+            getattr(device, "l2_cache_size", None),
             config.wo_a_mma_tiler_mn,
             config.wo_b_mma_tiler_mn,
             config.wo_a_tile_k,
@@ -403,7 +418,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 a_241, a_sk = prefill_variant_flags(config.wo_a_prefill_variant)
                 a_options["_prefill_atom_241_override"] = a_241
                 a_options["_prefill_streamk_override"] = a_sk
-            a_lowering = _lower_query(a_query, device.identity, a_options)
+            a_lowering = _lower_query(a_query, device, a_options)
             if (
                 not use_fused_b
                 and caps.dtype == torch.bfloat16
@@ -440,7 +455,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                         device="meta",
                     ),
                 )
-                a_lowering = _lower_query(a_query, device.identity, a_quant_options)
+                a_lowering = _lower_query(a_query, device, a_quant_options)
             b_options = {}
             if config.wo_b_mma_tiler_mn is not None:
                 b_options["mma_tiler_mn"] = config.wo_b_mma_tiler_mn
@@ -463,9 +478,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 b_options["_prefill_atom_241_override"] = b_241
                 b_options["_prefill_streamk_override"] = b_sk
             b_lowering = (
-                _lower_query(b_query, device.identity, b_options)
+                _lower_query(b_query, device, b_options)
                 if b_options
-                else _default_lowering(b_query, device.identity)
+                else _default_lowering(b_query, device)
             )
             ordinary[key] = (a_lowering, b_lowering)
         return ordinary[key]
@@ -582,6 +597,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             config.wo_b_dsmem,
         )
 
+    def _a16_wob_kwargs():
+        return {"rhs_prefetch_ready": True} if query.rhs_prefetch_ready else {}
+
     def compile_jobs(config, device):
         if config.backend == "a16_tc_gemv":
             return (
@@ -594,6 +612,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     "b12x.gemm.wo_projection._preparation:compile_a16_wo_b",
                     CompileJob.DEVICE_ORDINAL,
                     *_a16_wob_args(config),
+                    **_a16_wob_kwargs(),
                 ),
             )
         a_lowering, b_lowering = ordinary_states(config, device)
@@ -639,7 +658,9 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         config = selection.config
         if config.backend == "a16_tc_gemv":
             a_fn = compile_a16_wo_a(device.ordinal, *_a16_woa_args(config))
-            b_fn = compile_a16_wo_b(device.ordinal, *_a16_wob_args(config))
+            b_fn = compile_a16_wo_b(
+                device.ordinal, *_a16_wob_args(config), **_a16_wob_kwargs()
+            )
             load_programs(a_fn)
             load_programs(b_fn)
             woa_uses_dsmem = bool(

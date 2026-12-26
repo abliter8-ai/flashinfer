@@ -23,6 +23,10 @@ from b12x._lib.utils.device import (
 )
 from b12x.preparation.types import Plan, require_prepared
 from ._cuda_ipc import CudaRTError, CudaRTLibrary
+from ._oneshot_transports import (
+    _PAYLOAD_READY_TRANSPORTS,
+    _is_tagged_plain_transport,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -282,13 +286,31 @@ def _payload_ready_supported(*, device, exchange_group, world_size):
     )[0]
 
 
-def _transport_policy_contract() -> tuple[bool, bool, bool, bool, bool]:
+def _normalize_include_tagged_storage(
+    include_tagged_storage: Optional[bool],
+) -> Optional[bool]:
+    if include_tagged_storage is None:
+        return None
+    if not isinstance(include_tagged_storage, bool):
+        raise TypeError("include_tagged_storage must be a bool or None")
+    return include_tagged_storage
+
+
+def _transport_policy_contract(
+    *,
+    include_tagged_storage: Optional[bool] = None,
+) -> tuple[bool, bool, bool, bool, bool]:
     """Values that must agree across ranks before IPC storage is allocated."""
 
+    tagged_override = _normalize_include_tagged_storage(include_tagged_storage)
     return (
         _push_mode_enabled(),
         _tp2_remote_push_enabled(),
-        _tp2_plain_remote_push_enabled(),
+        (
+            _tp2_plain_remote_push_enabled()
+            if tagged_override is None
+            else tagged_override
+        ),
         _tp4_remote_push_enabled(),
         _tp8_owner_reduce_enabled(),
     )
@@ -2197,7 +2219,6 @@ class _CuTeOneshotBackend:
             blocks = plan.blocks
             size_packs = plan.size_packs
             device_index = plan.device_index
-            from ._collective_tuning import _PAYLOAD_READY_TRANSPORTS
 
             plain_region_packs = (
                 plan.payload_ready_region_packs
@@ -2464,6 +2485,7 @@ class PCIeOneshotAllReduce:
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
         stream_affine: bool = True,
+        include_tagged_storage: Optional[bool] = None,
     ):
         resolved_group = _resolve_exchange_group(exchange_group, process_group)
 
@@ -2487,7 +2509,9 @@ class PCIeOneshotAllReduce:
             normalized_eager_bytes = (
                 None if eager_buffer_bytes is None else int(eager_buffer_bytes)
             )
-            normalized_transport_policy = _transport_policy_contract()
+            normalized_transport_policy = _transport_policy_contract(
+                include_tagged_storage=include_tagged_storage
+            )
             if normalized_world_size not in SUPPORTED_WORLD_SIZES:
                 raise ValueError(f"unsupported world size {normalized_world_size}")
             if not 0 <= normalized_rank < normalized_world_size:
@@ -2817,6 +2841,7 @@ class PCIeOneshotAllReduce:
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
         stream_affine: bool = True,
+        include_tagged_storage: Optional[bool] = None,
     ) -> "PCIeOneshotAllReduce":
         return cls(
             rank=rank,
@@ -2832,6 +2857,7 @@ class PCIeOneshotAllReduce:
             rank_data_bytes=rank_data_bytes,
             ext_module=ext_module,
             stream_affine=stream_affine,
+            include_tagged_storage=include_tagged_storage,
         )
 
     @classmethod
@@ -2845,6 +2871,7 @@ class PCIeOneshotAllReduce:
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
         stream_affine: bool = True,
+        include_tagged_storage: Optional[bool] = None,
     ) -> "PCIeOneshotAllReduce":
         rank = dist.get_rank(group=exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
@@ -2854,7 +2881,9 @@ class PCIeOneshotAllReduce:
             normalized_eager_bytes = int(eager_buffer_bytes)
             normalized_max_size = int(max_size)
             normalized_rank_data_bytes = int(rank_data_bytes)
-            normalized_transport_policy = _transport_policy_contract()
+            normalized_transport_policy = _transport_policy_contract(
+                include_tagged_storage=include_tagged_storage
+            )
             if world_size not in SUPPORTED_WORLD_SIZES:
                 raise ValueError(f"unsupported world size {world_size}")
             if device_obj.type != "cuda":
@@ -2987,6 +3016,7 @@ class PCIeOneshotAllReduce:
         rank_data_bytes: int = DEFAULT_RANK_DATA_BYTES,
         ext_module=None,
         stream_affine: bool = True,
+        include_tagged_storage: Optional[bool] = None,
     ) -> "PCIeOneshotAllReduce":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -2998,6 +3028,7 @@ class PCIeOneshotAllReduce:
             rank_data_bytes=rank_data_bytes,
             ext_module=ext_module,
             stream_affine=stream_affine,
+            include_tagged_storage=include_tagged_storage,
         )
 
     @staticmethod
@@ -3342,6 +3373,11 @@ class PCIeOneshotAllReduce:
             return
         self._bind_stream_key(_current_stream_key(self.device, stream))
 
+    @property
+    def include_tagged_storage(self) -> bool:
+        """Whether this channel reserves tagged plain peer-push staging shards."""
+        return self._eager_ptrs is not None and bool(self._transport_policy[2])
+
     def should_allreduce(self, inp: torch.Tensor) -> bool:
         if self._closed:
             return False
@@ -3537,8 +3573,53 @@ class PCIeOneshotAllReduce:
             raise RuntimeError(
                 "oneshot graph resources were not bound during preparation"
             )
+
+        eager_transport = str(call.get("eager_transport", "pull"))
+        if eager_transport != "pull":
+            raise ValueError(
+                f"plain oneshot eager transport must be 'pull', got {eager_transport!r}"
+            )
+        transport = str(call["transport"])
+        if _is_tagged_plain_transport(transport):
+            if (
+                not bool(state.transport_policy[2])
+                or state.plain_remote_push_region_packs <= 0
+            ):
+                raise ValueError(
+                    f"tagged transport {transport!r} requires allocated tagged storage"
+                )
+            if transport.startswith("tp2_remote_push") and state.world_size != 2:
+                raise ValueError(
+                    f"tagged transport {transport!r} requires world_size == 2"
+                )
+            call_region_packs = int(call.get("remote_push_region_packs", 0))
+            if call_region_packs != state.plain_remote_push_region_packs:
+                raise ValueError(
+                    f"tagged transport {transport!r} remote_push_region_packs "
+                    f"({call_region_packs}) does not match runtime allocation "
+                    f"({state.plain_remote_push_region_packs})"
+                )
+            region_packs = state.plain_remote_push_region_packs
+        elif transport in _PAYLOAD_READY_TRANSPORTS:
+            if state.plain_payload_ready_region_packs <= 0:
+                raise ValueError(
+                    f"payload-ready transport {transport!r} requires allocated "
+                    "payload-ready storage"
+                )
+            call_pr_packs = int(call.get("payload_ready_region_packs", 0))
+            if call_pr_packs != state.plain_payload_ready_region_packs:
+                raise ValueError(
+                    f"payload-ready transport {transport!r} payload_ready_region_packs "
+                    f"({call_pr_packs}) does not match runtime allocation "
+                    f"({state.plain_payload_ready_region_packs})"
+                )
+            region_packs = state.plain_payload_ready_region_packs
+        elif transport == "pull":
+            region_packs = 0
+        else:
+            raise ValueError(f"unsupported plain oneshot transport {transport!r}")
+
         table_address, _ = self._ext._select_table(state, inp.data_ptr())
-        from ._collective_tuning import _PAYLOAD_READY_TRANSPORTS
 
         kwargs: dict[str, int] = {}
         if has_addend:
@@ -3553,11 +3634,7 @@ class PCIeOneshotAllReduce:
                 inp.data_ptr(),
                 out.data_ptr(),
                 call["size_packs"],
-                (
-                    call["payload_ready_region_packs"]
-                    if call["transport"] in _PAYLOAD_READY_TRANSPORTS
-                    else call["remote_push_region_packs"]
-                ),
+                region_packs,
                 int(state.eager_buffer_bytes or 0) // 16,
                 *plan.remote_push_slot_ptrs,
                 call["blocks"] if state.device_slot_selection else call["eager_blocks"],
@@ -4023,6 +4100,7 @@ class PCIeOneshotAllReducePool:
         ipc: Optional[CudaRTLibrary] = None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        include_tagged_storage: Optional[bool] = None,
         channel_factory: Optional[
             Callable[[Optional[int]], PCIeOneshotAllReduce]
         ] = None,
@@ -4038,7 +4116,9 @@ class PCIeOneshotAllReducePool:
             normalized_rank_data_bytes = int(rank_data_bytes)
             normalized_single_channel = bool(single_channel)
             normalized_max_concurrent_channels = int(max_concurrent_channels)
-            normalized_transport_policy = _transport_policy_contract()
+            normalized_transport_policy = _transport_policy_contract(
+                include_tagged_storage=include_tagged_storage
+            )
             if normalized_world_size not in SUPPORTED_WORLD_SIZES:
                 raise ValueError(f"unsupported world size {normalized_world_size}")
             if not 0 <= normalized_rank < normalized_world_size:
@@ -4188,6 +4268,11 @@ class PCIeOneshotAllReducePool:
             if self.single_channel:
                 self.prepare_channels((_SINGLE_CHANNEL_ID,))
 
+    @property
+    def include_tagged_storage(self) -> bool:
+        """Whether pool channels reserve tagged plain peer-push staging shards."""
+        return bool(self._transport_policy[2])
+
     @classmethod
     def from_exchange_group(
         cls,
@@ -4201,6 +4286,7 @@ class PCIeOneshotAllReducePool:
         ipc=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        include_tagged_storage: Optional[bool] = None,
     ) -> "PCIeOneshotAllReducePool":
         return cls(
             rank=dist.get_rank(group=exchange_group),
@@ -4214,6 +4300,7 @@ class PCIeOneshotAllReducePool:
             ipc=ipc,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
+            include_tagged_storage=include_tagged_storage,
         )
 
     @classmethod
@@ -4229,6 +4316,7 @@ class PCIeOneshotAllReducePool:
         ext_module=None,
         single_channel: bool = False,
         max_concurrent_channels: int = 1,
+        include_tagged_storage: Optional[bool] = None,
     ) -> "PCIeOneshotAllReducePool":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -4241,6 +4329,7 @@ class PCIeOneshotAllReducePool:
             ext_module=ext_module,
             single_channel=single_channel,
             max_concurrent_channels=max_concurrent_channels,
+            include_tagged_storage=include_tagged_storage,
         )
 
     def _new_channel(self, stream_key: Optional[int]) -> PCIeOneshotAllReduce:

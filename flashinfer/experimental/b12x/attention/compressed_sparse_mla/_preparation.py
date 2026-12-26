@@ -21,6 +21,7 @@ from b12x._lib.scratch_layout import (
     wo_mxfp8_row_storage_shapes,
     wo_mxfp8_row_views_from_bases,
 )
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.mla.compressed_reference import (
     COMPRESSED_SPARSE_MLA_HEAD_DIM,
@@ -555,9 +556,7 @@ def _lower_launch(
             swa_page_size=query.swa_page_size,
             workspace=binding.scratch,
             sm_count=(
-                torch.cuda.get_device_properties(device).multi_processor_count
-                if sm_count is None
-                else sm_count
+                int(get_active_sm_count(device)) if sm_count is None else sm_count
             ),
             indexed_k_cache=indexed,
             indexed_indices=binding.indexed_indices,
@@ -884,9 +883,14 @@ class _CompressedSparseMlaPrograms:
 def _compressed_sparse_mla_pdl_key(
     query_payload, config_payload, ordinal, sm_count=None
 ):
-    del config_payload, sm_count
+    del sm_count
     mode = query_payload.get("mode") if isinstance(query_payload, Mapping) else None
-    is_prefill = mode in ("extend", "verify", "draft_extend")
+    single_pass = (
+        bool(config_payload.get("single_pass"))
+        if isinstance(config_payload, Mapping)
+        else False
+    )
+    is_prefill = mode in ("extend", "verify", "draft_extend") or single_pass
     return (
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_DECODE_PDL", default=True

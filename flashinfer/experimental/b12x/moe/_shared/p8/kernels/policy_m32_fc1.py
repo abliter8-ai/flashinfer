@@ -51,10 +51,12 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             rate.symbol_bits not in (2, 3, 4, 5)
             and rate != TrellisRateDescriptor.pair25()
         ):
-            raise ValueError(
-                "coupled P8 FC1 supports K2, K3, K4, K5 or p25 streams"
-            )
-        if bool(per_expert_rates) and rate.operands_per_symbol == 1 and rate.symbol_bits == 5:
+            raise ValueError("coupled P8 FC1 supports K2, K3, K4, K5 or p25 streams")
+        if (
+            bool(per_expert_rates)
+            and rate.operands_per_symbol == 1
+            and rate.symbol_bits == 5
+        ):
             raise ValueError(
                 "P8 per-expert rates support only K2, p25, K3, and K4 "
                 "(rate codes 0..3); K5 requires a uniform-rate stream"
@@ -62,7 +64,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         super().__init__(full_coupled=True, trellis_bits=rate)
         self.per_expert_rates = bool(per_expert_rates)
         # GateFP16+upFP16 and transformedFP32 each occupy 512 bytes/row.
-        # 3 stages at K4 occupy 40,320 B (<= 48 KiB at 2 CTAs/SM = 376 CTAs),
+        # 3 stages at K4 occupy 40,320 B (<= 48 KiB at 2 CTAs/SM),
         # enabling 3-stage single-barrier cp.async across all four expert rates.
         self.shared_bytes = max(
             self.p8_pipeline_stages * self.stage_bytes,
@@ -101,8 +103,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        """FC1-only 376-CTA grid for the 188-SM target; other phase grids are unchanged."""
+        """Launch persistent M32/N128 FC1 at 2 CTAs per active cluster."""
 
+        sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
         self.kernel(
             cute.recast_tensor(packed_a_storage, cutlass.Uint32),
             scale_storage,
@@ -124,7 +129,7 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             intermediate_tiles,
             packed_w13_tiles,
         ).launch(
-            grid=(1, 1, 376),
+            grid=(1, 1, sm_budget * Int32(2)),
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=2,
             preferred_smem_carveout=100,

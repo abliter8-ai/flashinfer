@@ -96,13 +96,14 @@ def discovery_key(candidates, device):
     identity = device.identity
     header = digest(
         {
-            "schema": 3,
+            "schema": 4,
             "target": (
                 identity.vendor,
                 identity.compute_capability,
                 identity.sm_count,
                 device.max_shared_memory_per_block,
                 device.max_shared_memory_per_multiprocessor,
+                device.l2_cache_size,
             ),
             "compiler": _compiler_context(identity.compute_capability),
             "sources": sources,

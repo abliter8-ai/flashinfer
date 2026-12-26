@@ -14,10 +14,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 
-__all__ = ["P8_LAUNCH_AXES", "P8LaunchConfig", "default_rp2_stride"]
+__all__ = [
+    "P8_ARM_MODES",
+    "P8_LAUNCH_AXES",
+    "P8_MAX_DIRECT_TOKENS",
+    "P8LaunchConfig",
+    "default_rp2_stride",
+]
+
+#: Execution-arm overrides accepted by :class:`P8LaunchConfig`.
+#: ``"auto"`` follows the runtime's ``rp2_direct_max_tokens`` cutoff;
+#: ``"direct"`` forces the RP2 direct small-M arm; ``"grouped"`` forces the
+#: grouped arm.
+P8_ARM_MODES = ("auto", "direct", "grouped")
+#: Largest token count accepted by the RP2 direct arm (matches
+#: ``P8NativeTPMoE``'s ``rp2_direct_max_tokens`` bound).
+P8_MAX_DIRECT_TOKENS = 192
 
 #: Axes whose value specializes a compiled program.
 COMPILE_AXES = (
+    "arm",
     "direct_tile_m",
     "grouped_tile_m",
     "fc1_pipeline_stages",
@@ -27,6 +43,7 @@ COMPILE_AXES = (
 #: Axes read only at launch, so racing them compiles nothing new.
 RUNTIME_AXES = ("mac",)
 P8_LAUNCH_AXES = ("backend",) + COMPILE_AXES + RUNTIME_AXES
+_INT_AXES = tuple(name for name in P8_LAUNCH_AXES[1:] if name != "arm")
 
 #: Direct RP2 tile M values the kernels accept; 0 keeps the tile policy.
 _DIRECT_TILES = (0, 16, 32)
@@ -50,15 +67,19 @@ def default_rp2_stride(routed: int) -> int:
 class P8LaunchConfig:
     """One complete P8 launch configuration.
 
-    ``direct_tile_m`` and ``grouped_tile_m`` are the tile M of the RP2 direct
-    arm and of the grouped arm (0: the tile policy's choice for the row count).
-    ``fc1_pipeline_stages`` and ``fc1_warps`` specialize the direct arm's FC1
-    owner, ``rp2_stride`` the distance between its high and residual carriers,
-    and ``mac`` the resident-grid cap (0: the runtime's own cap, which is its
-    grid policy, or the cap it pins at construction).
+    ``arm`` selects the execution arm (``"auto"`` follows the runtime's
+    ``rp2_direct_max_tokens`` policy, ``"direct"`` selects the RP2 direct arm,
+    and ``"grouped"`` selects the grouped arm). ``direct_tile_m`` and
+    ``grouped_tile_m`` are the tile M of the RP2 direct arm and of the grouped
+    arm (0: the tile policy's choice for the row count). ``fc1_pipeline_stages``
+    and ``fc1_warps`` specialize the direct arm's FC1 owner, ``rp2_stride`` the
+    distance between its high and residual carriers, and ``mac`` the
+    resident-grid cap (0: the runtime's own cap, which is its grid policy, or
+    the cap it pins at construction).
     """
 
     backend: str = "trellismx_p8"
+    arm: str = "auto"
     direct_tile_m: int = 0
     grouped_tile_m: int = 0
     fc1_pipeline_stages: int = 2
@@ -69,7 +90,11 @@ class P8LaunchConfig:
     def __post_init__(self) -> None:
         if self.backend != "trellismx_p8":
             raise ValueError(f"unsupported P8 backend {self.backend!r}")
-        for name in P8_LAUNCH_AXES[1:]:
+        if type(self.arm) is not str:
+            raise TypeError("P8 launch axis arm must be a string")
+        if self.arm not in P8_ARM_MODES:
+            raise ValueError(f"P8 arm must be one of {P8_ARM_MODES}; got {self.arm!r}")
+        for name in _INT_AXES:
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"P8 launch axis {name} must be an integer")
         if self.direct_tile_m not in _DIRECT_TILES:
@@ -105,12 +130,18 @@ class P8LaunchConfig:
     @classmethod
     def from_config(cls, payload) -> "P8LaunchConfig":
         expected = {field.name for field in fields(cls)}
-        if set(payload) != expected:
+        optional = {"arm"}
+        keys = set(payload)
+        extra = keys - expected
+        missing = expected - keys - optional
+        if extra or missing:
             raise ValueError(
-                "P8 launch config fields must be exactly "
-                f"{sorted(expected)}; got {sorted(payload)}"
+                "P8 launch config fields must match "
+                f"{sorted(expected)} (with 'arm' optional); got {sorted(payload)}"
             )
-        return cls(**{name: payload[name] for name in expected})
+        kwargs = {name: payload[name] for name in keys}
+        kwargs.setdefault("arm", "auto")
+        return cls(**kwargs)
 
     def to_dict(self) -> dict[str, object]:
         return {field.name: getattr(self, field.name) for field in fields(self)}

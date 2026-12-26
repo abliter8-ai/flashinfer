@@ -188,10 +188,18 @@ def test_sm121_single_split_budget_disables_split_kv(
 
 
 def test_audit_exposes_split_kv_knob_and_preserves_legacy_split_baseline() -> None:
-    assert _tuning.TUNING.candidate_contract_version == 10
-    assert [k.name for k in _tuning.TUNING.knobs] == ["head_splits", "split_kv"]
+    assert _tuning.TUNING.candidate_contract_version == 12
+    assert [k.name for k in _tuning.TUNING.knobs] == [
+        "head_splits",
+        "split_kv",
+        "max_splits",
+        "stage_rows",
+        "num_stages",
+    ]
 
-    # Non-causal windowed drafter on SM121: default is unsplit, audit reaches split_kv=True.
+    # Non-causal windowed drafter on SM121: default_config is unsplit, while
+    # default effort races a bounded neighborhood including split_kv=True with
+    # a runtime-bound max_splits wave ladder and stage_rows=32.
     q_nc = _query(max_batch=2, max_q_per_req=8, window_left=1023, causal=False)
     default_nc = _tuning.TUNING.default_config(q_nc, SM121)
     assert (default_nc.split_kv, default_nc.max_splits) == (False, 1)
@@ -199,22 +207,27 @@ def test_audit_exposes_split_kv_knob_and_preserves_legacy_split_baseline() -> No
         c
         for _, c in _tuning.TUNING.choices(replace(q_nc, autotune_effort="off"), SM121)
     } == {default_nc}
-    assert {c for _, c in _tuning.TUNING.choices(q_nc, SM121)} == {default_nc}
+    default_choices_nc = {c for _, c in _tuning.TUNING.choices(q_nc, SM121)}
+    assert default_nc in default_choices_nc
+    assert {c.split_kv for c in default_choices_nc} == {False, True}
+    assert {c.stage_rows for c in default_choices_nc} == {16, 32}
+    assert len({_preparation._compile_key(q_nc, c) for c in default_choices_nc}) <= 10
     audit_nc = {
         c
         for _, c in _tuning.TUNING.choices(
             replace(q_nc, autotune_effort="audit"), SM121
         )
     }
-    assert default_nc in audit_nc
+    assert default_choices_nc <= audit_nc
     assert {c.split_kv for c in audit_nc} == {False, True}
+    assert {c.stage_rows for c in audit_nc} == {16, 32}
     assert replace(default_nc, split_kv=True, max_splits=12) in audit_nc
     for cfg in audit_nc:
         _tuning.validate_config(q_nc, cfg, SM121)
         if not cfg.split_kv:
             assert cfg.max_splits == 1
         else:
-            assert cfg.max_splits == _tuning._split_budget(q_nc, cfg.head_splits)
+            assert 2 <= cfg.max_splits <= _tuning.MAX_SPLITS
 
     # Full-context causal decode on SM121: default stays split, audit also reaches split_kv=False.
     q_full = _query(max_batch=1, max_q_per_req=1, window_left=-1, causal=True)

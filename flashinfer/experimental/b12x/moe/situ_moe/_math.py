@@ -9,7 +9,7 @@ from typing import Tuple
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint8, Uint32, const_expr
+from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64, const_expr
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -18,8 +18,6 @@ from b12x._lib.intrinsics.atomics import st_shared_u32
 from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
-    ld_global_nc_u32,
-    ld_global_nc_v4_u32,
     st_shared_u8,
     st_shared_v4_u32,
 )
@@ -236,19 +234,19 @@ def ld_shared_u8(addr: Int32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def ld_global_nc_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
+def create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
+    """Synthesize an L2 evict-first cache descriptor for one-pass streaming loads.
+
+    Descriptor synthesis touches no memory, so keeping ``has_side_effects=False``
+    allows LLVM and ptxas to hoist one uniform register pair per CTA across all
+    streaming weight and scale loads.
+    """
+    return Uint64(
         llvm.inline_asm(
-            T.i32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .u8 b;
-                ld.global.nc.u8 b, [$1];
-                cvt.u32.u8 $0, b;
-            }
-            """,
-            "=r,l",
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+            "=l",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -259,17 +257,161 @@ def ld_global_nc_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def create_l2_evict_normal_policy(*, loc=None, ip=None) -> Uint64:
+    """Synthesize an L2 evict-normal cache descriptor for multi-pass reuse.
+
+    Used by decode kernels when an active expert receives more routes than fit in
+    one ``token_chunk`` SMEM pass (``count > token_chunk``) so weights remain
+    L2-resident across consecutive chunk passes.
+    """
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_l2evict_u8(
+    addr: Int64, policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 8 bits via the read-only path with L2 cache hint, zero-extended to u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u8 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_l2evict_u16_zext_u32(
+    addr: Int64, policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 16 bits via the read-only path with L2 cache hint, zero-extended to u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u16 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_l2evict_u32(
+    addr: Int64, policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 32 bits via the read-only path with L2 cache hint."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint64(policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u32 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_l2evict_v2_u32(
+    addr: Int64, policy: Uint64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Load 64 bits via the read-only path with L2 cache hint."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L2::cache_hint.v2.u32 {$0, $1}, [$2], $3;",
+        "=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def ld_global_nc_l2evict_v4_u32(
-    addr: Int64, policy: cutlass.Uint64, *, loc=None, ip=None
+    addr: Int64, policy: Uint64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
     """16B streaming global load with L2::evict_first cache policy (preserves L2 activations)."""
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [
             Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Uint64(policy).ir_value(loc=loc, ip=ip),
+            Uint64(policy).ir_value(loc=loc, ip=ip),
         ],
         "ld.global.nc.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ld_global_nc_noalloc_l2evict_v4_u32(
+    addr: Int64, policy: Uint64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """16B streaming global load with L1::no_allocate and L2::evict_first cache policy."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
         "=r,=r,=r,=r,l,l",
         has_side_effects=True,
         is_align_stack=False,
@@ -363,6 +505,7 @@ def expand_csf_slab_to_smem(
     threads: cutlass.Constexpr,
     slabs: cutlass.Constexpr,
     cols: cutlass.Constexpr,
+    l2_policy: Uint64,
 ):
     """Cooperatively decode one 16-row NVFP4 CSF slab directly into shared memory.
 
@@ -390,11 +533,14 @@ def expand_csf_slab_to_smem(
             if idx < Int32(total_words):
                 local_row = idx // Int32(words_per_row)
                 word_col = idx - local_row * Int32(words_per_row)
-                base_u8 = ld_global_nc_u8(slab_base_ptr + Int64(local_row))
-                p_word = ld_global_nc_u32(
+                base_u8 = ld_global_nc_l2evict_u8(
+                    slab_base_ptr + Int64(local_row), l2_policy
+                )
+                p_word = ld_global_nc_l2evict_u32(
                     slab_base_ptr
                     + Int64(16)
-                    + Int64(local_row * half_cols + word_col * Int32(4))
+                    + Int64(local_row * half_cols + word_col * Int32(4)),
+                    l2_policy,
                 )
                 b0 = (base_u8 + (p_word & Uint32(0xF))) & Uint32(0xFF)
                 b1 = (base_u8 + ((p_word >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
@@ -417,8 +563,12 @@ def expand_csf_slab_to_smem(
             if idx < Int32(total_pairs):
                 local_row = idx // Int32(half_cols)
                 pair_col = idx - local_row * Int32(half_cols)
-                base_u8 = ld_global_nc_u8(slab_base_ptr + Int64(local_row))
-                packed = ld_global_nc_u8(slab_base_ptr + Int64(16 + idx))
+                base_u8 = ld_global_nc_l2evict_u8(
+                    slab_base_ptr + Int64(local_row), l2_policy
+                )
+                packed = ld_global_nc_l2evict_u8(
+                    slab_base_ptr + Int64(16 + idx), l2_policy
+                )
                 lo = (base_u8 + (packed & Uint32(0xF))) & Uint32(0xFF)
                 hi = (base_u8 + ((packed >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
                 dst_off = local_row * Int32(cols) + pair_col * Int32(2)
@@ -436,7 +586,7 @@ def expand_csf_slab_to_smem(
     slab_flat_limit = Int32(16 * cols)
     pos = exc_start + tid
     while pos < exc_end:
-        rec = ld_global_nc_u32(get_ptr_as_int64(mExc, Int64(pos)))
+        rec = ld_global_nc_l2evict_u32(get_ptr_as_int64(mExc, Int64(pos)), l2_policy)
         flat = (rec & Uint32(0xFFFFFF)).to(Int32) - slab_flat_base
         if flat >= Int32(0) and flat < slab_flat_limit:
             val = ((rec >> Uint32(24)) & Uint32(0xFF)).to(Uint8)
@@ -456,6 +606,7 @@ def load_dense_slab_to_smem(
     threads: cutlass.Constexpr,
     rows: cutlass.Constexpr,
     cols: cutlass.Constexpr,
+    l2_policy: Uint64,
 ):
     """Cooperatively load 16 rows x ``cols`` bytes of dense scales into SMEM."""
     base_off = (Int64(expert) * Int64(rows) + Int64(slab) * Int64(16)) * Int64(cols)
@@ -466,7 +617,9 @@ def load_dense_slab_to_smem(
         for it in cutlass.range_constexpr(iters):
             v = tid + Int32(it * threads)
             if v < Int32(total_vecs):
-                w0, w1, w2, w3 = ld_global_nc_v4_u32(base_ptr + Int64(v) * Int64(16))
+                w0, w1, w2, w3 = ld_global_nc_l2evict_v4_u32(
+                    base_ptr + Int64(v) * Int64(16), l2_policy
+                )
                 st_shared_v4_u32(smem_scales_addr + v * Int32(16), w0, w1, w2, w3)
     else:
         total_words: cutlass.Constexpr = (16 * cols) // 4
@@ -474,7 +627,9 @@ def load_dense_slab_to_smem(
         for it in cutlass.range_constexpr(iters):
             w = tid + Int32(it * threads)
             if w < Int32(total_words):
-                word = ld_global_nc_u32(base_ptr + Int64(w) * Int64(4))
+                word = ld_global_nc_l2evict_u32(
+                    base_ptr + Int64(w) * Int64(4), l2_policy
+                )
                 st_shared_u32(smem_scales_addr + w * Int32(4), word)
     cute.arch.barrier()
 

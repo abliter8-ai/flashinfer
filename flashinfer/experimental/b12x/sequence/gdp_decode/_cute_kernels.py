@@ -30,7 +30,6 @@ from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.atomics import ld_shared_v4_f32, st_shared_v4_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_v2_u32,
-    ld_global_v4_f32,
     shared_ptr_to_u32,
     st_global_v4_f32,
 )
@@ -112,6 +111,61 @@ def _pointer(tensor: torch.Tensor, dtype: type[cutlass.Numeric]) -> cute.Pointer
     )
 
 
+@dsl_user_op
+def _ld_global_cs_v4_f32(
+    addr: Int64, *, loc=None, ip=None
+) -> tuple[Float32, Float32, Float32, Float32]:
+    """Coherent 128-bit cache-streaming (evict-first) global load for recurrent state."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v4_f32(
+    addr: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Coherent 128-bit cache-streaming (evict-first) global store for recurrent state."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+            Float32(v2).ir_value(loc=loc, ip=ip),
+            Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 class _GdpDecodeKernel:
     """Packed GDP decode and speculative-verify recurrence kernel."""
 
@@ -161,7 +215,9 @@ class _GdpDecodeKernel:
             row_bytes = state_base_bytes + state_base_elem * Int64(4)
             for chunk in cutlass.range_constexpr(4):
                 col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                v0, v1, v2, v3 = ld_global_v4_f32(row_bytes + col0.to(Int64) * Int64(4))
+                v0, v1, v2, v3 = _ld_global_cs_v4_f32(
+                    row_bytes + col0.to(Int64) * Int64(4)
+                )
                 state_reg[chunk * 4 + 0] = v0
                 state_reg[chunk * 4 + 1] = v1
                 state_reg[chunk * 4 + 2] = v2
@@ -188,7 +244,7 @@ class _GdpDecodeKernel:
             row_bytes = state_base_bytes + state_base_elem * Int64(4)
             for chunk in cutlass.range_constexpr(4):
                 col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                st_global_v4_f32(
+                _st_global_cs_v4_f32(
                     row_bytes + col0.to(Int64) * Int64(4),
                     state_reg[chunk * 4 + 0],
                     state_reg[chunk * 4 + 1],
@@ -725,7 +781,9 @@ class _GdpCommitKernel:
             row_bytes = state_base_bytes + state_base_elem * Int64(4)
             for chunk in cutlass.range_constexpr(4):
                 col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                v0, v1, v2, v3 = ld_global_v4_f32(row_bytes + col0.to(Int64) * Int64(4))
+                v0, v1, v2, v3 = _ld_global_cs_v4_f32(
+                    row_bytes + col0.to(Int64) * Int64(4)
+                )
                 state_reg[chunk * 4 + 0] = v0
                 state_reg[chunk * 4 + 1] = v1
                 state_reg[chunk * 4 + 2] = v2
@@ -752,7 +810,7 @@ class _GdpCommitKernel:
             row_bytes = state_base_bytes + state_base_elem * Int64(4)
             for chunk in cutlass.range_constexpr(4):
                 col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                st_global_v4_f32(
+                _st_global_cs_v4_f32(
                     row_bytes + col0.to(Int64) * Int64(4),
                     state_reg[chunk * 4 + 0],
                     state_reg[chunk * 4 + 1],
@@ -1012,7 +1070,9 @@ class _GdpMultiLayerCommitKernel:
             row_bytes = state_base_bytes + state_base_elem * Int64(4)
             for chunk in cutlass.range_constexpr(4):
                 col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                v0, v1, v2, v3 = ld_global_v4_f32(row_bytes + col0.to(Int64) * Int64(4))
+                v0, v1, v2, v3 = _ld_global_cs_v4_f32(
+                    row_bytes + col0.to(Int64) * Int64(4)
+                )
                 state_reg[chunk * 4 + 0] = v0
                 state_reg[chunk * 4 + 1] = v1
                 state_reg[chunk * 4 + 2] = v2
@@ -1039,7 +1099,7 @@ class _GdpMultiLayerCommitKernel:
             row_bytes = state_base_bytes + state_base_elem * Int64(4)
             for chunk in cutlass.range_constexpr(4):
                 col0 = key_lane * Int32(4) + Int32(chunk * 32)
-                st_global_v4_f32(
+                _st_global_cs_v4_f32(
                     row_bytes + col0.to(Int64) * Int64(4),
                     state_reg[chunk * 4 + 0],
                     state_reg[chunk * 4 + 1],
@@ -1356,7 +1416,7 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
             Float32(0.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_decode.recurrent", 1, decode_key
+                "sequence.gdp_decode.recurrent", 2, decode_key
             ),
         )
 
@@ -1481,7 +1541,7 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdp_decode.commit", 1, commit_key
+                    "sequence.gdp_decode.commit", 2, commit_key
                 ),
             )
 
@@ -1560,7 +1620,7 @@ def compile_decode_kernels(query, config, ordinal: int) -> dict[str, object]:
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdp_decode.multi_layer_commit", 1, commit_key
+                    "sequence.gdp_decode.multi_layer_commit", 2, commit_key
                 ),
             )
 

@@ -119,6 +119,7 @@ class W4A16FusedMoeCompileResult:
     fc1_pipeline_stages: int = -1
     fc2_pipeline_stages: int = -1
     relu2_clamp_scale: float | None = None
+    cooperative_launch: bool = True
 
 
 @dataclass(frozen=True)

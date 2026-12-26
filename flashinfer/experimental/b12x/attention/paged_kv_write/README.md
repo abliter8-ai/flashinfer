@@ -1,15 +1,19 @@
 # Prepared paged K/V writes
 
-This experimental b12x operation writes BF16 projection rows into BF16 or
-FP8-E4M3 paged caches on SM120/SM121. Importing `b12x.attention.paged_kv_write`
-opts into the operation. Preparation compiles only the cache writer; attention
-head dimensions and attention algorithm selection do not constrain it.
+This experimental b12x operation writes BF16 projection rows into BF16,
+FP8-E4M3, or NVFP4 (`nvfp4_4o6k` / `nvfp4_4o6kv`) paged caches on SM120/SM121.
+Importing `b12x.attention.paged_kv_write` opts into the operation. Preparation
+compiles only the cache writer; attention head dimensions and attention
+algorithm selection do not constrain it.
 
 Sources have shape `[tokens, kv_heads, head_dim]`; caches have shape
-`[pages, page_size, kv_heads, head_dim]`. BF16 head dimensions must be multiples
-of eight, and FP8 dimensions multiples of sixteen. Inner strides are one;
-addresses and outer byte strides must be 16-byte aligned. Strided hybrid-cache
-views are supported. K/V may have different head dimensions.
+`[pages, page_size, kv_heads, head_dim]` (packed half-width `uint8` for NVFP4,
+with companion `k_scales`/`v_scales` of shape `[pages, page_size, kv_heads,
+head_dim // 16]`). BF16 head dimensions must be multiples of eight, and FP8 or
+NVFP4 dimensions multiples of sixteen. Inner strides are one (size-1 trailing
+dimensions accept any positive stride); addresses and outer byte strides must
+be 16-byte aligned (cache rows and sources). Strided hybrid-cache views are
+supported. K/V may have different head dimensions.
 
 Every int64 slot-map entry is `page * page_size + offset`. Negative and
 out-of-capacity destinations are skipped. Source storage must remain valid

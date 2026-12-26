@@ -45,6 +45,7 @@ import torch
 import triton
 
 from b12x._lib.compile_plan import load_programs
+from b12x._lib.utils.l2 import get_l2_cache_size
 from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
 from b12x._lib.dense_gemm.compile import (
@@ -133,6 +134,7 @@ class _DenseLowering:
     prefill_atom_241: bool | None = None
     prefill_streamk: bool | None = None
     weight_codec: str | None = None
+    l2_cache_bytes: int | None = None
 
     def to_dict(self):
         from dataclasses import asdict
@@ -193,6 +195,7 @@ def _lower_dense_gemm(
     strided_a: bool = False,
     _prefill_atom_241_override: Optional[bool] = None,
     _prefill_streamk_override: Optional[bool] = None,
+    l2_cache_bytes: Optional[int] = None,
 ) -> _DenseLowering:
     """Lower the existing joint host rules without allocating or launching."""
     a_torch, sfa_torch = lhs
@@ -212,6 +215,8 @@ def _lower_dense_gemm(
     n, _, _ = b_torch.shape
     if sm_count is None:
         sm_count = get_active_sm_count(a_torch.device)
+    if l2_cache_bytes is None and getattr(a_torch.device, "type", None) == "cuda":
+        l2_cache_bytes = get_l2_cache_size(a_torch.device)
     mxfp6_fmt_a: Optional[str] = None
     mxfp6_fmt_b: Optional[str] = None
     if ab_dtype == "float4_e2m1fn":
@@ -228,7 +233,14 @@ def _lower_dense_gemm(
             128
             if block_fp8
             else _select_mxfp8_tile_k(
-                m, n, k, expected_m, sm_count, batch=l, plain_fp8=plain_fp8
+                m,
+                n,
+                k,
+                expected_m,
+                sm_count,
+                batch=l,
+                plain_fp8=plain_fp8,
+                l2_cache_bytes=l2_cache_bytes,
             )
         )
     elif ab_dtype in ("float6_e3m2fn", "float6_e2m3fn"):
@@ -521,6 +533,7 @@ def _lower_dense_gemm(
                 n=n,
             ),
             batch=l,
+            l2_cache_bytes=l2_cache_bytes,
         )
         if mma_tiler_mn is None:
             mma_tiler_mn = default_plan.mma_tiler_mn
@@ -671,6 +684,7 @@ def _lower_dense_gemm(
         generalize_mxfp8_split_k=(is_mxfp8 and not block_fp8 and not plain_fp8),
         generalize_block_fp8_split_k=block_fp8,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+        l2_cache_bytes=l2_cache_bytes,
     )
     split_k_all_m = False
     if _split_k_slices_override is not None:
@@ -898,10 +912,12 @@ def _lower_dense_gemm(
             plain_fp8=plain_fp8,
             is_mxfp6=is_mxfp6,
             swap_ab=swap_ab,
+            l2_cache_bytes=l2_cache_bytes,
         ),
         split_k_all_m=split_k_all_m,
         prefill_atom_241=_prefill_atom_241_override,
         prefill_streamk=_prefill_streamk_override,
+        l2_cache_bytes=l2_cache_bytes,
     )
 
 
@@ -1021,6 +1037,11 @@ def _compile_dense_lowering(payload, device_ordinal):
                 prefill_atom_241=use_241,
                 device_ordinal=device_ordinal,
                 weight_codec=p.weight_codec,
+                l2_cache_bytes=(
+                    p.l2_cache_bytes
+                    if p.mma_tiler_mn == (128, 256) and not p.quantize_c
+                    else None
+                ),
             )
         programs = {"gemm": gemm}
         if split and not atomic:

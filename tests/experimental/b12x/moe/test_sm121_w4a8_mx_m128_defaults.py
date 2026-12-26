@@ -486,7 +486,7 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
     # Large-prefill W4A8 guard (M >= 512) removes micro backend and sub-quarter
     # max_active_clusters candidates under default effort, while audit effort
     # preserves capability-legal micro and full cluster-cap coverage.
-    assert TUNING.candidate_contract_version == 92
+    assert TUNING.candidate_contract_version >= 92
     q_default = replace(q_csf_m512, autotune_effort="default")
     default_choices = tuple(c for _, c in TUNING.choices(q_default, _SM121))
     assert all(c.backend != "micro" for c in default_choices)

@@ -3607,3 +3607,302 @@ def test_plain_graph_plan_key_separates_has_live_rows_and_tp4_preserves_trimmed_
     assert blocks_plain == 16
     assert threads_trimmed == 512
     assert 24 <= blocks_trimmed <= 36
+
+
+def test_include_tagged_storage_override_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH", "1")
+    assert _transport_policy_contract()[2] is True
+    assert _transport_policy_contract(include_tagged_storage=None)[2] is True
+    assert _transport_policy_contract(include_tagged_storage=False)[2] is False
+    assert _transport_policy_contract(include_tagged_storage=True)[2] is True
+
+    monkeypatch.setenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH", "0")
+    assert _transport_policy_contract()[2] is False
+    assert _transport_policy_contract(include_tagged_storage=None)[2] is False
+    assert _transport_policy_contract(include_tagged_storage=True)[2] is True
+    assert _transport_policy_contract(include_tagged_storage=False)[2] is False
+
+    for bad in (0, 1, "false", "true", []):
+        with pytest.raises(TypeError, match="include_tagged_storage"):
+            _transport_policy_contract(include_tagged_storage=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("world_size", (2, 3, 4, 6, 8, 10))
+@pytest.mark.parametrize("sentinel_supported", (False, True))
+def test_include_tagged_storage_false_reclaims_shards_and_preserves_payload_ready(
+    world_size: int,
+    sentinel_supported: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie._oneshot_preparation import _owned_resident_layout
+    from b12x.comm.pcie.pcie_oneshot import _OwnedSharedBuffer
+
+    for name in (
+        "B12X_PCIE_ONESHOT_PUSH",
+        "B12X_PCIE_TP2_REMOTE_PUSH",
+        "B12X_PCIE_TP2_PLAIN_REMOTE_PUSH",
+        "B12X_PCIE_TP4_REMOTE_PUSH",
+        "B12X_PCIE_TP8_OWNER_REDUCE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    policy_on = _transport_policy_contract(include_tagged_storage=True)
+    policy_off = _transport_policy_contract(include_tagged_storage=False)
+    shards_on = _eager_storage_shards(
+        world_size, policy_on, sentinel=sentinel_supported
+    )
+    shards_off = _eager_storage_shards(
+        world_size, policy_off, sentinel=sentinel_supported
+    )
+    assert shards_on - shards_off == 2 * (world_size - 1)
+
+    base = world_size if world_size in (4, 8) else 1
+    assert shards_off == (base + world_size if sentinel_supported else base)
+
+    capacity = 16384
+    slab_bytes = shards_off * capacity
+
+    class _CpuOneshotBackend(_CuTeOneshotBackend):
+        def init_custom_ar(self, signal_ptrs, rank_data, rank):
+            state = _make_cute_state(len(signal_ptrs))
+            state.rank_data = rank_data
+            self._states[1] = state
+            return 1
+
+    cpu_backend = _CpuOneshotBackend()
+    ptrs0 = tuple(0x100000 * (r + 1) for r in range(world_size))
+    ptrs1 = tuple(p + slab_bytes for p in ptrs0)
+    runtime = object.__new__(PCIeOneshotAllReduce)
+    runtime._initialize_prepared_state(
+        rank=0,
+        world_size=world_size,
+        device=torch.device("cpu"),
+        signal_ptrs=tuple(100 + r for r in range(world_size)),
+        eager_buffer_ptrs0=ptrs0,
+        eager_buffer_ptrs1=ptrs1,
+        eager_buffer_bytes=capacity,
+        transport_policy=policy_off,
+        owned_buffers=(
+            _OwnedSharedBuffer(
+                local_ptr=ptrs0[0],
+                peer_ptrs=ptrs0,
+                remote_ptrs=ptrs0[1:],
+                nbytes=2 * slab_bytes,
+            ),
+        ),
+        exchange_group=None,
+        ipc=None,
+        max_size=capacity,
+        rank_data_bytes=1024,
+        ext_module=cpu_backend,
+        stream_affine=False,
+        sentinel_supported=sentinel_supported,
+    )
+    assert runtime._initialize_native_runtime() is None
+    assert runtime.include_tagged_storage is False
+
+    native = cpu_backend._state(runtime._ptr)
+    assert native.plain_remote_push_region_packs == 0
+    assert native.plain_payload_ready_region_packs == (
+        base * capacity // 16 if sentinel_supported else 0
+    )
+
+    # _owned_resident_layout reports the exact reduced slab size.
+    _, slab_nbytes_off, owned_count = _owned_resident_layout(runtime, native)
+    assert owned_count == 1
+    native_on = _make_cute_state(world_size)
+    native_on.eager_buffer_bytes = capacity
+    native_on.transport_policy = policy_on
+    _, slab_nbytes_on, _ = _owned_resident_layout(runtime, native_on)
+    assert slab_nbytes_on - slab_nbytes_off == 4 * (world_size - 1) * capacity
+
+    # TP=2 plain routing drops oversized graph remote-push when tagged storage is off,
+    # while the same in-capacity tensor routes when tagged storage is enabled.
+    if world_size == 2:
+        inp = torch.empty((1, 4096), dtype=torch.bfloat16)  # 8 KiB <= 16 KiB max_size
+        assert runtime.should_allreduce(inp) is True
+        assert not runtime.should_route_plain_allreduce(
+            inp, generic_max_bytes=1024, graph_capture=True
+        )
+        runtime_on = object.__new__(PCIeOneshotAllReduce)
+        runtime_on._initialize_prepared_state(
+            rank=0,
+            world_size=world_size,
+            device=torch.device("cpu"),
+            signal_ptrs=tuple(100 + r for r in range(world_size)),
+            eager_buffer_ptrs0=ptrs0,
+            eager_buffer_ptrs1=ptrs1,
+            eager_buffer_bytes=capacity,
+            transport_policy=policy_on,
+            owned_buffers=(),
+            exchange_group=None,
+            ipc=None,
+            max_size=capacity,
+            rank_data_bytes=1024,
+            ext_module=_CpuOneshotBackend(),
+            stream_affine=False,
+            sentinel_supported=sentinel_supported,
+        )
+        assert runtime_on._initialize_native_runtime() is None
+        assert runtime_on.include_tagged_storage is True
+        assert runtime_on.should_allreduce(inp) is True
+        assert runtime_on.should_route_plain_allreduce(
+            inp, generic_max_bytes=1024, graph_capture=True
+        )
+
+
+def test_direct_constructors_and_pool_honor_include_tagged_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH", "1")
+    ext = _FakeExt()
+    runtime = PCIeOneshotAllReduce(
+        rank=0,
+        world_size=3,
+        device=torch.device("cpu"),
+        signal_ptrs=(100, 200, 300),
+        eager_buffer_ptrs0=(0x1000, 0x2000, 0x3000),
+        eager_buffer_ptrs1=(0x5000, 0x6000, 0x7000),
+        eager_buffer_bytes=4096,
+        max_size=4096,
+        ext_module=ext,
+        include_tagged_storage=False,
+    )
+    assert runtime.include_tagged_storage is False
+    assert runtime._transport_policy[2] is False
+
+    from_ipc_runtime = PCIeOneshotAllReduce.from_ipc(
+        rank=0,
+        world_size=3,
+        device=torch.device("cpu"),
+        signal_ptrs=(100, 200, 300),
+        eager_buffer_ptrs0=(0x1000, 0x2000, 0x3000),
+        eager_buffer_ptrs1=(0x5000, 0x6000, 0x7000),
+        eager_buffer_bytes=4096,
+        max_size=4096,
+        ext_module=ext,
+        include_tagged_storage=False,
+    )
+    assert from_ipc_runtime.include_tagged_storage is False
+    assert from_ipc_runtime._transport_policy[2] is False
+
+    # Non-staged direct channels (no eager buffers) never reserve tagged storage.
+    unstaged_runtime = PCIeOneshotAllReduce(
+        rank=0,
+        world_size=3,
+        device=torch.device("cpu"),
+        signal_ptrs=(100, 200, 300),
+        max_size=4096,
+        ext_module=ext,
+        include_tagged_storage=True,
+    )
+    assert unstaged_runtime.include_tagged_storage is False
+
+    pool = PCIeOneshotAllReducePool(
+        rank=0,
+        world_size=3,
+        device=torch.device("cpu"),
+        include_tagged_storage=False,
+        channel_factory=lambda _stream_key: runtime,
+    )
+    assert pool.include_tagged_storage is False
+    assert pool._transport_policy[2] is False
+    assert pool._eager_storage_shards == 1
+
+    with pytest.raises(TypeError, match="include_tagged_storage"):
+        PCIeOneshotAllReducePool(
+            rank=0,
+            world_size=3,
+            device=torch.device("cpu"),
+            include_tagged_storage="no",  # type: ignore[arg-type]
+            channel_factory=lambda _stream_key: runtime,
+        )
+
+
+@pytest.mark.parametrize("has_live_rows", (False, True))
+@pytest.mark.parametrize(
+    "transport,world_size",
+    (
+        ("remote_push_ll", 3),
+        ("remote_push_simple", 3),
+        ("tp2_remote_push", 2),
+        ("tp2_remote_push_simple", 2),
+        ("tp2_remote_push_stream", 2),
+        ("remote_push_full", 3),
+        ("remote_push_rsag", 3),
+    ),
+)
+def test_tagged_launchers_fail_closed_without_tagged_storage(
+    transport: str,
+    world_size: int,
+    has_live_rows: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.comm.pcie import _oneshot_cute as kernels
+
+    monkeypatch.setattr(kernels, "b12x_compile", lambda *a, **kw: lambda *args: None)
+    monkeypatch.setattr(kernels, "make_ptr", lambda dtype, address, *a, **kw: address)
+    monkeypatch.setattr(kernels, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(
+        kernels, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(kernels, "require_min_compute_sms", lambda *a, **kw: None)
+    extra_kwargs = (
+        {"live_rows_address": 0x9000, "row_packs": 16} if has_live_rows else {}
+    )
+    kernels.get_oneshot_launcher.cache_clear()
+    try:
+        launcher = kernels.get_oneshot_launcher(
+            "bfloat16",
+            world_size,
+            0,
+            True,
+            True,
+            0,
+            transport,
+            128,
+            0,
+            has_live_rows=has_live_rows,
+        )
+        expected_match = (
+            "payload-ready peer push"
+            if transport in kernels._LAMPORT_TRANSPORTS
+            else "tagged peer push"
+        )
+        with pytest.raises(ValueError, match=expected_match):
+            launcher(
+                0x1000,
+                0x2000,
+                0x3000,
+                0x4000,
+                64,
+                0,  # plain_region_packs == 0 (unallocated incoming region)
+                256,
+                0x5000,
+                0x6000,
+                0x7000,
+                0x8000,
+                16,
+                **extra_kwargs,
+            )
+        if transport.startswith("tp2_remote_push"):
+            with pytest.raises(ValueError, match="non-null eager slot pointers"):
+                launcher(
+                    0x1000,
+                    0x2000,
+                    0x3000,
+                    0x4000,
+                    64,
+                    256,
+                    256,
+                    0,
+                    0,
+                    0,
+                    0,
+                    16,
+                    **extra_kwargs,
+                )
+    finally:
+        kernels.get_oneshot_launcher.cache_clear()

@@ -38,9 +38,28 @@ def _scale_storage_name(dtype: torch.dtype) -> str:
     raise ValueError("MXFP8 scale storage must be uint8 or float8_e8m0fnu")
 
 
+def _has_real_storage(tensor: torch.Tensor) -> bool:
+    return not (tensor.is_meta or hasattr(tensor, "fake_mode"))
+
+
 def _check_pointer_alignment(name: str, tensor: torch.Tensor) -> None:
-    if tensor.data_ptr() % 16:
+    if _has_real_storage(tensor) and tensor.data_ptr() % 16:
         raise ValueError(f"MXFP8 {name} must be 16-byte aligned")
+
+
+def _check_disjoint_spans(
+    named_spans: tuple[tuple[str, torch.Tensor, int], ...],
+    *,
+    label: str,
+) -> None:
+    spans = sorted(
+        (tensor.data_ptr(), tensor.data_ptr() + nbytes, name)
+        for name, tensor, nbytes in named_spans
+        if nbytes > 0 and _has_real_storage(tensor)
+    )
+    for (_, prev_end, left), (next_start, _, right) in zip(spans, spans[1:]):
+        if next_start < prev_end:
+            raise ValueError(f"{label} {left} and {right} must not overlap")
 
 
 def _scale_rows_layout(scale_rows: torch.Tensor, rows: int, columns: int) -> str:
@@ -65,14 +84,40 @@ def _scale_mma_layout(scale_mma: torch.Tensor, rows: int, columns: int) -> str:
         return "linear_storage"
     expected_shape = (32, 4, m_tiles, 4, k_tiles, 1)
     expected_stride = (16, 4, k_tiles * 512, 1, 512, m_tiles * k_tiles * 512)
-    if (
-        tuple(scale_mma.shape) == expected_shape
-        and scale_mma.stride() == expected_stride
+    if tuple(scale_mma.shape) == expected_shape and (
+        m_tiles == 0 or scale_mma.stride() == expected_stride
     ):
         return "dense_gemm_swizzled"
     raise ValueError(
         "scale_mma must be contiguous linear physical storage or the canonical "
         f"dense-GEMM MXFP8 swizzled layout {expected_shape}"
+    )
+
+
+def _check_disjoint_buffers(
+    source: torch.Tensor,
+    values: torch.Tensor,
+    scale_rows: torch.Tensor,
+    scale_mma: torch.Tensor,
+    *,
+    rows: int,
+    columns: int,
+) -> None:
+    m_tiles = (rows + 127) // 128
+    k_tiles = ((columns // 32) + 3) // 4
+    mma_nbytes = m_tiles * k_tiles * 512 if rows > 0 else 0
+    _check_disjoint_spans(
+        (
+            ("source", source, rows * columns * source.element_size()),
+            ("values", values, rows * columns * values.element_size()),
+            (
+                "scale_rows",
+                scale_rows,
+                rows * (columns // 32) * scale_rows.element_size(),
+            ),
+            ("scale_mma", scale_mma, mma_nbytes),
+        ),
+        label="MXFP8",
     )
 
 
@@ -94,6 +139,13 @@ def query_from_call(
     planned_rows = rows if expected_m is None else expected_m
     if type(planned_rows) is not int or planned_rows < rows or planned_rows <= 0:
         raise ValueError("expected_m must be a positive row bound covering the source")
+    for name, tensor in (
+        ("values", values),
+        ("scale_rows", scale_rows),
+        ("scale_mma", scale_mma),
+    ):
+        if tensor.device != source.device:
+            raise ValueError(f"MXFP8 {name} device differs from source device")
     if (
         values.ndim != 2
         or tuple(values.shape) != (rows, columns)
@@ -110,7 +162,7 @@ def query_from_call(
     _check_pointer_alignment("scale_mma", scale_mma)
     scale_rows_storage = _scale_storage_name(scale_rows.dtype)
     scale_mma_storage = _scale_storage_name(scale_mma.dtype)
-    return Mxfp8Query(
+    query = Mxfp8Query(
         rows=planned_rows,
         columns=columns,
         dtype=_dtype_name(source.dtype),
@@ -122,6 +174,11 @@ def query_from_call(
         min_amax=min_amax,
         release_dependents=release_dependents,
     )
+    TUNING.validate_query(query, None)
+    _check_disjoint_buffers(
+        source, values, scale_rows, scale_mma, rows=rows, columns=columns
+    )
+    return query
 
 
 @program_cache(scope="preparation")
@@ -207,15 +264,20 @@ class _Mxfp8RowsExecutionState:
         else:
             expected_mma = (32, 4, m_tiles, 4, k_tiles, 1)
             expected_stride = (16, 4, k_tiles * 512, 1, 512, m_tiles * k_tiles * 512)
-            if (
-                tuple(scale_mma.shape) != expected_mma
-                or scale_mma.stride() != expected_stride
+            if tuple(scale_mma.shape) != expected_mma or (
+                m_tiles > 0 and scale_mma.stride() != expected_stride
             ):
                 raise ValueError("scale_mma swizzled layout differs from preparation")
+        _check_disjoint_buffers(
+            source, values, scale_rows, scale_mma, rows=rows, columns=columns
+        )
 
     def run(self, source, values, scale_rows, scale_mma):
         self._check(source, values, scale_rows, scale_mma)
-        self.quantizer(source, values, scale_rows, scale_mma)
+        if source.shape[0] == 0:
+            return
+        with torch.cuda.device(self.device):
+            self.quantizer(source, values, scale_rows, scale_mma)
 
 
 def plan(
@@ -233,13 +295,13 @@ def plan(
     def materialize(selection, device):
         if device.ordinal is None:
             raise RuntimeError("MXFP8 row quantization requires a CUDA device")
-        quantizer = compile_mxfp8_rows(
-            TUNING.encode_query(query), device.ordinal, device.identity.sm_count
-        )
-        load_programs(quantizer)
-        return _Mxfp8RowsExecutionState(
-            query, torch.device("cuda", device.ordinal), quantizer
-        )
+        target = torch.device("cuda", device.ordinal)
+        with torch.cuda.device(target):
+            quantizer = compile_mxfp8_rows(
+                TUNING.encode_query(query), device.ordinal, device.identity.sm_count
+            )
+            load_programs(quantizer)
+        return _Mxfp8RowsExecutionState(query, target, quantizer)
 
     return Plan(
         contract=TUNING,
@@ -316,7 +378,9 @@ def _quantize_dense_rows_prepared_bases(
     state = require_prepared(
         plan_from_handle(plan_handle), "quantization.mxfp8", source.device
     )
-    rows = dense_rows_from_bases(values_base, scale_rows_base, scale_mma_base)
+    rows = dense_rows_from_bases(
+        values_base, scale_rows_base, scale_mma_base, k_alignment=64
+    )
     state.run(source, rows.values, rows.scale_rows, rows.scale_mma)
 
 

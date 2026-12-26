@@ -547,12 +547,31 @@ def _load_csf_inline_sfa(
     )
 
 
+NVFP4_DECODE_TC_FC1_WARPS: tuple[int, ...] = (1, 2, 4, 5, 6, 8)
+
+
 def _select_fc1_warps(k: int) -> int:
     k_blocks256 = k // 256
     for w in (8, 6, 5, 4, 2, 1):
         if k_blocks256 % w == 0:
             return w
     return 1
+
+
+def _validate_fc1_warps(k: int, fc1_warps: int | None) -> int:
+    if fc1_warps is None:
+        return _select_fc1_warps(int(k))
+    if type(fc1_warps) is not int or fc1_warps not in NVFP4_DECODE_TC_FC1_WARPS:
+        raise ValueError(
+            "NVFP4 decode TC fc1_warps must be None or one of "
+            f"{NVFP4_DECODE_TC_FC1_WARPS}, got {fc1_warps!r}"
+        )
+    k_int = int(k)
+    if k_int <= 0 or k_int % 256 != 0 or (k_int // 256) % fc1_warps != 0:
+        raise ValueError(
+            f"NVFP4 decode TC fc1_warps={fc1_warps} must divide k // 256 for k={k_int}"
+        )
+    return fc1_warps
 
 
 def _normalize_nvfp4_decode_tc_activation_params(
@@ -1219,6 +1238,7 @@ class Nvfp4DecodeTcFc1:
         use_pdl: bool = True,
         csf_inline_scales: bool = False,
         chunk_groups: int = 1,
+        warps: int | None = None,
     ):
         norm_act, norm_limit, norm_alpha, norm_beta = (
             _normalize_nvfp4_decode_tc_activation_params(
@@ -1235,7 +1255,7 @@ class Nvfp4DecodeTcFc1:
         self.is_gated = is_gated_moe_activation(norm_act)
         self.is_swigluoai = norm_act == SWIGLUOAI_UNINTERLEAVE
         self.w13_rows = moe_activation_w1_rows(norm_act, self.inter)
-        self.warps = _select_fc1_warps(self.k)
+        self.warps = _validate_fc1_warps(self.k, warps)
         self.k64 = self.k // 64
         self.k_steps_per_warp = (self.k // 256) // self.warps
         self.n_tiles = self.inter // 16
@@ -2704,6 +2724,7 @@ def _restore_nvfp4_decode_tc_bundle(
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
     chunk_groups: int = 1,
+    fc1_warps: int | None = None,
 ) -> "_Nvfp4DecodeTcBundle":
     return _Nvfp4DecodeTcBundle(
         kernels,
@@ -2727,6 +2748,7 @@ def _restore_nvfp4_decode_tc_bundle(
         csf_inline_scales=csf_inline_scales,
         device_ordinal=device_ordinal,
         chunk_groups=chunk_groups,
+        fc1_warps=fc1_warps,
     )
 
 
@@ -2757,6 +2779,7 @@ class _Nvfp4DecodeTcBundle(tuple):
         csf_inline_scales: bool = False,
         device_ordinal: int | None = None,
         chunk_groups: int = 1,
+        fc1_warps: int | None = None,
     ):
         norm_act, norm_limit, norm_alpha, norm_beta = (
             _normalize_nvfp4_decode_tc_activation_params(
@@ -2788,6 +2811,7 @@ class _Nvfp4DecodeTcBundle(tuple):
         obj.csf_inline_scales = bool(csf_inline_scales)
         obj.device_ordinal = None if device_ordinal is None else int(device_ordinal)
         obj.chunk_groups = _validate_chunk_groups(chunk_groups)
+        obj.fc1_warps = _validate_fc1_warps(obj.k, fc1_warps)
         return obj
 
     def __reduce__(self):
@@ -2813,6 +2837,7 @@ class _Nvfp4DecodeTcBundle(tuple):
             self.swiglu_alpha,
             self.swiglu_beta,
             self.chunk_groups,
+            self.fc1_warps,
         )
 
 
@@ -2867,6 +2892,7 @@ def compile_nvfp4_decode_tc(
     csf_inline_scales: bool = False,
     device_ordinal: int | None = None,
     chunk_groups: int = 1,
+    fc1_warps: int | None = None,
 ) -> _Nvfp4DecodeTcBundle:
     cg = _validate_chunk_groups(chunk_groups)
     norm_act, lim_key, norm_alpha, norm_beta = (
@@ -2895,13 +2921,20 @@ def compile_nvfp4_decode_tc(
             f"got m={m}, top_k={top_k}"
         )
     _validate_nvfp4_decode_tc_routing_dtypes(ids_dtype, weights_dtype)
+    resolved_fc1_warps = _validate_fc1_warps(k, fc1_warps)
+    default_fc1_warps = _select_fc1_warps(int(k))
+    fc1_warps_tag = (
+        (("fc1_warps", resolved_fc1_warps),)
+        if resolved_fc1_warps != default_fc1_warps
+        else ()
+    )
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
     use_pdl = sm120_consumer_pdl_enabled(torch.device("cuda", dev_idx), default=True)
     w1_rows = moe_activation_w1_rows(norm_act, int(inter))
     act_spec_tail = () if norm_act == "silu" else (norm_act, norm_alpha, norm_beta)
-    spec_key = (
+    grp_spec_key = (
         int(m),
         int(k),
         int(inter),
@@ -2921,6 +2954,7 @@ def compile_nvfp4_decode_tc(
         *(("chunk_groups", cg) if cg != 1 else ()),
         *act_spec_tail,
     )
+    spec_key = (*grp_spec_key, *fc1_warps_tag)
     key = (dev_idx, *spec_key)
     cached = None if planning() else _COMPILED_CACHE.get(key)
     if cached is not None:
@@ -2969,7 +3003,7 @@ def compile_nvfp4_decode_tc(
             Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 5, spec_key
+                "moe.nvfp4_decode_tc.group", 5, grp_spec_key
             ),
         )
         k_qa = b12x_compile(
@@ -3020,6 +3054,7 @@ def compile_nvfp4_decode_tc(
                 use_pdl=use_pdl,
                 csf_inline_scales=csf_inline_scales,
                 chunk_groups=cg,
+                warps=resolved_fc1_warps,
             ),
             p_u32,
             p_u32,
@@ -3060,6 +3095,7 @@ def compile_nvfp4_decode_tc(
                         else ()
                     ),
                     *(("chunk_groups", cg) if cg != 1 else ()),
+                    *fc1_warps_tag,
                 ),
             ),
         )
@@ -3130,6 +3166,7 @@ def compile_nvfp4_decode_tc(
         csf_inline_scales=bool(csf_inline_scales),
         device_ordinal=dev_idx,
         chunk_groups=cg,
+        fc1_warps=resolved_fc1_warps,
     )
     if not planning() and not any(
         isinstance(kernel_fn, DeferredCuTeKernel) for kernel_fn in bundle
@@ -3178,6 +3215,7 @@ def launch_nvfp4_decode_tc(
     compiled: tuple[object, object, object, object] | None = None,
     max_tokens: int | None = None,
     chunk_groups: int = 1,
+    fc1_warps: int | None = None,
 ) -> torch.Tensor:
     if a.ndim != 2 or topk_ids.ndim != 2 or topk_weights.ndim != 2 or output.ndim != 2:
         raise ValueError(
@@ -3297,6 +3335,20 @@ def launch_nvfp4_decode_tc(
             raise ValueError(
                 f"NVFP4 decode TC compiled bundle chunk_groups={compiled_cg} "
                 f"does not match invocation chunk_groups={cg}"
+            )
+        resolved_fc1_warps = _validate_fc1_warps(k, fc1_warps)
+        compiled_fc1_warps = int(
+            getattr(compiled, "fc1_warps", _select_fc1_warps(int(k)))
+        )
+        if compiled_fc1_warps != resolved_fc1_warps:
+            invoked_desc = (
+                f"None (default={resolved_fc1_warps})"
+                if fc1_warps is None
+                else str(resolved_fc1_warps)
+            )
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle fc1_warps={compiled_fc1_warps} "
+                f"does not match invocation fc1_warps={invoked_desc}"
             )
         compiled_csf = bool(getattr(compiled, "csf_inline_scales", False))
         if compiled_csf != bool(csf_inline_scales):
@@ -3580,6 +3632,7 @@ def launch_nvfp4_decode_tc(
                 csf_inline_scales=csf_inline_scales,
                 device_ordinal=a.device.index,
                 chunk_groups=cg,
+                fc1_warps=fc1_warps,
             )
         k_grp, k_qa, k_fc1, k_fc2 = compiled
         layout, req_bytes = nvfp4_decode_tc_scratch_layout(

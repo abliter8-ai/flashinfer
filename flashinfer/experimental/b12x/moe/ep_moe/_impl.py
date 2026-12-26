@@ -295,6 +295,7 @@ class _EPMoELayout:
         _route_pack_launch=None,
         _route_ids_workspace: bool = False,
         _route_id_sanitize_launch=None,
+        _route_mode: str = "auto",
         _plan=None,
     ) -> "EPMoEFP4Binding":
         if not isinstance(experts, B12XFP4ExpertWeights):
@@ -386,6 +387,7 @@ class _EPMoELayout:
             route_pack_launches=_route_pack_launch,
             route_ids_i32=(views["route_ids_i32"] if _route_ids_workspace else None),
             route_id_sanitize_launch=_route_id_sanitize_launch,
+            route_mode=_route_mode,
             plan=_plan,
         )
 
@@ -394,6 +396,7 @@ def _materialize_layout(
     caps: EPMoEScratchCaps,
     *,
     route_ids_workspace: bool = False,
+    block_size_m: int | None = None,
 ) -> _EPMoELayout:
     """Materialize native scratch views from immutable capacity metadata."""
     routed_rows = int(caps.max_tokens) * int(caps.num_topk)
@@ -425,6 +428,8 @@ def _materialize_layout(
         caps.num_topk,
         caps.global_num_experts,
     )
+    if block_size_m is not None and int(block_size_m) not in block_sizes:
+        block_sizes = (*block_sizes, int(block_size_m))
     weight_layout = caps.weight_plan.w4a16_weight_layout or "packed"
     direct_route_slots_by_block: dict[int, int] = {}
     if weight_layout in ("packed", "iq2_xs", "iq2_xxs", "q8_0"):
@@ -437,6 +442,12 @@ def _materialize_layout(
             direct_route_slots_by_block[direct_block] = max(
                 direct_route_slots_by_block.get(direct_block, 0),
                 direct_m * int(caps.num_topk) * int(direct_block),
+            )
+        if block_size_m == 8:
+            direct_m_cap = min(int(caps.max_tokens), 8)
+            direct_route_slots_by_block[8] = max(
+                direct_route_slots_by_block.get(8, 0),
+                direct_m_cap * int(caps.num_topk) * 8,
             )
     for block_size in block_sizes:
         slots = max_packed_route_slots(
@@ -552,6 +563,7 @@ class EPMoEFP4Binding:
     fused_launch: object | None = None
     topk_sum_launch: object | None = None
     route_pack_launches: object | None = None
+    route_mode: str = "auto"
     plan: object | None = None
 
     def run(self) -> torch.Tensor:
@@ -624,6 +636,7 @@ def _run_bound_ep_moe(binding: EPMoEFP4Binding) -> torch.Tensor:
         swiglu_beta=binding.swiglu_beta,
         fused_launch=binding.fused_launch,
         topk_sum_launch=binding.topk_sum_launch,
+        route_mode=binding.route_mode,
         route_pack_launches=binding.route_pack_launches,
     )
 

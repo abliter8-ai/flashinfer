@@ -20,6 +20,7 @@ from b12x._lib.scratch_layout import (
     dtype_nbytes,
     materialize_scratch_view,
 )
+from b12x._lib.utils.device import get_active_sm_count
 
 from .._shared import static_fp8_quant
 from .planner import Budget, choose_num_splits
@@ -185,7 +186,7 @@ def _dense_mla_scratch_layout(
     max_attended_tokens = _max_attended_tokens(caps)
     if caps.device.type == "cuda":
         properties = torch.cuda.get_device_properties(caps.device)
-        sm_count = int(properties.multi_processor_count)
+        sm_count = int(get_active_sm_count(caps.device))
         shared_layout = make_smem_layout(
             query_tile=query_tile,
             fp8=caps.kv_dtype == _FP8,

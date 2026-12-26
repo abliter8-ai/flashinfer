@@ -151,21 +151,30 @@ def _check(x, out):
         raise ValueError("vision input/output must be contiguous on the same device")
 
 
+def _overlaps(a, a_bytes, b, b_bytes):
+    if a_bytes <= 0 or b_bytes <= 0:
+        return False
+    a_ptr, b_ptr = a.data_ptr(), b.data_ptr()
+    return a_ptr < b_ptr + b_bytes and b_ptr < a_ptr + a_bytes
+
+
 def _run_state(
     state, x, out, rows, height=1, width=1, k=None, v=None, inv=None, cu=None
 ):
     """Launch an already-resolved vision specialization."""
-    if rows == 0:
-        return out
     query = state.query
     channels = x.shape[-1] // 3 if query.operation == "rope" else x.shape[-1]
     if query.channels != channels:
         raise ValueError("prepared vision plan has incompatible channel geometry")
+    if rows == 0:
+        return out
+    if rows >= 2**31:
+        raise ValueError("vision rows must fit in int32")
     tensors = (x, out, k, v, inv, cu)
     pointers = tuple(
         make_ptr(
             t,
-            (tensor if tensor is not None else x).data_ptr(),
+            16 if tensor is None else tensor.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=t.width // 8,
         )
@@ -191,6 +200,8 @@ def run_gelu(x, *, out, plan):
     _check(x, out)
     if x.ndim != 2 or out.shape != x.shape:
         raise ValueError("GELU requires matching [rows, channels] tensors")
+    if x.data_ptr() != out.data_ptr() and _overlaps(x, x.nbytes, out, out.nbytes):
+        raise ValueError("GELU output may alias its input exactly, but not partially")
     state = require_prepared(plan, "norm.vision", x.device)
     if state.query.operation != "gelu":
         raise ValueError("prepared plan is not a GELU operation")
@@ -201,13 +212,17 @@ def run_spatial_merge(x, height, width, *, ratio=3, out, plan):
     from b12x.preparation.types import require_prepared
 
     _check(x, out)
-    if height <= 0 or width <= 0 or ratio <= 0 or x.ndim != 2:
-        raise ValueError("spatial merge requires positive image dimensions and ratio")
+    if any(type(n) is not int or n <= 0 for n in (height, width, ratio)) or x.ndim != 2:
+        raise ValueError(
+            "spatial merge requires positive integer image dimensions and ratio"
+        )
+    if max(height, width) + ratio - 1 >= 2**31:
+        raise ValueError("spatial merge dimensions must fit in int32")
     rows = ((height + ratio - 1) // ratio) * ((width + ratio - 1) // ratio)
     if x.shape[0] != height * width or out.shape != (rows, x.shape[1] * ratio * ratio):
         raise ValueError("spatial merge input/output shape mismatch")
-    if x.data_ptr() == out.data_ptr():
-        raise ValueError("spatial merge must not be in-place")
+    if _overlaps(x, x.nbytes, out, out.nbytes):
+        raise ValueError("spatial merge input and output must not overlap")
     state = require_prepared(plan, "norm.vision", x.device)
     if state.query.operation != "merge" or state.query.ratio != ratio:
         raise ValueError("prepared spatial merge has incompatible geometry")
@@ -221,7 +236,9 @@ def run_rope_qkv(qkv, height, width, inv_freq, *, q, k, v, cu_seqlens, plan):
     for tensor in (k, v):
         _check(qkv, tensor)
     if (
-        height <= 0
+        type(height) is not int
+        or type(width) is not int
+        or height <= 0
         or width <= 0
         or q.ndim != 3
         or q.shape != k.shape
@@ -230,6 +247,8 @@ def run_rope_qkv(qkv, height, width, inv_freq, *, q, k, v, cu_seqlens, plan):
         raise ValueError("invalid image dimensions or Q/K/V capacities")
     heads, dim = q.shape[1:]
     rows = height * width
+    if rows >= 2**31:
+        raise ValueError("vision rows must fit in int32")
     if dim % 4 or q.shape[0] < rows or qkv.shape != (rows, 3 * heads * dim):
         raise ValueError("QKV shape or rotary dimension mismatch")
     if (
@@ -246,8 +265,19 @@ def run_rope_qkv(qkv, height, width, inv_freq, *, q, k, v, cu_seqlens, plan):
         raise ValueError("cu_seqlens must be contiguous int32[2]")
     if inv_freq.device != q.device or cu_seqlens.device != q.device:
         raise ValueError("vision metadata must share the QKV device")
-    if len({t.data_ptr() for t in (qkv, q, k, v)}) != 4:
-        raise ValueError("QKV input and split outputs must not alias")
+    if inv_freq.data_ptr() % 4 or cu_seqlens.data_ptr() % 4:
+        raise ValueError("inv_freq and cu_seqlens must be 4-byte aligned")
+    live = rows * heads * dim * q.element_size()
+    writes = (
+        (q, live),
+        (k, live),
+        (v, live),
+        (cu_seqlens, cu_seqlens.nbytes),
+    )
+    reads = ((qkv, qkv.nbytes), (inv_freq, inv_freq.nbytes))
+    for i, (dst, size) in enumerate(writes):
+        if any(_overlaps(dst, size, t, n) for t, n in (*writes[i + 1 :], *reads)):
+            raise ValueError("rotary outputs must not overlap inputs or each other")
     state = require_prepared(plan, "norm.vision", qkv.device)
     if state.query.operation != "rope" or state.query.heads != heads:
         raise ValueError("prepared rotary plan has incompatible geometry")

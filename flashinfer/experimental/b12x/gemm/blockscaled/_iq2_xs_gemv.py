@@ -79,6 +79,65 @@ def _decode_eight(descriptor, base, subscale, lut_addr, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _ld_global_evict_first_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 8 bits zero-extended to u32 with L2::evict_first and L1 caching."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; "
+            "ld.global.L2::cache_hint.u8 $0, [$1], p; }",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_evict_first_u16(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 16 bits zero-extended to u32 with L2::evict_first and L1 caching."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; "
+            "ld.global.L2::cache_hint.u16 $0, [$1], p; }",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_evict_first_v2_u32(addr: Int64, *, loc=None, ip=None):
+    """Load 64 bits as two u32 words with L2::evict_first and L1 caching."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p, 1.0; "
+        "ld.global.L2::cache_hint.v2.u32 {$0, $1}, [$2], p; }",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+    )
+
+
 class IQ2XSGemv:
     def __init__(self, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
         self.codec = codec
@@ -152,19 +211,21 @@ class IQ2XSGemv:
                     scales_per_block = 256 // self.nrv2_group_size
                     groups_per_scale = self.nrv2_group_size // 8
                     meta = (Int64(group // 32) * self.n + column) * scales_per_block
-                    scale = Uint32(
-                        metadata[meta + Int64(group % 32 // groups_per_scale)]
+                    scale = _ld_global_evict_first_u8(
+                        get_ptr_as_int64(
+                            metadata, meta + Int64(group % 32 // groups_per_scale)
+                        )
                     )
-                    word = Uint32(descriptors[offset]) * Uint32(1664525) + Uint32(
-                        1013904223
-                    )
+                    word = _ld_global_evict_first_u16(
+                        get_ptr_as_int64(descriptors, offset)
+                    ) * Uint32(1664525) + Uint32(1013904223)
                     w0 = nvfp4_pair_to_bf16x2_sm120(word, scale)
                     w1 = nvfp4_pair_to_bf16x2_sm120(word >> 8, scale)
                     w2 = nvfp4_pair_to_bf16x2_sm120(word >> 16, scale)
                     w3 = nvfp4_pair_to_bf16x2_sm120(word >> 24, scale)
                 elif cutlass.const_expr(self.q8):
                     meta = (Int64(group // 4) * self.n + column) * 2
-                    base = Uint32(metadata[meta]) | (Uint32(metadata[meta + 1]) << 8)
+                    base = _ld_global_evict_first_u16(get_ptr_as_int64(metadata, meta))
                     offset = (
                         (
                             column // self.descriptor_tile_n * (self.k // 32)
@@ -174,15 +235,18 @@ class IQ2XSGemv:
                         + column % self.descriptor_tile_n * 16
                         + Int64(group % 4) * 4
                     )
-                    w0 = q8_0_pair_to_bf16x2(Uint32(descriptors[offset]), base)
-                    w1 = q8_0_pair_to_bf16x2(Uint32(descriptors[offset + 1]), base)
-                    w2 = q8_0_pair_to_bf16x2(Uint32(descriptors[offset + 2]), base)
-                    w3 = q8_0_pair_to_bf16x2(Uint32(descriptors[offset + 3]), base)
+                    d01, d23 = _ld_global_evict_first_v2_u32(
+                        get_ptr_as_int64(descriptors, offset)
+                    )
+                    w0 = q8_0_pair_to_bf16x2(d01 & Uint32(65535), base)
+                    w1 = q8_0_pair_to_bf16x2(d01 >> 16, base)
+                    w2 = q8_0_pair_to_bf16x2(d23 & Uint32(65535), base)
+                    w3 = q8_0_pair_to_bf16x2(d23 >> 16, base)
                 else:
                     if cutlass.const_expr(self.iq2_xxs):
                         meta = (Int64(group // 32) * self.n + column) * 2
-                        base = Uint32(metadata[meta]) | (
-                            Uint32(metadata[meta + 1]) << 8
+                        base = _ld_global_evict_first_u16(
+                            get_ptr_as_int64(metadata, meta)
                         )
                         record = (
                             (
@@ -193,11 +257,21 @@ class IQ2XSGemv:
                             + column % self.descriptor_tile_n * 32
                             + Int64(group % 32 // 4) * 4
                         )
-                        grids = Uint32(descriptors[record]) | (
-                            Uint32(descriptors[record + 1]) << 16
+                        grids = _ld_global_evict_first_u16(
+                            get_ptr_as_int64(descriptors, record)
+                        ) | (
+                            _ld_global_evict_first_u16(
+                                get_ptr_as_int64(descriptors, record + 1)
+                            )
+                            << 16
                         )
-                        signs_scale = Uint32(descriptors[record + 2]) | (
-                            Uint32(descriptors[record + 3]) << 16
+                        signs_scale = _ld_global_evict_first_u16(
+                            get_ptr_as_int64(descriptors, record + 2)
+                        ) | (
+                            _ld_global_evict_first_u16(
+                                get_ptr_as_int64(descriptors, record + 3)
+                            )
+                            << 16
                         )
                         pair = iq2_xxs_descriptor_pair(
                             grids, signs_scale, group % 4 // 2
@@ -208,14 +282,17 @@ class IQ2XSGemv:
                         meta = (
                             column // 128 * (self.k // 256) + Int64(group // 32)
                         ) * 1280
-                        base = (
-                            Uint32(metadata[meta + column % 128 * 2])
-                            | Uint32(metadata[meta + column % 128 * 2 + 1]) << 8
+                        base = _ld_global_evict_first_u16(
+                            get_ptr_as_int64(metadata, meta + column % 128 * 2)
                         )
-                        scale_pair = Uint32(
-                            metadata[
-                                meta + 256 + Int64(group % 32 // 4) * 128 + column % 128
-                            ]
+                        scale_pair = _ld_global_evict_first_u8(
+                            get_ptr_as_int64(
+                                metadata,
+                                meta
+                                + 256
+                                + Int64(group % 32 // 4) * 128
+                                + column % 128,
+                            )
                         )
                         subscale = (scale_pair >> (group % 4 // 2 * 4)) & 15
                         descriptor_offset = (
@@ -227,7 +304,9 @@ class IQ2XSGemv:
                             + (column % self.descriptor_tile_n) * 32
                             + Int64(group % 32)
                         )
-                        descriptor = Uint32(descriptors[descriptor_offset])
+                        descriptor = _ld_global_evict_first_u16(
+                            get_ptr_as_int64(descriptors, descriptor_offset)
+                        )
                     address = get_ptr_as_int64(lut, 0)
                     w0, w1, w2, w3 = _decode_eight(descriptor, base, subscale, address)
                 for r in cutlass.range_constexpr(self.tile_m):
@@ -267,7 +346,7 @@ def compile_gemv(ordinal, n, k, tile_m, codec="iq2_xs", has_global_scale=False):
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.iq2_xs.simt", 7, (n, k, tile_m, codec, has_gs)
+                "gemm.iq2_xs.simt", 8, (n, k, tile_m, codec, has_gs)
             ),
         )
 

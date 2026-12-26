@@ -60,7 +60,7 @@ from ._kernels import (
 )
 
 
-from ._tuning import _MHC_L2_SIZE_BYTES
+from ._tuning import _MHC_L2_SIZE_BYTES, mhc_l2_size_bytes
 
 
 def _fused_pdl_enabled(device) -> bool:
@@ -91,17 +91,19 @@ def mhc_default_res_cs_store(
     residual_bytes: int,
     *,
     is_decode: bool,
+    device: object | None = None,
 ) -> bool:
     """Resolve default streaming ``.cs`` residual store policy for ``_FusedPartial``.
 
     Decode always uses ``.cs`` stores; prefill enables ``.cs`` stores once
-    ``residual_bytes > _MHC_L2_SIZE_BYTES`` (96 MiB).
+    ``residual_bytes > mhc_l2_size_bytes(device)`` (24 MiB on SM121, 96 MiB on
+    SM120, SM103, and unspecified devices).
     """
     if is_decode:
         return True
     if not mhc_cs_store_enabled():
         return False
-    return int(residual_bytes) > _MHC_L2_SIZE_BYTES
+    return int(residual_bytes) > mhc_l2_size_bytes(device)
 
 
 @dsl_user_op
@@ -4916,7 +4918,11 @@ def partial(
     eff_fast_mma = mhc_fused_fast_mma_enabled() if fast_mma is None else bool(fast_mma)
     residual_bytes = int(residual.numel()) * int(residual.element_size())
     if res_cs_store is None:
-        eff_res_cs_store = mhc_default_res_cs_store(residual_bytes, is_decode=is_decode)
+        eff_res_cs_store = mhc_default_res_cs_store(
+            residual_bytes,
+            is_decode=is_decode,
+            device=residual.device,
+        )
     else:
         eff_res_cs_store = bool(res_cs_store)
     eff_dbuf_b = True if dbuf_b is None else bool(dbuf_b)

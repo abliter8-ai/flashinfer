@@ -800,7 +800,9 @@ def compile_auxiliary(binding) -> Auxiliary:
                 *args,
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    f"sequence.gdn_prefill.{name}", 3, compile_key
+                    f"sequence.gdn_prefill.{name}",
+                    4 if name == "boundaries" else 3,
+                    compile_key,
                 ),
             )
         )

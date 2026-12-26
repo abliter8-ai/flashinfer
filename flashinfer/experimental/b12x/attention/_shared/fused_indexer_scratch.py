@@ -77,3 +77,78 @@ def fused_indexer_scratch_capacity(
     pack_elems = max(1, int(num_sms)) * int(topk)
     state_words = max(1, int(max_rows)) * _COOP_STATE_WORDS
     return pack_elems, state_words
+
+
+FUSED_MERGE_AUTO = "auto"
+FUSED_MERGE_COOPERATIVE = "cooperative"
+FUSED_MERGE_SERIAL = "serial"
+FUSED_MERGE_CHOICES = (
+    FUSED_MERGE_AUTO,
+    FUSED_MERGE_COOPERATIVE,
+    FUSED_MERGE_SERIAL,
+)
+# Sentinel "never coop" threshold: larger than any live seq_len, so the per-group
+# auto-switch always takes the serial last-CTA arm (single-CTA groups, and
+# groups that cannot be co-resident).
+_FORCE_LAST_CTA = 1 << 30
+
+
+def default_fused_ctas_per_group(
+    *,
+    num_rows: int,
+    max_pages: int,
+    num_sms: int,
+) -> int:
+    """Target one CTA wave (rows * ctas_per_group <= num_sms), never splitting below 1 page."""
+    return max(1, min(int(max_pages), int(num_sms) // max(1, int(num_rows))))
+
+
+def _resolve_default_merge_threshold(
+    *,
+    ctas_per_group: int,
+    num_heads: int,
+    topk: int,
+) -> int:
+    """Live-length threshold above which a multi-CTA group merges cooperatively.
+
+    The cooperative arm publishes each radix round's histogram with one grid
+    barrier and places its output without another; measured under graph
+    replay on sm120 (top-k 512 with 64 heads and top-k 2048 with 32 heads,
+    1 to 8 rows, 4k to 64k live tokens) it won or tied the serial last-CTA
+    arm at every point, so every co-resident group merges cooperatively at
+    any live length. Single-CTA groups have no cross-CTA merge.
+    """
+    del num_heads, topk
+    if int(ctas_per_group) <= 1:
+        return _FORCE_LAST_CTA
+    return 0
+
+
+def resolve_fused_merge_threshold(
+    fused_merge: str,
+    *,
+    ctas_per_group: int,
+    num_heads: int,
+    topk: int,
+) -> int:
+    """Live-length threshold implementing the policy's ``fused_merge`` choice.
+
+    A group whose live row length exceeds the threshold merges cooperatively;
+    otherwise it takes the serial last-CTA arm. Single-CTA groups have no
+    cross-CTA merge. ``auto`` applies the planner default
+    (:func:`_resolve_default_merge_threshold`).
+    """
+    if fused_merge not in FUSED_MERGE_CHOICES:
+        raise ValueError(
+            f"unsupported fused_merge {fused_merge!r}; expected one of "
+            f"{FUSED_MERGE_CHOICES}"
+        )
+    if int(ctas_per_group) <= 1 or fused_merge == FUSED_MERGE_SERIAL:
+        return _FORCE_LAST_CTA
+    if fused_merge == FUSED_MERGE_COOPERATIVE:
+        return 0
+    return _resolve_default_merge_threshold(
+        ctas_per_group=int(ctas_per_group),
+        num_heads=int(num_heads),
+        topk=int(topk),
+    )

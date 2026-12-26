@@ -180,14 +180,20 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
     TUNING.validate_config(base_q, other_cfg, None)
 
     for effort in ("off", "default", "audit"):
-        for q_variant, expected_sm120_count in (
-            (replace(base_q, autotune_effort=effort), 1),
+        for q_variant, expected_sm120_caps, expected_sm120_count in (
+            (
+                replace(base_q, autotune_effort=effort),
+                {0} if effort == "off" else {0, 340, 680},
+                1 if effort == "off" else 3,
+            ),
             (
                 replace(base_q, autotune_effort=effort, max_q_rows=4),
+                {0},
                 1 if effort == "off" else 3,
             ),
             (
                 replace(base_q, autotune_effort=effort, attention_splits=16),
+                {0},
                 1 if effort == "off" else 3,
             ),
         ):
@@ -197,10 +203,12 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
                 for cfg in choices:
                     TUNING.validate_config(q_variant, cfg, dev)
                 if dev == rtx_5090:
-                    assert {cfg.sparse_gqa_split_cta_cap for cfg in choices} == {0}
+                    assert {
+                        cfg.sparse_gqa_split_cta_cap for cfg in choices
+                    } == expected_sm120_caps
                     assert len(choices) == expected_sm120_count
 
-    # Small-row SM121 decode/verify plans (max_q_rows <= 4) default to the 96-CTA cap.
+    # Small-row SM121 decode/verify plans (max_q_rows <= 4) default to 2 * sm_count.
     small_q = replace(base_q, max_q_rows=4)
     assert TUNING.default_config(small_q, gb10) == QsaConfig(
         backend="cutedsl",
@@ -208,22 +216,22 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         sparse_gqa_split_cta_cap=96,
     )
     assert TUNING.default_config(small_q, rtx_5090) == other_cfg
-    assert TUNING.candidate_contract_version == 9
+    assert TUNING.candidate_contract_version == 10
 
-    # Distinct cap deduplication prevents duplicate-schedule compiles on SM121.
+    # Distinct cap deduplication prevents duplicate-schedule compiles on 48-SM SM121.
     for kv_heads, max_q_rows, expected_caps in (
         (1, 1, {96}),
         (1, 3, {96}),
         (1, 4, {0, 96}),
         (2, 1, {0, 96}),
         (2, 3, {0, 96}),
-        (2, 4, {0, 96}),
-        (4, 1, {0, 96}),
-        (4, 2, {0, 96}),
-        (4, 3, {0, 96, 256}),
-        (4, 4, {0, 96, 256}),
-        (2, 16, {0, 256}),
-        (4, 8, {0, 256}),
+        (2, 4, {0, 96, 192}),
+        (4, 1, {0, 96, 192}),
+        (4, 2, {0, 96, 192}),
+        (4, 3, {0, 96, 192}),
+        (4, 4, {0, 96, 192}),
+        (2, 16, {0, 192, 256}),
+        (4, 8, {0, 192, 256}),
     ):
         q_case = replace(
             base_q,
@@ -237,7 +245,14 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
         }
         assert caps_seen == expected_caps
 
-    for invalid in (-1, 64, 128, 512, True):
+    for valid in (0, 64, 80, 88, 96, 128, 192, 256, 512):
+        TUNING.validate_config(
+            base_q,
+            replace(sm121_cfg, sparse_gqa_split_cta_cap=valid),
+            gb10,
+        )
+
+    for invalid in (-1, -96, True, False):
         with pytest.raises((TypeError, ValueError), match="sparse_gqa_split_cta_cap"):
             TUNING.validate_config(
                 base_q,

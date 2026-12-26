@@ -794,17 +794,16 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
 
     state = _mock_active_sms(monkeypatch, initial=188)
 
-    # 1. Direct helper enforcement & capture recording.
+    # 1. Scoped helper enforcement & clampable capture recording (min_compute_sms=1,
+    #    not full export-host sm_count=188, so smaller-SM SKUs clamp cleanly).
     with track_capture_min_compute_sms() as tracker:
-        assert (
-            p128.require_streamk_min_compute_sms(
-                188,
-                device=torch.device("cuda", 0),
-                stream=0,
-            )
-            == 188
-        )
-    assert tracker["min_compute_sms"] == 188
+        with p128.streamk_launch_sm_scope(
+            188,
+            device=torch.device("cuda", 0),
+            stream=0,
+        ) as req:
+            assert req == 188
+    assert tracker["min_compute_sms"] == 1
 
     state["sms"] = 110
     with track_capture_min_compute_sms() as tracker:
@@ -812,20 +811,23 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
             ValueError,
             match=r"Prefill128x256Mxfp8Kernel \(Stream-K\) requires 188 co-resident SMs.*exposes 110",
         ):
-            p128.require_streamk_min_compute_sms(
+            with p128.streamk_launch_sm_scope(
                 188,
                 device=torch.device("cuda", 0),
                 stream=0,
-            )
+            ):
+                pass
     assert tracker["min_compute_sms"] == 0
 
-    # 2. _get_compiled_prefill_128x256_swiglu_quant tensor_api gates Stream-K launches
-    #    before compiled_kernel executes and leaves pure-DP launches unguarded.
-    launched: list[int] = []
+    # 2. _get_compiled_prefill_128x256_swiglu_quant tensor_api runs cooperative
+    #    clampable Stream-K when active_sms >= sm_count (recording floor 1) and
+    #    falls back cleanly to pure DP (max_sk_slots == 0) when active_sms < sm_count.
+    launched_slots: list[int] = []
 
     def _fake_compile(*_args, **_kwargs):
         def _run(*c_args):
-            launched.append(len(c_args))
+            # Signature: (*ptrs, m, a_row_stride, max_sk_slots, resolved_stream)
+            launched_slots.append(int(c_args[-2]))
 
         return _run
 
@@ -862,32 +864,62 @@ def test_prefill_128x256_streamk_enforces_and_records_min_compute_sms(
         assert ws_bytes > 0
         ws = torch.empty((ws_bytes,), dtype=torch.uint8)
 
-        # With Stream-K workspace on 188-SM host -> records 188 and launches.
+        # Track get_active_sm_count probes (no duplicate probe on Stream-K, zero on pure DP).
+        probe_count = 0
+        orig_get_active = device_utils.get_active_sm_count
+
+        def _counting_get_active(dev=None, stream=None, available_sms=None):
+            nonlocal probe_count
+            if available_sms is None:
+                probe_count += 1
+            return orig_get_active(dev, stream=stream, available_sms=available_sms)
+
+        monkeypatch.setattr(device_utils, "get_active_sm_count", _counting_get_active)
+
+        # With Stream-K workspace on 188-SM host -> launches Stream-K with clampable floor 1.
         state["sms"] = 188
-        launched.clear()
+        probe_count = 0
+        launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
-        assert tracker["min_compute_sms"] == 188
-        assert len(launched) == 1
+        assert probe_count == 1
+        assert tracker["min_compute_sms"] == 1
+        assert launched_slots == [2]
 
-        # With Stream-K workspace on 110-SM host -> fails closed before compiled_kernel.
+        # With Stream-K workspace on 110-SM host -> cleanly falls back to pure DP (max_sk_slots == 0).
         state["sms"] = 110
-        launched.clear()
+        probe_count = 0
+        launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
-            with pytest.raises(
-                ValueError,
-                match=r"Prefill128x256SwiGLUQuantKernel \(Stream-K\) requires 188 co-resident SMs.*exposes 110",
-            ):
-                api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+            api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=ws)
+        assert probe_count == 1
         assert tracker["min_compute_sms"] == 0
-        assert launched == []
+        assert launched_slots == [0]
 
-        # Without Stream-K workspace (pure DP, max_sk_slots == 0) -> succeeds on 110-SM.
-        launched.clear()
+        # Without Stream-K workspace (pure DP, max_sk_slots == 0) -> zero SM driver probes.
+        probe_count = 0
+        launched_slots.clear()
         with track_capture_min_compute_sms() as tracker:
             api(a, b, sfa, sfb, qv, qsm, streamk_workspace_gpu=None)
+        assert probe_count == 0
         assert tracker["min_compute_sms"] == 0
-        assert len(launched) == 1
+        assert launched_slots == [0]
+
+        # Full-wave shape (94 * 2 = 188 tiles on 188 SMs -> rem_tiles == 0) WITH
+        # workspace supplied -> zero SM driver probes and pure DP.
+        m_full = 12032
+        a_full = torch.empty((m_full, 512), dtype=torch.uint8)
+        sfa_full = torch.empty((m_full, 16), dtype=torch.uint8)
+        qv_full = torch.empty((m_full, 256), dtype=torch.uint8)
+        qsm_full = torch.empty((m_full, 8), dtype=torch.uint8)
+        assert p128.streamk_rem_tiles(m_full, 256, 1, 512, 188, tile_n=128) == 0
+        probe_count = 0
+        launched_slots.clear()
+        with track_capture_min_compute_sms() as tracker:
+            api(a_full, b, sfa_full, sfb, qv_full, qsm_full, streamk_workspace_gpu=ws)
+        assert probe_count == 0
+        assert tracker["min_compute_sms"] == 0
+        assert launched_slots == [0]
     finally:
         dense_compile._get_compiled_prefill_128x256_swiglu_quant.cache_clear()
 
@@ -1096,6 +1128,7 @@ def test_limit_active_sm_count_caps_device_preparation_and_cache_identity(
     monkeypatch.setattr(prep_device, "_DEVICE_UUID_CACHE", {})
     monkeypatch.setattr(prep_device, "_DEVICE_SHARED_MEMORY_CACHE", {})
     monkeypatch.setattr(prep_device, "_DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE", {})
+    monkeypatch.setattr(prep_device, "_DEVICE_L2_CACHE_SIZE_CACHE", {})
 
     # Validation rejects non-positive ints, bools, and non-CUDA devices.
     for bad in (0, -2, True, False):

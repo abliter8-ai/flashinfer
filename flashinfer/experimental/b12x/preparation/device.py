@@ -15,12 +15,14 @@ class DetectedDevice:
     max_shared_memory_per_block: int | None = None
     max_shared_memory_per_multiprocessor: int | None = None
     physical_sm_count: int | None = None
+    l2_cache_size: int | None = None
 
 
 _DEVICE_CACHE: dict[int, DeviceIdentity] = {}
 _DEVICE_UUID_CACHE: dict[int, str] = {}
 _DEVICE_SHARED_MEMORY_CACHE: dict[int, int] = {}
 _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE: dict[int, int] = {}
+_DEVICE_L2_CACHE_SIZE_CACHE: dict[int, int | None] = {}
 
 
 def detect_device(device: object | None = None) -> DetectedDevice:
@@ -49,11 +51,14 @@ def detect_device(device: object | None = None) -> DetectedDevice:
     max_multiprocessor_shared_memory = _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE.get(
         ordinal
     )
+    l2_cached = identity is not None and ordinal in _DEVICE_L2_CACHE_SIZE_CACHE
+    l2_cache_size = _DEVICE_L2_CACHE_SIZE_CACHE.get(ordinal) if l2_cached else None
     if (
         identity is None
         or uuid is None
         or max_shared_memory is None
         or max_multiprocessor_shared_memory is None
+        or not l2_cached
     ):
         properties = torch.cuda.get_device_properties(ordinal)
         if identity is None:
@@ -88,6 +93,12 @@ def detect_device(device: object | None = None) -> DetectedDevice:
             _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE[ordinal] = (
                 max_multiprocessor_shared_memory
             )
+        if not l2_cached:
+            raw_l2 = getattr(properties, "L2_cache_size", None)
+            l2_cache_size = (
+                int(raw_l2) if (type(raw_l2) is int and raw_l2 > 0) else None
+            )
+            _DEVICE_L2_CACHE_SIZE_CACHE[ordinal] = l2_cache_size
     from .._lib.utils.device import clamp_sm_count
 
     physical_sms = int(identity.sm_count)
@@ -106,6 +117,7 @@ def detect_device(device: object | None = None) -> DetectedDevice:
         max_shared_memory_per_block=max_shared_memory,
         max_shared_memory_per_multiprocessor=max_multiprocessor_shared_memory,
         physical_sm_count=physical_sms,
+        l2_cache_size=l2_cache_size,
     )
 
 

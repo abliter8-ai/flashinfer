@@ -600,6 +600,7 @@ def test_allreduce_factory_forwards_oneshot_channel_capacity(
         ipc=None,
         single_channel=False,
         max_concurrent_channels=3,
+        include_tagged_storage=None,
     )
 
 

@@ -284,7 +284,20 @@ def prepare_csf_block_weights(
             _swap_w13_fp4_halves_inplace(prepared._impl.w1_fp4, n=n)
             decoder.decode_all(*outputs)
         w13_normalized = True
-    impl_plan = replace(prepared._impl.plan, csf_inline_scales=True)
+    allow_inline = bool(
+        nvfp4
+        or mode is ActivationMode.A16
+        or is_gated_moe_activation(plan.activation.nonlinearity)
+        or (
+            not nvfp4
+            and mode is ActivationMode.A8
+            and plan.activation.nonlinearity == "clamped_relu2"
+            and n % 128 == 0
+            and outputs[0].is_cuda
+            and torch.cuda.get_device_capability(outputs[0].device) == (12, 1)
+        )
+    )
+    impl_plan = replace(prepared._impl.plan, csf_inline_scales=allow_inline)
     return replace(
         prepared,
         plan=replace(prepared.plan, _impl=impl_plan),

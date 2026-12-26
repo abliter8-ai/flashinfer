@@ -1326,10 +1326,11 @@ class P8GroupedM64PrologueKernel:
     Phase 1 runs the exact 4-warp H512 -> signed ``suh`` -> H128 -> P8-permuted
     E4M3/UE8M0 input boundary across all SMs while block 0 zeroes ``row_counts``,
     ``expert_write_rows``, and the work-stealing counters at the tail of
-    ``task_expert``. Phase 2 histograms ``topk_ids`` across 64 CTAs via SMEM
-    reduction + per-expert global atomicAdd. Phase 3 runs the 1-warp M64 prefix
-    scan in SMEM and scatters ``token_map`` across 64 CTAs using per-CTA block
-    reservation (at most one global atomic per active expert per CTA).
+    ``task_expert``. Phase 2 histograms ``topk_ids`` across up to 64 CTAs
+    (clamped to the active SM budget) via SMEM reduction + per-expert global
+    atomicAdd. Phase 3 runs the 1-warp M64 prefix scan in SMEM and scatters
+    ``token_map`` across the same routing grid using per-CTA block reservation
+    (at most one global atomic per active expert per CTA).
     """
 
     route_ctas = 64
@@ -1352,13 +1353,23 @@ class P8GroupedM64PrologueKernel:
         stream: cuda.CUstream,
         *,
         skip_input_prep: cutlass.Int32 | None = None,
+        max_active_clusters: cutlass.Int32 | None = None,
     ):
+        sm_budget = Int32(188)
+        if cutlass.const_expr(max_active_clusters is not None):
+            sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
+        max_input_grid = sm_budget * Int32(5)
+        route_grid = Int32(self.route_ctas)
+        if sm_budget < route_grid:
+            route_grid = sm_budget
         num_tokens = Int32(a_input.shape[0])
         h512_per_row = Int32(a_input.shape[1]) >> Int32(9)
         total_units = num_tokens * h512_per_row
         grid_x = (total_units + Int32(7)) >> Int32(3)
-        if grid_x > Int32(940):
-            grid_x = Int32(940)
+        if grid_x > max_input_grid:
+            grid_x = max_input_grid
         if grid_x < Int32(1):
             grid_x = Int32(1)
         skip_flag = Int32(0)
@@ -1388,7 +1399,7 @@ class P8GroupedM64PrologueKernel:
             row_counts,
             expert_tile_base,
         ).launch(
-            grid=(self.route_ctas, 1, 1),
+            grid=(route_grid, 1, 1),
             block=[256, 1, 1],
             cluster=[1, 1, 1],
             use_pdl=True,
@@ -1403,7 +1414,7 @@ class P8GroupedM64PrologueKernel:
             expert_tile_base,
             gate_tile_cnt,
         ).launch(
-            grid=(self.route_ctas, 1, 1),
+            grid=(route_grid, 1, 1),
             block=[256, 1, 1],
             cluster=[1, 1, 1],
             use_pdl=True,
@@ -1569,8 +1580,10 @@ class P8GroupedM64PrologueKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        gdimx, _, _ = cute.arch.grid_dim()
         tid = Int32(tidx)
         bid = Int32(bidx)
+        route_ctas = Int32(gdimx)
         num_routes = Int32(topk_ids.shape[0])
         num_experts = Int32(expert_tile_base.shape[0]) - Int32(1)
 
@@ -1589,7 +1602,7 @@ class P8GroupedM64PrologueKernel:
             e_init += Int32(256)
         cute.arch.sync_threads()
 
-        chunk = (num_routes + Int32(self.route_ctas - 1)) // Int32(self.route_ctas)
+        chunk = (num_routes + route_ctas - Int32(1)) // route_ctas
         r_begin = bid * chunk
         r_end = r_begin + chunk
         if r_end > num_routes:
@@ -1627,8 +1640,10 @@ class P8GroupedM64PrologueKernel:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
+        gdimx, _, _ = cute.arch.grid_dim()
         tid = Int32(tidx)
         bid = Int32(bidx)
+        route_ctas = Int32(gdimx)
         warp_idx = tid >> Int32(5)
         lane = tid & Int32(31)
         num_routes = Int32(topk_ids.shape[0])
@@ -1694,7 +1709,7 @@ class P8GroupedM64PrologueKernel:
                         t_off += Int32(1)
                 e_idx += Int32(256)
 
-        chunk = (num_routes + Int32(self.route_ctas - 1)) // Int32(self.route_ctas)
+        chunk = (num_routes + route_ctas - Int32(1)) // route_ctas
         r_begin = bid * chunk
         r_end = r_begin + chunk
         if r_end > num_routes:
@@ -2174,6 +2189,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 gate_tile_cnt,
                 stream,
                 skip_input_prep=skip_input_prep,
+                max_active_clusters=effective_mac,
             )
             self.materialized_phase1_kernel(
                 packed_a_storage,

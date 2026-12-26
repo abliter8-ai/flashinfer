@@ -79,8 +79,8 @@ class _State:
     query: InterleavedStageQuery
     device: torch.device
     launch: object
-    grid: int
     layout: tuple
+    tile: int = 8
 
     def run(self, peers, table, end, tokens, slots, counts, out, first):
         from b12x.sequence.ple_hash._contracts import _require_mutation_alias_contract
@@ -112,8 +112,12 @@ class _State:
         )
         if type(first) is not bool:
             raise TypeError("first must identify the first selection slice")
+        from b12x._lib.utils.device import get_active_sm_count
+
         with torch.cuda.device(self.device):
-            self.launch[(self.grid, 1, 1)](
+            waves = int(get_active_sm_count(self.device))
+            grid = min((q.capacity + self.tile - 1) // self.tile, 4 * waves)
+            self.launch[(grid, 1, 1)](
                 peers,
                 table,
                 end,
@@ -134,9 +138,11 @@ def compile_stage(payload, tile, ordinal):
     from ._kernel import _stage_interleaved
 
     q = InterleavedStageQuery(**dict(payload))
+    from b12x._lib.utils.device import get_active_sm_count
+
     with torch.cuda.device(ordinal):
         device = torch.device("cuda", ordinal)
-        waves = torch.cuda.get_device_properties(device).multi_processor_count
+        waves = int(get_active_sm_count(device))
         grid = min(triton.cdiv(q.capacity, tile), 4 * waves)
         words = q.record_bytes // 4
         layout = (
@@ -164,7 +170,7 @@ def compile_stage(payload, tile, ordinal):
             grid=(grid,),
             num_warps=4,
         )
-    return attach_programs(_State(q, device, launch, grid, layout), launch)
+    return attach_programs(_State(q, device, launch, layout, tile), launch)
 
 
 def plan_interleaved_stage(query, *, device, override=None):

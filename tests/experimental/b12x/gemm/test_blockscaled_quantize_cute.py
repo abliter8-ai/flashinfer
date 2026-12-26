@@ -642,8 +642,9 @@ def test_bf16_to_fp4_tma_deduplicates_liveness_and_checks_alignments_cpu(
 
     compile_specs: list[object] = []
     monkeypatch.setattr(_impl, "_KERNEL_CACHE", {})
-    monkeypatch.setattr(_impl, "get_max_active_clusters", lambda _c: 188)
-    monkeypatch.setattr(_impl, "get_num_sm", lambda _d: 188)
+    monkeypatch.setattr(
+        _impl, "get_active_sm_count", lambda _d=None, *, available_sms=None: 188
+    )
     monkeypatch.setattr(_impl, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(_impl, "attach_programs", lambda fn, *a: fn)
 

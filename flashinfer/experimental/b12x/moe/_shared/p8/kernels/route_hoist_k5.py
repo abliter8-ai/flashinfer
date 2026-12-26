@@ -29,6 +29,7 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
     create_l2_evict_first_policy,
     get_ptr_as_int64,
@@ -363,6 +364,19 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             base = aligned
         return base
 
+    def _grouped_rp2_wave_ctas_per_sm(self) -> int:
+        """CTAs per SM in one resident wave of the grouped RP2 FC1 kernel."""
+        if (
+            self.num_warps == 4
+            and self.p8_pipeline_stages == 2
+            and self._use_fast_warp_rp2_epilogue()
+            and getattr(self, "p8_grouped_rp2", False)
+        ):
+            return 4
+        if getattr(self, "p8_grouped_rp2", False):
+            return 2
+        return 4
+
     @cute.jit
     def _choose_split_k(
         self,
@@ -370,22 +384,85 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         base_tasks: Int32,
         input_k128_tiles: Int32,
         allocated_scale_bytes: Int64,
+        sm_budget: Int32 | None = None,
     ) -> Int32:
         split_k = Int32(1)
         if cutlass.const_expr(self._split_k_supported()):
+            eff_sm = Int32(188)
+            if cutlass.const_expr(sm_budget is not None):
+                eff_sm = sm_budget
+            if eff_sm < Int32(1):
+                eff_sm = Int32(1)
             cand = Int32(1)
-            if base_tasks <= Int32(64) and (input_k128_tiles % Int32(10)) == Int32(0):
-                cand = Int32(10)
-            elif base_tasks <= Int32(64) and (input_k128_tiles & Int32(3)) == Int32(0):
-                cand = Int32(8)
-            elif base_tasks <= Int32(144) and (input_k128_tiles % Int32(5)) == Int32(0):
-                cand = Int32(5)
-            elif base_tasks <= Int32(640) and (input_k128_tiles & Int32(3)) == Int32(0):
-                cand = Int32(4)
-            elif base_tasks <= Int32(1024) and (input_k128_tiles & Int32(3)) == Int32(
-                0
-            ):
-                cand = Int32(2)
+            if eff_sm >= Int32(188):
+                if base_tasks <= Int32(64) and (input_k128_tiles % Int32(10)) == Int32(
+                    0
+                ):
+                    cand = Int32(10)
+                elif base_tasks <= Int32(64) and (input_k128_tiles & Int32(3)) == Int32(
+                    0
+                ):
+                    cand = Int32(8)
+                elif base_tasks <= Int32(144) and (
+                    input_k128_tiles % Int32(5)
+                ) == Int32(0):
+                    cand = Int32(5)
+                elif base_tasks <= Int32(640) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    cand = Int32(4)
+                elif base_tasks <= Int32(1024) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    cand = Int32(2)
+            else:
+                wave_ctas = eff_sm * Int32(self._grouped_rp2_wave_ctas_per_sm())
+                single_wave_cap = wave_ctas
+                if single_wave_cap > Int32(144):
+                    single_wave_cap = Int32(144)
+                if base_tasks <= single_wave_cap:
+                    # Single-wave small-task regime on smaller SM budgets: cap
+                    # split_k so base_tasks * split_k stays within one resident
+                    # wave (preserving single_wave=1 early PDL and avoiding
+                    # work-stealing loop overhead). Bounding to <= 144 keeps
+                    # base_tasks in [145, 640] on the multi-wave split_k=4 rung
+                    # so 148-187 active-SM budgets have no 4 -> 1 cliff.
+                    if (
+                        base_tasks * Int32(10) <= wave_ctas
+                        and base_tasks <= Int32(64)
+                        and (input_k128_tiles % Int32(10)) == Int32(0)
+                    ):
+                        cand = Int32(10)
+                    elif (
+                        base_tasks * Int32(8) <= wave_ctas
+                        and base_tasks <= Int32(64)
+                        and (input_k128_tiles & Int32(3)) == Int32(0)
+                    ):
+                        cand = Int32(8)
+                    elif (
+                        base_tasks * Int32(5) <= wave_ctas
+                        and base_tasks <= Int32(144)
+                        and (input_k128_tiles % Int32(5)) == Int32(0)
+                    ):
+                        cand = Int32(5)
+                    elif base_tasks * Int32(4) <= wave_ctas and (
+                        input_k128_tiles & Int32(3)
+                    ) == Int32(0):
+                        cand = Int32(4)
+                    elif base_tasks * Int32(2) <= wave_ctas and (
+                        input_k128_tiles & Int32(3)
+                    ) == Int32(0):
+                        cand = Int32(2)
+                elif base_tasks <= Int32(640) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    # Multi-wave regime: retain split-K tail smoothing across
+                    # heterogeneous per-expert rates and work-stealing waves.
+                    cand = Int32(4)
+                elif base_tasks <= Int32(1024) and (
+                    input_k128_tiles & Int32(3)
+                ) == Int32(0):
+                    cand = Int32(2)
             if cand > Int32(1):
                 partials_base = self._split_k_partials_base(
                     num_routes, input_k128_tiles
@@ -436,7 +513,11 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 * Int64(input_k128_tiles * Int32(16))
             )
             split_k = self._choose_split_k(
-                num_routes, base_tasks, input_k128_tiles, allocated_scale_bytes
+                num_routes,
+                base_tasks,
+                input_k128_tiles,
+                allocated_scale_bytes,
+                sm_budget,
             )
             grid_z = base_tasks * split_k
             if cutlass.const_expr(self.num_warps == 4 and self.p8_pipeline_stages == 2):
@@ -445,15 +526,15 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     and getattr(self, "p8_grouped_rp2", False)
                 ):
                     min_blocks = 4
-                    max_grid_4 = sm_budget * Int32(4)
-                    if grid_z > max_grid_4:
-                        grid_z = max_grid_4
+                    max_grid = sm_budget * Int32(self._grouped_rp2_wave_ctas_per_sm())
+                    if grid_z > max_grid:
+                        grid_z = max_grid
                 else:
                     min_blocks = 3
             elif cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):
-                max_grid_2 = sm_budget * Int32(2)
-                if grid_z > max_grid_2:
-                    grid_z = max_grid_2
+                max_grid = sm_budget * Int32(self._grouped_rp2_wave_ctas_per_sm())
+                if grid_z > max_grid:
+                    grid_z = max_grid
             self.kernel(
                 cute.recast_tensor(packed_a_storage, cutlass.Uint32),
                 scale_storage,
@@ -475,6 +556,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 input_k128_tiles,
                 intermediate_tiles,
                 packed_w13_tiles,
+                sm_budget,
             ).launch(
                 grid=(1, 1, grid_z),
                 block=[self.threads_per_cta, 1, 1],
@@ -508,6 +590,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 input_k128_tiles,
                 intermediate_tiles,
                 packed_w13_tiles,
+                sm_budget,
             ).launch(
                 grid=(1, 1, grid_z),
                 block=[self.threads_per_cta, 1, 1],
@@ -583,6 +666,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         owned_chunks = (self.owned_n // 16) * (2 * bits)
         transfers = k16_rows * owned_chunks
         limit = Int64(tr_u32.shape[0]) - Int64(4)
+        evict_first = create_l2_evict_first_policy()
         for i in cutlass.range_constexpr((transfers + tcnt - 1) // tcnt):
             idx = tidx + Int32(i * tcnt)
             if idx < Int32(transfers):
@@ -597,16 +681,18 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                 if cutlass.const_expr(self.p8_exact_staging):
                     # Opt-in only after host validation of the complete
                     # E288/H4096/I512 TP4 stream extent and N128 ownership.
-                    cp_async4_shared_global(
+                    cp_async4_shared_global_l2hint(
                         smem_base
                         + (k16_local * Int32(full_chunks) + chunk) * Int32(16),
                         get_ptr_as_int64(tr_u32, src),
+                        evict_first,
                     )
                 elif src >= Int64(0) and src <= limit:
-                    cp_async4_shared_global(
+                    cp_async4_shared_global_l2hint(
                         smem_base
                         + (k16_local * Int32(full_chunks) + chunk) * Int32(16),
                         get_ptr_as_int64(tr_u32, src),
+                        evict_first,
                     )
 
     @cute.jit
@@ -622,6 +708,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         # Each owned N8 needs eight u32 scale words. The K128 word remains
         # intact: the consumer still selects its original K32 byte.
         owned_vectors = self.owned_n // 4
+        evict_first = create_l2_evict_first_policy()
         for i in cutlass.range_constexpr(
             (owned_vectors + self.threads_per_cta - 1) // self.threads_per_cta
         ):
@@ -633,9 +720,10 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
                     + Int64(packed_half * Int32(128))
                     + Int64(vector * Int32(4))
                 )
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     dst_base + vector * Int32(16),
                     get_ptr_as_int64(scales, src_word),
+                    evict_first,
                 )
 
     @cute.jit
@@ -4312,6 +4400,7 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
         input_k128_tiles: Int32,
         intermediate_tiles: Int32,
         packed_w13_tiles: Int32,
+        sm_budget: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         _, _, bidz = cute.arch.block_idx()
@@ -4443,7 +4532,11 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             )
             partials_base = self._split_k_partials_base(num_routes, input_k128_tiles)
             split_k = self._choose_split_k(
-                num_routes, base_tasks, input_k128_tiles, allocated_scale_bytes
+                num_routes,
+                base_tasks,
+                input_k128_tiles,
+                allocated_scale_bytes,
+                sm_budget,
             )
             active_base_tasks = base_tasks
             if cutlass.const_expr(getattr(self, "p8_grouped_rp2", False)):

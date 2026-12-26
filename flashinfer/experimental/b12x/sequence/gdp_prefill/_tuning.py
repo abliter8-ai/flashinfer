@@ -297,13 +297,62 @@ def _validate_config(
     )
 
 
-def _tuning_parameters(query: GdpPrefillQuery, device: DeviceIdentity | None):
+def _window_tiles_candidates(
+    query: GdpPrefillQuery,
+    device: DeviceIdentity | None,
+) -> tuple[int, ...]:
+    capacity = tiles_capacity(query.max_tokens, query.max_seqs)
     default = _default_config(query, device)
+    # Bracket single-window, half-capacity, quarter-capacity, and the SM121
+    # (8 MiB) and SM120 (72 MiB) L2-budget windows. Caps.__post_init__ already
+    # bounds prologue SMEM (tiles_capacity <= 6253), so recurrence SMEM fits
+    # for all Caps-created queries; the filter below is defense-in-depth for
+    # direct TuningContract callers that construct GdpPrefillQuery directly.
+    # Because default.window_tiles always equals either the SM121 or SM120
+    # budget window, the deduplicated ladder has at most five candidates.
+    candidates = {
+        capacity,
+        -(-capacity // 2),
+        -(-capacity // 4),
+        default.window_tiles,
+        default_window_tiles(
+            query.heads,
+            query.num_householder,
+            query.max_tokens,
+            query.max_seqs,
+            window_bytes_budget=SM121_WINDOW_BYTES_BUDGET,
+        ),
+        default_window_tiles(
+            query.heads,
+            query.num_householder,
+            query.max_tokens,
+            query.max_seqs,
+            window_bytes_budget=SM120_WINDOW_BYTES_BUDGET,
+        ),
+    }
+    legal = tuple(
+        sorted(
+            window
+            for window in candidates
+            if 1 <= window <= capacity
+            and recurrence_shared_bytes(
+                query.num_householder,
+                min(V_SPLIT_CHOICES),
+                2,
+                window,
+            )
+            <= SM12X_SHARED_MEMORY_LIMIT
+        )
+    )
+    return legal or (default.window_tiles,)
+
+
+def _tuning_parameters(query: GdpPrefillQuery, device: DeviceIdentity | None):
     return {
         "backend": (BACKEND,),
         "v_split": V_SPLIT_CHOICES,
         "stages": (2, 3),
-        "window_tiles": (default.window_tiles,),
+        "window_tiles": _window_tiles_candidates(query, device),
     }
 
 
@@ -334,7 +383,7 @@ TUNING = TuningContract(
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     parameters=_tuning_parameters,
 )
 

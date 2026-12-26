@@ -3636,7 +3636,7 @@ def _wo_projection_inv_rope_mxfp8_fused_op(
             rope_dim=rope_dim,
             _initialize_scales=False,
         )
-    sm_count = torch.cuda.get_device_properties(o.device).multi_processor_count
+    sm_count = int(get_active_sm_count(o.device, stream=stream_int))
     # Keep upstream's Spark-only B16 policy. The B9-15 extension is likewise
     # retained only for the measured DSV4 TP2 inverse-RoPE contract.
     use_quantized_intermediate = _should_use_exact_b16_wo(

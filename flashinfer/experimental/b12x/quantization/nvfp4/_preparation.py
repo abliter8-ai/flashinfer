@@ -15,7 +15,7 @@ from ._tuning import TUNING, Nvfp4QuantizationConfig, Nvfp4QuantizationQuery
 
 
 @program_cache(scope="preparation")
-def compile_quantizer(query_payload, config_payload, ordinal):
+def compile_quantizer(query_payload, config_payload, ordinal, sm_count=None):
     query = Nvfp4QuantizationQuery(**dict(query_payload))
     config = Nvfp4QuantizationConfig.from_config(config_payload)
     with torch.cuda.device(ordinal):
@@ -23,6 +23,8 @@ def compile_quantizer(query_payload, config_payload, ordinal):
             query.rows,
             query.columns,
             liveness_strategy=config.liveness_strategy,
+            device=torch.device("cuda", int(ordinal)),
+            sm_count=sm_count,
         )
 
 
@@ -58,12 +60,16 @@ def plan(
                 TUNING.encode_query(query),
                 config.to_dict(),
                 CompileJob.DEVICE_ORDINAL,
+                device.identity.sm_count,
             ),
         )
 
     def materialize(selection, device):
         launch = compile_quantizer(
-            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
+            TUNING.encode_query(query),
+            selection.config.to_dict(),
+            device.ordinal,
+            device.identity.sm_count,
         )
         load_programs(launch)
         return _Nvfp4ExecutionState(query, torch.device("cuda", device.ordinal), launch)

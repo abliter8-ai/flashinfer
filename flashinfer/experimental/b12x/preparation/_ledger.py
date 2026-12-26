@@ -24,6 +24,7 @@ from dataclasses import replace
 
 from ._efficiency import AutotuneEffort
 from ._measurement import (
+    COLD_ROUND_MAX_SAMPLES,
     ELIMINATION_MARGIN,
     ROUND_BUDGET_US,
     SURVIVOR_ROUNDS,
@@ -98,6 +99,8 @@ class RaceLedger:
         self.rejected = []
         self.batches = []
         self._rounds = defaultdict(dict)
+        self._playoff_rounds = defaultdict(dict)
+        self._playoff_indices: set[int] = set()
 
     def add_phase(self, name, seconds):
         self.phase_seconds[name] += seconds
@@ -106,9 +109,19 @@ class RaceLedger:
         """Record whether every program of a candidate existed before its compile."""
         self.precompiled[index] = self.job._programs_available(programs)
 
-    def prepared(self, trial, *, seconds, batch):
+    def prepared(self, trial, *, seconds, batch, playoff=False):
         self.add_phase("prepare", seconds)
-        self.trials[trial.index] = {"batch": batch, "prepare_seconds": seconds}
+        if playoff:
+            entry = self.trials.get(trial.index)
+            if entry is None:
+                self.trials[trial.index] = {
+                    "batch": batch,
+                    "prepare_seconds": seconds,
+                }
+            elif entry["prepare_seconds"] is None:
+                entry["prepare_seconds"] = seconds
+        else:
+            self.trials[trial.index] = {"batch": batch, "prepare_seconds": seconds}
 
     def reject(self, index, config, reason):
         payload = self.job._payload(self.obligation, config)
@@ -116,10 +129,13 @@ class RaceLedger:
             {"index": index, "config": payload.to_dict(), "reason": reason}
         )
 
-    def observer(self, trials):
+    def observer(self, trials, *, playoff=False):
         """Return a ``measure_race_steps`` sample observer keyed by candidate index."""
         indices = [trial.index for trial in trials]
-        rounds = self._rounds
+        rounds = self._playoff_rounds if playoff else self._rounds
+        if playoff:
+            for index in indices:
+                rounds[index] = {}
 
         def observe(position, turn, repetition, samples):
             cell = rounds[indices[position]].setdefault(turn, [0, 0.0, 0.0, 0])
@@ -130,15 +146,28 @@ class RaceLedger:
 
         return observe
 
-    def batch(self, number, trials, measurement, *, champion, winner, seconds):
+    def batch(
+        self,
+        number,
+        trials,
+        measurement,
+        *,
+        champion,
+        winner,
+        seconds,
+        playoff=False,
+    ):
         self.add_phase("measure", seconds)
         for trial in trials:
             self.trials.setdefault(
                 trial.index, {"batch": number, "prepare_seconds": None}
             )
+        if playoff:
+            self._playoff_indices.update(trial.index for trial in trials)
         self.batches.append(
             {
                 "batch": number,
+                "playoff": bool(playoff),
                 "candidates": [trial.index for trial in trials],
                 "carried_champion": None if champion is None else champion.index,
                 "latencies_us": [float(value) for value in measurement.latencies_us],
@@ -149,10 +178,11 @@ class RaceLedger:
             }
         )
 
-    def _round_payload(self, index):
+    @staticmethod
+    def _round_payload(round_map):
         payload = []
-        for turn in sorted(self._rounds.get(index, ())):
-            count, total, squares, repetitions = self._rounds[index][turn]
+        for turn in sorted(round_map):
+            count, total, squares, repetitions = round_map[turn]
             mean = total / count
             variance = max(squares / count - mean * mean, 0.0)
             payload.append(
@@ -214,27 +244,34 @@ class RaceLedger:
             latency = measurements.get(index)
             # Other shards' candidates carry their identity only; the shard that
             # measured them records programs and rounds.
-            candidates.append(
-                {
-                    "index": index,
-                    "assignment": assignment.to_dict(),
-                    "config": payload.to_dict(),
-                    "programs": sorted(
-                        [program.dialect, program.key]
-                        for program in obligation.programs.get(payload, ())
-                    )
-                    if index in local
-                    else [],
-                    "admission": None if levels is None else levels[index],
-                    "local": index in local,
-                    "restored": index in self.restored,
-                    "precompiled": self.precompiled.get(index),
-                    "batch": trial.get("batch"),
-                    "prepare_seconds": trial.get("prepare_seconds"),
-                    "latency_us": None if latency is None else float(latency),
-                    "rounds": self._round_payload(index),
-                }
+            in_playoff = index in self._playoff_indices
+            round_map = (
+                self._playoff_rounds.get(index, ())
+                if in_playoff
+                else self._rounds.get(index, ())
             )
+            entry = {
+                "index": index,
+                "assignment": assignment.to_dict(),
+                "config": payload.to_dict(),
+                "programs": sorted(
+                    [program.dialect, program.key]
+                    for program in obligation.programs.get(payload, ())
+                )
+                if index in local
+                else [],
+                "admission": None if levels is None else levels[index],
+                "local": index in local,
+                "restored": index in self.restored,
+                "precompiled": self.precompiled.get(index),
+                "batch": trial.get("batch"),
+                "prepare_seconds": trial.get("prepare_seconds"),
+                "latency_us": None if latency is None else float(latency),
+                "rounds": self._round_payload(round_map),
+            }
+            if in_playoff and index in self._rounds:
+                entry["screening_rounds"] = self._round_payload(self._rounds[index])
+            candidates.append(entry)
         champion_latency = measurements.get(champion_index)
         return {
             "ledger_version": LEDGER_VERSION,
@@ -260,6 +297,7 @@ class RaceLedger:
                 "elimination_margin": ELIMINATION_MARGIN,
                 "survivor_rounds": SURVIVOR_ROUNDS,
                 "round_budget_us": ROUND_BUDGET_US,
+                "cold_round_max_samples": COLD_ROUND_MAX_SAMPLES,
             },
             "shard": {
                 "index": self.shard_index,

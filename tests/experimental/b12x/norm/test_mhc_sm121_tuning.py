@@ -94,7 +94,7 @@ def _require_sm121() -> torch.device:
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 47
+    assert TUNING.candidate_contract_version == 48
 
 
 @pytest.mark.parametrize(
@@ -356,16 +356,16 @@ def test_sm121_autotuner_reachability_and_cpu_fuzz_sweep():
                                     knobs = {k.name: set(k.values) for k in space.knobs}
                                     assert "tf32_fused" in knobs["backend"]
                                     assert knobs["fused_tile_m"] == {16, 32, 64}
-                                    if tokens < 1024:
-                                        assert (
-                                            expected_g4[hidden]
-                                            <= knobs["fused_k_splits"]
+                                    assert knobs["fused_res_cs_store"] == {-1, 0, 1}
+                                    assert knobs["fused_k_splits"] == set(
+                                        _tuning._fused_k_splits_legal_values(
+                                            total_steps
                                         )
-                                    else:
-                                        assert 8 in knobs["fused_k_splits"]
-                                        assert 4 not in knobs["fused_k_splits"]
-                                    if tokens < 1024:
-                                        assert total_steps in knobs["fused_k_splits"]
+                                    )
+                                    assert (
+                                        expected_g4[hidden] <= knobs["fused_k_splits"]
+                                    )
+                                    assert total_steps in knobs["fused_k_splits"]
                                 if (
                                     effort == "default"
                                     and operation == "post_pre"
@@ -1819,4 +1819,238 @@ def test_mhc_finalize_gram_kernel_rejects_zero_single_cta_threads_cpu() -> None:
                 single_cta=True,
                 single_cta_threads=bad_threads,
                 single_cta_groups=1,
+            )
+
+
+def test_mhc_l2_size_bytes_and_default_res_cs_store_device_aware_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM121 uses a 24 MiB L2 threshold for fused .cs stores; SM120/SM103/None keep 96 MiB."""
+    from b12x._lib.intrinsics import arch
+    from b12x.norm.mhc import _fused_tf32
+
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10")
+    assert _tuning.mhc_l2_size_bytes(_SM121) == (24 << 20)
+    assert _tuning.mhc_l2_size_bytes(sm121_40) == (24 << 20)
+    assert _tuning.mhc_l2_size_bytes(SimpleNamespace(identity=_SM121)) == (24 << 20)
+    assert _tuning.mhc_l2_size_bytes(_SM120) == (96 << 20)
+    assert _tuning.mhc_l2_size_bytes(_SM103) == (96 << 20)
+    assert _tuning.mhc_l2_size_bytes(_SM89) == (96 << 20)
+    assert _tuning.mhc_l2_size_bytes(None) == (96 << 20)
+    assert _tuning.mhc_l2_size_bytes(torch.device("cpu")) == (96 << 20)
+
+    # Residual sizes at H=5120 (4-stream BF16):
+    # M=256 -> 10 MiB, M=512 -> 20 MiB, M=640 -> 25 MiB, M=1024 -> 40 MiB,
+    # M=2048 -> 80 MiB, M=3072 -> 120 MiB.
+    for tokens, expected_sm121, expected_sm120 in (
+        (256, False, False),
+        (512, False, False),
+        (640, True, False),
+        (1024, True, False),
+        (2048, True, False),
+        (3072, True, True),
+    ):
+        res_bytes = tokens * 4 * 5120 * 2
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                res_bytes, is_decode=False, device=_SM121
+            )
+            is expected_sm121
+        )
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                res_bytes, is_decode=False, device=sm121_40
+            )
+            is expected_sm121
+        )
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                res_bytes, is_decode=False, device=_SM120
+            )
+            is expected_sm120
+        )
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                res_bytes, is_decode=False, device=_SM103
+            )
+            is expected_sm120
+        )
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(res_bytes, is_decode=False)
+            is expected_sm120
+        )
+        assert (
+            _fused_tf32.mhc_default_res_cs_store(
+                res_bytes, is_decode=True, device=_SM121
+            )
+            is True
+        )
+
+    # Direct torch.device("cuda:0") resolution routes through get_sm_version.
+    monkeypatch.setattr(arch, "get_sm_version", lambda _ordinal=None: 121)
+    assert _tuning.mhc_l2_size_bytes(torch.device("cuda:0")) == (24 << 20)
+    assert (
+        _fused_tf32.mhc_default_res_cs_store(
+            2048 * 4 * 5120 * 2, is_decode=False, device=torch.device("cuda:0")
+        )
+        is True
+    )
+    monkeypatch.setattr(arch, "get_sm_version", lambda _ordinal=None: 120)
+    assert _tuning.mhc_l2_size_bytes(torch.device("cuda:0")) == (96 << 20)
+    assert (
+        _fused_tf32.mhc_default_res_cs_store(
+            2048 * 4 * 5120 * 2, is_decode=False, device=torch.device("cuda:0")
+        )
+        is False
+    )
+
+
+def test_mhc_lower_native_resolves_sm121_res_cs_store_cpu() -> None:
+    """_lower_native resolves auto fused_res_cs_store from device.identity for offline compile parity."""
+    from dataclasses import replace
+
+    from b12x.norm.mhc._preparation import _lower_native
+
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10")
+    for dev in (_SM121, sm121_40):
+        fake_dev = SimpleNamespace(identity=dev)
+        for tokens, expected_cs in (
+            (256, False),
+            (512, False),
+            (1024, True),
+            (2048, True),
+        ):
+            q = _query(tokens=tokens, hidden=5120, lagged_mix=True)
+            cfg = TUNING.configure(q, device=dev).default
+            assert cfg.backend == "tf32_fused"
+            assert cfg.fused_res_cs_store == -1
+            native = _lower_native(q, cfg, fake_dev)
+            assert native.fused_res_cs_store is expected_cs
+
+            # Explicit override 0 / 1 always supersedes auto.
+            assert (
+                _lower_native(
+                    q, replace(cfg, fused_res_cs_store=0), fake_dev
+                ).fused_res_cs_store
+                is False
+            )
+            assert (
+                _lower_native(
+                    q, replace(cfg, fused_res_cs_store=1), fake_dev
+                ).fused_res_cs_store
+                is True
+            )
+
+    # SM120/SM103 keep 96 MiB auto threshold unchanged.
+    for dev in (_SM120, _SM103):
+        fake_dev = SimpleNamespace(identity=dev)
+        q2048 = _query(tokens=2048, hidden=5120, lagged_mix=True)
+        cfg2048 = replace(_fused_m64(10), fused_res_cs_store=-1)
+        assert _lower_native(q2048, cfg2048, fake_dev).fused_res_cs_store is False
+        q3072 = _query(tokens=3072, hidden=5120, lagged_mix=True)
+        assert _lower_native(q3072, cfg2048, fake_dev).fused_res_cs_store is True
+
+
+def test_mhc_sm121_default_res_cs_store_graph_parity_gpu() -> None:
+    """On SM121, default mHC preparation enables .cs stores at M=2048 and disables at M=256 with CUDAGraph parity."""
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121-only L2 threshold default verification")
+
+    from b12x.norm.mhc._preparation import _lower_native
+
+    hidden = 5120
+    for tokens, expected_cs in ((256, False), (2048, True)):
+        residual, x, fn, scale, bias = make_inputs(
+            tokens=tokens, hidden_size=hidden, seed=9137, device=device
+        )
+        incoming = (
+            torch.tensor([0.75, -0.5, 0.25, 0.125], device=device)
+            .expand(tokens, -1)
+            .contiguous()
+        )
+        norm = torch.linspace(0.5, 1.5, hidden, device=device).bfloat16()
+        options = dict(
+            pre_mix=incoming,
+            norm_weight=norm,
+            norm_eps=1e-20,
+            rms_eps=1e-20,
+            hc_eps=1e-6,
+            sinkhorn_iters=20,
+        )
+        _, prev_post, prev_comb = pre_reference(
+            residual, fn, scale, bias, rms_eps=1e-20, hc_eps=1e-6, sinkhorn_iters=20
+        )
+        args = (
+            x,
+            residual,
+            prev_post.contiguous(),
+            prev_comb.contiguous(),
+            fn,
+            scale,
+            bias,
+        )
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=2
+        ) as session:
+            plan = prepare(session, "post_pre", args, options)
+            prepared_state = require_prepared(plan, TUNING.component_id)
+            cfg = prepared_state.config
+            assert cfg.backend == "tf32_fused"
+            assert cfg.fused_res_cs_store == -1
+            native = _lower_native(plan.query, cfg, plan.prepared.device)
+            assert native.fused_res_cs_store is expected_cs
+            assert (
+                prepared_state.launchers["partial"].keywords["res_cs_store"]
+                is expected_cs
+            )
+            session.freeze()
+
+            pred_out = torch.full_like(incoming, float("nan"))
+            binding = bind(plan, pre_out=pred_out)
+            binding.out.fill_(float("nan"))
+            binding.y.fill_(float("nan"))
+            binding.post_buffer.fill_(float("nan"))
+            binding.comb_buffer.fill_(float("nan"))
+
+            # Warm up once, then capture and replay in a CUDA graph.
+            mhc.run_post_pre(*args, binding=binding, **options)
+            torch.cuda.synchronize(device)
+            binding.out.fill_(float("nan"))
+            binding.y.fill_(float("nan"))
+            binding.post_buffer.fill_(float("nan"))
+            binding.comb_buffer.fill_(float("nan"))
+            pred_out.fill_(float("nan"))
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    next_res, next_post, next_comb, y = mhc.run_post_pre(
+                        *args, binding=binding, **options
+                    )
+                graph.replay()
+                torch.cuda.synchronize(device)
+            finally:
+                graph.reset()
+
+            ref_res = post_reference(
+                x, residual, prev_post.contiguous(), prev_comb.contiguous()
+            )
+            ref_post, ref_comb, ref_y, ref_pre = _lagged_reference(
+                next_res, fn, scale, bias, incoming, norm
+            )
+            assert torch.isfinite(next_res).all()
+            assert torch.isfinite(y).all()
+            assert torch.isfinite(next_post).all()
+            assert torch.isfinite(next_comb).all()
+            assert torch.isfinite(pred_out).all()
+            torch.testing.assert_close(next_res, ref_res, rtol=1e-2, atol=8e-3)
+            torch.testing.assert_close(y, ref_y, rtol=1e-2, atol=8e-3)
+            torch.testing.assert_close(
+                next_post.float(), ref_post.float(), rtol=2e-5, atol=4e-5
+            )
+            torch.testing.assert_close(
+                next_comb.float(), ref_comb.float(), rtol=2e-5, atol=4e-5
+            )
+            torch.testing.assert_close(
+                pred_out.float(), ref_pre.float(), rtol=2e-5, atol=4e-5
             )

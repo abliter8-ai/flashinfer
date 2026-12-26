@@ -84,9 +84,9 @@ def test_w4a16_ordered_domain_with_conditional_grid(multi, effort):
 def test_ladder_traversal_counts():
     device = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
     for tokens, expected_raw, expected_legal, expected_audit in (
-        (8, 5040, 256, 448),
-        (16, 5040, 256, 448),
-        (24, 4368, 208, 364),
+        (8, 13356, 256, 1666),
+        (16, 13356, 256, 1582),
+        (24, 11340, 208, 1414),
     ):
         q = replace(query(tokens=tokens), intermediate_size=576, csf_inline_scales=True)
         configuration = TUNING.configure(q, device=device)

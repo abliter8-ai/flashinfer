@@ -1272,6 +1272,7 @@ def test_sm121_mxfp8_tc_gemv_k_mult_3072_boundary_and_parameter_space_rejections
                     "split_k": 1,
                     "mma_warps": bad_w,
                     "tc_gemv_dsmem": None,
+                    "tc_gemv_evict_ck128": None,
                     "dense_config": None,
                     "fuse_swiglu": False,
                     "prefill_variant": None,
@@ -1768,5 +1769,186 @@ def test_sm121_nvfp4_vocab_default_cuda_graph_parity(
                 torch.testing.assert_close(
                     out.float(), (-ref_out.float()), rtol=1e-2, atol=2e-2
                 )
+            finally:
+                graph.reset()
+
+
+def test_sm121_mxfp8_wide_shortk_dsmem_splitk_defaults_cpu() -> None:
+    """SM121 wide short-K (K in {1024, 1280}, 4096 <= N <= 24576, M <= 16) selects split_k=2 defaults."""
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import effective_mxfp8_tc_gemv_warps
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121_48 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10")
+    sm121_1 = DeviceIdentity("nvidia", (12, 1), 1, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+
+    def _q(m: int, n: int, k: int, *, ws: int | None = None, mode: str = "a16"):
+        return BlockscaledQuery(
+            recipe="mxfp8",
+            num_tokens=m,
+            in_features=k,
+            padded_in_features=((k + 127) // 128) * 128,
+            out_features=n,
+            source_contiguous=True,
+            activation_mode=mode,
+            workspace_nbytes=ws,
+        )
+
+    def _check(q: BlockscaledQuery, dev: DeviceIdentity | None, sk: int, warps: int):
+        cfg = TUNING.default_config(q, dev)
+        assert cfg == BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=64,
+            split_k=sk,
+            mma_warps=warps,
+            a16_backend="tc_gemv",
+            tc_gemv_dsmem=None,
+        )
+        TUNING.validate_config(q, cfg, dev)
+        for effort in ("off", "default", "audit"):
+            qe = replace(q, autotune_effort=effort)
+            choices = {c for _, c in TUNING.choices(qe, dev)}
+            assert cfg in choices
+            if effort == "off":
+                assert choices == {cfg}
+
+    # Winning SM121 range across both 40-SM and 48-SM (and 1-SM green-context contract safety).
+    for dev in (sm121_48, sm121_40, sm121_1):
+        for n in (4096, 6144, 8192, 12288, 16384, 18432, 24576):
+            for m in (1, 2, 4, 6, 8, 12, 16):
+                _check(_q(m, n, 1280), dev, 2, 8)
+                assert effective_mxfp8_tc_gemv_warps(1280, 2, 8) == 5
+                _check(_q(m, n, 1024), dev, 2, 4)
+                assert effective_mxfp8_tc_gemv_warps(1024, 2, 4) == 4
+            # Zero-workspace fallback cleanly returns to split_k=1.
+            _check(_q(6, n, 1280, ws=0), dev, 1, 4)
+            _check(_q(6, n, 1024, ws=0), dev, 1, 8)
+
+    # activation_mode="auto" at M <= 16 resolves the same SM121 TC-GEMV default.
+    _check(_q(6, 18432, 1280, mode="auto"), sm121_48, 2, 8)
+    _check(_q(6, 18432, 1024, mode="auto"), sm121_48, 2, 4)
+
+    # Negative boundaries on SM121 remain unchanged.
+    for n in (1024, 2048, 3072, 32768):
+        _check(_q(6, n, 1280), sm121_48, 1, 4)
+        _check(_q(6, n, 1024), sm121_48, 1, 8)
+    _check(_q(17, 18432, 1280), sm121_48, 1, 4)
+    _check(_q(24, 18432, 1280), sm121_48, 1, 4)
+    _check(_q(17, 18432, 1024), sm121_48, 1, 8)
+    _check(_q(6, 5120, 1152), sm121_48, 1, 4)
+    _check(_q(6, 18432, 1152), sm121_48, 1, 4)
+    _check(_q(6, 5120, 4096), sm121_48, 4, 8)
+    _check(_q(6, 2304, 5120), sm121_48, 2, 4)
+    _check(_q(6, 1856, 5120), sm121_48, 2, 4)
+
+    # Non-SM121 (SM120, SM103, device=None) defaults are completely unchanged.
+    for m in (1, 6, 16):
+        _check(_q(m, 18432, 1280), sm120, 1, 4)
+        _check(_q(m, 18432, 1024), sm120, 1, 8)
+        _check(_q(m, 4096, 1280), sm120, 1, 4)
+    for dev in (sm103, None):
+        assert TUNING.default_config(_q(6, 18432, 1280), dev).split_k == 1
+        assert TUNING.default_config(_q(6, 18432, 1024), dev).split_k == 1
+
+
+@pytest.mark.parametrize(
+    "m,n,k,exp_warps,exp_eff_warps",
+    [
+        (1, 18432, 1280, 8, 5),
+        (6, 18432, 1280, 8, 5),
+        (16, 18432, 1280, 8, 5),
+        (6, 4096, 1280, 8, 5),
+        (6, 18432, 1024, 4, 4),
+        (16, 18432, 1024, 4, 4),
+    ],
+)
+def test_sm121_mxfp8_wide_shortk_dsmem_splitk_cudagraph_parity_gpu(
+    m: int,
+    n: int,
+    k: int,
+    exp_warps: int,
+    exp_eff_warps: int,
+) -> None:
+    """On SM121, wide short-K default path compiles DSMEM split_k=2 and matches FP32 reference under CUDAGraph."""
+    from b12x.gemm.blockscaled import mm, plan, query_from_call
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import effective_mxfp8_tc_gemv_warps
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121-only wide short-K DSMEM split-K parity test")
+
+    torch.manual_seed(9700 + m * 37 + n + k)
+    weight, decoded, _ = make_weight("mxfp8", n, k)
+    source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    workspace = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=device)
+    values, scales, gain, _ = _weight_parts(weight)
+    with PreparationSession(device=device, autotune=False) as session:
+        decl = plan(query_from_call(source, weight, out=out, workspace=workspace))
+        session.prepare(
+            (
+                decl.request(
+                    name=f"mxfp8_wide_shortk_{m}_{n}_{k}",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            source,
+                            values,
+                            scales,
+                            gain,
+                            out=out,
+                            workspace=workspace,
+                        )
+                    ),
+                ),
+            )
+        )
+        cfg = decl.selection.config
+        assert (cfg.mode, cfg.a16_backend, cfg.tile_n, cfg.split_k, cfg.mma_warps) == (
+            "a16",
+            "tc_gemv",
+            16,
+            2,
+            exp_warps,
+        )
+        assert cfg.tc_gemv_dsmem is None
+        assert (
+            effective_mxfp8_tc_gemv_warps(k, cfg.split_k, cfg.mma_warps)
+            == exp_eff_warps
+        )
+        assert getattr(decl.prepared.state.programs["gemm"], "use_dsmem", False) is True
+        session.freeze()
+
+        with kernel_resolution_guard("SM121 MXFP8 wide short-K DSMEM split-K replay"):
+            mm(source, weight, out=out, workspace=workspace, plan=decl)
+            torch.cuda.synchronize(device)
+            ref = source.float() @ decoded.T
+            assert torch.isfinite(out).all()
+            assert_close(out, ref)
+
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    mm(source, weight, out=out, workspace=workspace, plan=decl)
+                source.neg_()
+                out.fill_(float("nan"))
+                alloc = torch.cuda.memory_allocated(device)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                assert torch.cuda.memory_allocated(device) == alloc
+                assert torch.isfinite(out).all()
+                assert_close(out, -ref)
             finally:
                 graph.reset()

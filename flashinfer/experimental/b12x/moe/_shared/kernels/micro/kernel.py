@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from cutlass import BFloat16
 from cutlass import Float32
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
+from cutlass.cutlass_dsl import T
+from cutlass.cutlass_dsl import dsl_user_op
 from b12x.moe._shared.kernels.activations import CLAMPED_RELU2
 from b12x.moe._shared.kernels.activations import GEGLU
 from b12x.moe._shared.kernels.activations import GEGLU_CUBIC_COEFF
@@ -110,6 +113,99 @@ from b12x.moe._shared.kernels.micro.sync import (
     _token_publish_fc1_ready,
     _token_wait_fc1_ready,
 )
+
+
+@dsl_user_op
+def _l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-first policy descriptor hoisted once per CTA."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_hint_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Uint32:
+    """Load 32 bits via read-only path with L2 cache hint (L1 caching preserved)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(base_ptr).ir_value(loc=loc, ip=ip),
+                Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+            ],
+            "ld.global.nc.L2::cache_hint.u32 $0, [$1], $2;",
+            "=r,l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_hint_v2_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32]:
+    """Load 64 bits via read-only path with L2 cache hint (L1 caching preserved)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L2::cache_hint.v2.u32 {$0, $1}, [$2], $3;",
+        "=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_l2_hint_v4_u32(
+    base_ptr: Int64, cache_policy: Uint64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits via read-only path with L2 cache hint (L1 caching preserved)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.nc.L2::cache_hint.v4.u32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
 
 
 _MICRO_COOP_META_ATTR = "_b12x_micro_compile_time_phase"
@@ -308,6 +404,7 @@ class MoEMicroKernelBackend:
                 self.m1_fc2_rows_per_cta,
                 self.launch_block_dim,
                 self.fc1_two_ctas,
+                "m1_l2_evict_first_v1" if self.m_const == 1 else "nc_default",
             )
             + (("native_packed_m1_balanced_fc1_v1",) if self._native_packed_m1 else ())
             + (("nrv2_rescale_scales_v1",) if self.nrv2_rescale_scales else ())
@@ -401,35 +498,65 @@ class MoEMicroKernelBackend:
         return cvt_e4m3_to_f32_via_f16(byte)
 
     @cute.jit
+    def _ld_nc_u32(self, base_ptr: Int64, l2_policy: Uint64) -> Uint32:
+        # Single-token decode routes to strictly distinct experts, so weight and
+        # scale lines are one-pass; multi-token batches share experts in L2.
+        if cutlass.const_expr(self.m_const == 1):
+            return _ld_global_nc_l2_hint_u32(base_ptr, l2_policy)
+        return ld_global_nc_u32(base_ptr)
+
+    @cute.jit
+    def _ld_nc_v2_u32(
+        self, base_ptr: Int64, l2_policy: Uint64
+    ) -> Tuple[Uint32, Uint32]:
+        if cutlass.const_expr(self.m_const == 1):
+            return _ld_global_nc_l2_hint_v2_u32(base_ptr, l2_policy)
+        return ld_global_nc_v2_u32(base_ptr)
+
+    @cute.jit
+    def _ld_nc_v4_u32(
+        self, base_ptr: Int64, l2_policy: Uint64
+    ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+        if cutlass.const_expr(self.m_const == 1):
+            return _ld_global_nc_l2_hint_v4_u32(base_ptr, l2_policy)
+        return ld_global_nc_v4_u32(base_ptr)
+
+    @cute.jit
     def _load_nrv2_word_scale(
-        self, address: Int64, base: Int64, scales: Int64
+        self, address: Int64, base: Int64, scales: Int64, l2_policy: Uint64
     ) -> Tuple[Uint32, Uint32]:
         """Return the decoded FP4 word and its signed G128 scale byte."""
         word_index = (address - base) // Int64(4)
-        pair = ld_global_nc_u32(base + (word_index // Int64(2)) * Int64(4))
+        pair = self._ld_nc_u32(base + (word_index // Int64(2)) * Int64(4), l2_policy)
         seed = (pair >> Uint32((word_index & Int64(1)) * Int64(16))) & Uint32(65535)
         scale_address = scales + word_index // Int64(16)
-        scale_word = ld_global_nc_u32(scale_address & ~Int64(3))
+        scale_word = self._ld_nc_u32(scale_address & ~Int64(3), l2_policy)
         scale = (scale_word >> Uint32((scale_address & Int64(3)) * Int64(8))) & Uint32(
             255
         )
         return nrv2_fp4_word(seed, scale), scale
 
     @cute.jit
-    def _load_weight_word(self, address: Int64, base: Int64, scales: Int64) -> Uint32:
+    def _load_weight_word(
+        self, address: Int64, base: Int64, scales: Int64, l2_policy: Uint64
+    ) -> Uint32:
         if cutlass.const_expr(self.nrv2):
-            word, _ = self._load_nrv2_word_scale(address, base, scales)
+            word, _ = self._load_nrv2_word_scale(address, base, scales, l2_policy)
             return word
-        return ld_global_nc_u32(address)
+        return self._ld_nc_u32(address, l2_policy)
 
     @cute.jit
-    def _load_nrv2_v4_scale(self, address: Int64, base: Int64, scales: Int64):
+    def _load_nrv2_v4_scale(
+        self, address: Int64, base: Int64, scales: Int64, l2_policy: Uint64
+    ):
         # The ordinary v4 load requires 16-byte alignment. Its four
         # decoded words map to two aligned seed pairs within one G128.
         word_index = (address - base) // Int64(4)
-        pair0, pair1 = ld_global_nc_v2_u32(base + (word_index // Int64(2)) * Int64(4))
+        pair0, pair1 = self._ld_nc_v2_u32(
+            base + (word_index // Int64(2)) * Int64(4), l2_policy
+        )
         scale_address = scales + word_index // Int64(16)
-        scale_word = ld_global_nc_u32(scale_address & ~Int64(3))
+        scale_word = self._ld_nc_u32(scale_address & ~Int64(3), l2_policy)
         scale = (scale_word >> Uint32((scale_address & Int64(3)) * Int64(8))) & Uint32(
             255
         )
@@ -442,11 +569,15 @@ class MoEMicroKernelBackend:
         )
 
     @cute.jit
-    def _load_weight_v4(self, address: Int64, base: Int64, scales: Int64):
+    def _load_weight_v4(
+        self, address: Int64, base: Int64, scales: Int64, l2_policy: Uint64
+    ):
         if cutlass.const_expr(self.nrv2):
-            w0, w1, w2, w3, _ = self._load_nrv2_v4_scale(address, base, scales)
+            w0, w1, w2, w3, _ = self._load_nrv2_v4_scale(
+                address, base, scales, l2_policy
+            )
             return w0, w1, w2, w3
-        return ld_global_nc_v4_u32(address)
+        return self._ld_nc_v4_u32(address, l2_policy)
 
     @cute.jit
     def _load_scale_word(
@@ -455,7 +586,8 @@ class MoEMicroKernelBackend:
         base: Int64,
         logical_k: Int32,
         logical_n: Int32,
-        prefill_globals=None,
+        prefill_globals,
+        l2_policy: Uint64,
     ) -> Uint32:
         if cutlass.const_expr(self.nrv2):
             offset = address - base
@@ -475,14 +607,14 @@ class MoEMicroKernelBackend:
                 logical_k // Int32(128)
             ) + kgroup // Int64(8)
             scale_address = base + scale_offset
-            word = ld_global_nc_u32(scale_address & ~Int64(3))
+            word = self._ld_nc_u32(scale_address & ~Int64(3), l2_policy)
             byte = (word >> Uint32((scale_address & Int64(3)) * Int64(8))) & Uint32(127)
             if cutlass.const_expr(self.nrv2_rescale_scales):
                 byte = nrv2_rescale_e4m3_mag(
                     byte, prefill_globals[Int32(expert)].to(Float32)
                 )
             return byte * Uint32(0x01010101)
-        return ld_global_nc_u32(address)
+        return self._ld_nc_u32(address, l2_policy)
 
     @cute.jit
     def _scale_word_to_f32x4(
@@ -515,6 +647,7 @@ class MoEMicroKernelBackend:
         out_row: Int32,
         n_cols: Int32,
         k32_cols: Int32,
+        l2_policy: Uint64,
     ) -> Float32:
         """E8M0 scale from either packed [K/32, N] or logical [N, K/32]."""
         if cutlass.const_expr(self.e8m0_scale_layout_logical):
@@ -522,7 +655,7 @@ class MoEMicroKernelBackend:
         else:
             col = self._packed_scale_col(out_row)
             addr = base_addr + ebase + Int64(kb32) * Int64(n_cols) + Int64(col)
-        word = ld_global_nc_u32(addr & ~Int64(3))
+        word = self._ld_nc_u32(addr & ~Int64(3), l2_policy)
         byte = (word >> Uint32((addr & Int64(3)) * Int64(8))) & Uint32(0xFF)
         return cvt_e8m0_to_f32(byte)
 
@@ -547,9 +680,12 @@ class MoEMicroKernelBackend:
         kb16: Int32,
         out_row: Int32,
         n_cols: Int32,
+        l2_policy: Uint64,
     ) -> Float32:
         col = self._packed_e4m3_scale_col(out_row)
-        return self._ld_e4m3_packed_scale_col(base_addr, ebase, kb16, col, n_cols)
+        return self._ld_e4m3_packed_scale_col(
+            base_addr, ebase, kb16, col, n_cols, l2_policy
+        )
 
     @cute.jit
     def _ld_e4m3_packed_scale_col(
@@ -559,13 +695,14 @@ class MoEMicroKernelBackend:
         kb16: Int32,
         col: Int32,
         n_cols: Int32,
+        l2_policy: Uint64,
     ) -> Float32:
         # ModelOpt's E4M3 scale permutation is tiled in 64 output rows. Direct
         # micro preparation retains the final padded tile so every permuted
         # logical scale remains addressable.
         packed_n_cols = (n_cols + Int32(63)) & ~Int32(63)
         addr = base_addr + ebase + Int64(kb16) * Int64(packed_n_cols) + Int64(col)
-        word = ld_global_nc_u32(addr & ~Int64(3))
+        word = self._ld_nc_u32(addr & ~Int64(3), l2_policy)
         byte = (word >> Uint32((addr & Int64(3)) * Int64(8))) & Uint32(0xFF)
         return cvt_w4a16_packed_e4m3_scale_to_f32(byte)
 
@@ -617,12 +754,13 @@ class MoEMicroKernelBackend:
         base: Int64,
         scales: Int64,
         logical: Int64,
-        prefill_global: Float32 = Float32(1.0),
+        prefill_global: Float32,
+        l2_policy: Uint64,
     ):
         # Canonical compact storage: one seed pair per sixteen weights.
-        pair = ld_global_nc_u32(base + logical // Int64(16) * Int64(4))
+        pair = self._ld_nc_u32(base + logical // Int64(16) * Int64(4), l2_policy)
         address = scales + logical // Int64(128)
-        word = ld_global_nc_u32(address & ~Int64(3))
+        word = self._ld_nc_u32(address & ~Int64(3), l2_policy)
         scale = (word >> Uint32((address & Int64(3)) * Int64(8))) & Uint32(255)
         mag = scale & Uint32(127)
         if cutlass.const_expr(self.nrv2_rescale_scales):
@@ -648,6 +786,7 @@ class MoEMicroKernelBackend:
         expert_limit: Int32,
         output: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        l2_policy: Uint64,
     ):
         cfg = self._cfg
         row0 = task * Int32(24) + warp * Int32(2)
@@ -684,10 +823,10 @@ class MoEMicroKernelBackend:
                             ) * Int64(cfg.n) + Int64(group * Int32(16))
                             logical1 = logical0 + Int64(cfg.n)
                             w00, w01, scale0 = self._native_weight_g16(
-                                weights, scales, logical0, expert_pg
+                                weights, scales, logical0, expert_pg, l2_policy
                             )
                             w10, w11, scale1 = self._native_weight_g16(
-                                weights, scales, logical1, expert_pg
+                                weights, scales, logical1, expert_pg, l2_policy
                             )
                             partial0 += (
                                 self._native_dot_g16(a0, a1, w00, w01)
@@ -1103,6 +1242,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        l2_policy: Uint64,
     ):
         cfg = self._cfg
         k_chunk_off = fc2_task * Int32(self.m1_fc2_rows_per_cta)
@@ -1200,6 +1340,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1215,6 +1356,7 @@ class MoEMicroKernelBackend:
                             k_row0,
                             Int32(cfg.k_dim),
                             Int32(cfg.n // 32),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -1228,6 +1370,7 @@ class MoEMicroKernelBackend:
                             kb16_i,
                             k_col0,
                             Int32(cfg.k_dim),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -1246,6 +1389,7 @@ class MoEMicroKernelBackend:
                             cfg.n,
                             cfg.k_dim,
                             w2_prefill_global,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -1271,6 +1415,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1284,6 +1429,7 @@ class MoEMicroKernelBackend:
                             k_row1,
                             Int32(cfg.k_dim),
                             Int32(cfg.n // 32),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -1297,6 +1443,7 @@ class MoEMicroKernelBackend:
                             kb16_i,
                             k_col1,
                             Int32(cfg.k_dim),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -1315,6 +1462,7 @@ class MoEMicroKernelBackend:
                             cfg.n,
                             cfg.k_dim,
                             w2_prefill_global,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -1353,6 +1501,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        l2_policy: Uint64,
     ):
         cfg = self._cfg
         k_chunk_off = fc2_task * Int32(self.m1_fc2_rows_per_cta)
@@ -1455,11 +1604,11 @@ class MoEMicroKernelBackend:
                         )
                         if cutlass.const_expr(self.nrv2):
                             u_packed0, nrv2_scale0 = self._load_nrv2_word_scale(
-                                weight_address0, w2_base_addr, w2s_base_addr
+                                weight_address0, w2_base_addr, w2s_base_addr, l2_policy
                             )
                         else:
                             u_packed0 = self._load_weight_word(
-                                weight_address0, w2_base_addr, w2s_base_addr
+                                weight_address0, w2_base_addr, w2s_base_addr, l2_policy
                             )
                     if cutlass.const_expr(self.nrv2):
                         # The decoder already loaded this scale for sign folding.
@@ -1480,6 +1629,7 @@ class MoEMicroKernelBackend:
                                 k_row0,
                                 Int32(cfg.k_dim),
                                 Int32(cfg.n // 32),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -1493,6 +1643,7 @@ class MoEMicroKernelBackend:
                                 kb16_i,
                                 k_col0,
                                 Int32(cfg.k_dim),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -1511,6 +1662,7 @@ class MoEMicroKernelBackend:
                                 cfg.n,
                                 cfg.k_dim,
                                 w2_prefill_global,
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Uint32(0)
@@ -1532,11 +1684,11 @@ class MoEMicroKernelBackend:
                         )
                         if cutlass.const_expr(self.nrv2):
                             u_packed1, nrv2_scale1 = self._load_nrv2_word_scale(
-                                weight_address1, w2_base_addr, w2s_base_addr
+                                weight_address1, w2_base_addr, w2s_base_addr, l2_policy
                             )
                         else:
                             u_packed1 = self._load_weight_word(
-                                weight_address1, w2_base_addr, w2s_base_addr
+                                weight_address1, w2_base_addr, w2s_base_addr, l2_policy
                             )
                     if cutlass.const_expr(self.nrv2):
                         mag1 = nrv2_scale1 & Uint32(127)
@@ -1554,6 +1706,7 @@ class MoEMicroKernelBackend:
                                 k_row1,
                                 Int32(cfg.k_dim),
                                 Int32(cfg.n // 32),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -1567,6 +1720,7 @@ class MoEMicroKernelBackend:
                                 kb16_i,
                                 k_col1,
                                 Int32(cfg.k_dim),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -1585,6 +1739,7 @@ class MoEMicroKernelBackend:
                                 cfg.n,
                                 cfg.k_dim,
                                 w2_prefill_global,
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Uint32(0)
@@ -1632,6 +1787,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        l2_policy: Uint64,
     ):
         cfg = self._cfg
         rows_per_cta = Int32(_K_PER_CTA * 4)
@@ -1757,6 +1913,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1774,6 +1931,7 @@ class MoEMicroKernelBackend:
                         cfg.n,
                         cfg.k_dim,
                         w2_prefill_global,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1799,6 +1957,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1816,6 +1975,7 @@ class MoEMicroKernelBackend:
                         cfg.n,
                         cfg.k_dim,
                         w2_prefill_global,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1841,6 +2001,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1858,6 +2019,7 @@ class MoEMicroKernelBackend:
                         cfg.n,
                         cfg.k_dim,
                         w2_prefill_global,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1883,6 +2045,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1900,6 +2063,7 @@ class MoEMicroKernelBackend:
                         cfg.n,
                         cfg.k_dim,
                         w2_prefill_global,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -1943,6 +2107,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        l2_policy: Uint64,
     ):
         cfg = self._cfg
         rows_per_cta = Int32(self.launch_block_dim // 16)
@@ -2043,6 +2208,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -2058,6 +2224,7 @@ class MoEMicroKernelBackend:
                             k_row0,
                             Int32(cfg.k_dim),
                             Int32(cfg.n // 32),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -2071,6 +2238,7 @@ class MoEMicroKernelBackend:
                             kb16_i,
                             k_col0,
                             Int32(cfg.k_dim),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -2089,6 +2257,7 @@ class MoEMicroKernelBackend:
                             cfg.n,
                             cfg.k_dim,
                             w2_prefill_global,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -2114,6 +2283,7 @@ class MoEMicroKernelBackend:
                         + lane_byte_off,
                         w2_base_addr,
                         w2s_base_addr,
+                        l2_policy,
                     )
                     if w_valid > Int32(0)
                     else Uint32(0)
@@ -2127,6 +2297,7 @@ class MoEMicroKernelBackend:
                             k_row1,
                             Int32(cfg.k_dim),
                             Int32(cfg.n // 32),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -2140,6 +2311,7 @@ class MoEMicroKernelBackend:
                             kb16_i,
                             k_col1,
                             Int32(cfg.k_dim),
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Float32(0.0)
@@ -2158,6 +2330,7 @@ class MoEMicroKernelBackend:
                             cfg.n,
                             cfg.k_dim,
                             w2_prefill_global,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -2197,6 +2370,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        l2_policy: Uint64,
     ):
         cfg = self._cfg
         rows_per_cta = Int32(_K_PER_CTA * 4)
@@ -2447,6 +2621,7 @@ class MoEMicroKernelBackend:
                             + lane_byte_off,
                             w2_base_addr,
                             w2s_base_addr,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -2462,6 +2637,7 @@ class MoEMicroKernelBackend:
                                 k_row0,
                                 Int32(cfg.k_dim),
                                 Int32(cfg.n // 32),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2475,6 +2651,7 @@ class MoEMicroKernelBackend:
                                 kb16_i,
                                 k_col0,
                                 Int32(cfg.k_dim),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2493,6 +2670,7 @@ class MoEMicroKernelBackend:
                                 cfg.n,
                                 cfg.k_dim,
                                 w2_prefill_global,
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Uint32(0)
@@ -2519,6 +2697,7 @@ class MoEMicroKernelBackend:
                             + lane_byte_off,
                             w2_base_addr,
                             w2s_base_addr,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -2532,6 +2711,7 @@ class MoEMicroKernelBackend:
                                 k_row1,
                                 Int32(cfg.k_dim),
                                 Int32(cfg.n // 32),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2545,6 +2725,7 @@ class MoEMicroKernelBackend:
                                 kb16_i,
                                 k_col1,
                                 Int32(cfg.k_dim),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2563,6 +2744,7 @@ class MoEMicroKernelBackend:
                                 cfg.n,
                                 cfg.k_dim,
                                 w2_prefill_global,
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Uint32(0)
@@ -2589,6 +2771,7 @@ class MoEMicroKernelBackend:
                             + lane_byte_off,
                             w2_base_addr,
                             w2s_base_addr,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -2602,6 +2785,7 @@ class MoEMicroKernelBackend:
                                 k_row2,
                                 Int32(cfg.k_dim),
                                 Int32(cfg.n // 32),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2615,6 +2799,7 @@ class MoEMicroKernelBackend:
                                 kb16_i,
                                 k_col2,
                                 Int32(cfg.k_dim),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2633,6 +2818,7 @@ class MoEMicroKernelBackend:
                                 cfg.n,
                                 cfg.k_dim,
                                 w2_prefill_global,
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Uint32(0)
@@ -2659,6 +2845,7 @@ class MoEMicroKernelBackend:
                             + lane_byte_off,
                             w2_base_addr,
                             w2s_base_addr,
+                            l2_policy,
                         )
                         if w_valid > Int32(0)
                         else Uint32(0)
@@ -2672,6 +2859,7 @@ class MoEMicroKernelBackend:
                                 k_row3,
                                 Int32(cfg.k_dim),
                                 Int32(cfg.n // 32),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2685,6 +2873,7 @@ class MoEMicroKernelBackend:
                                 kb16_i,
                                 k_col3,
                                 Int32(cfg.k_dim),
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Float32(0.0)
@@ -2703,6 +2892,7 @@ class MoEMicroKernelBackend:
                                 cfg.n,
                                 cfg.k_dim,
                                 w2_prefill_global,
+                                l2_policy,
                             )
                             if w_valid > Int32(0)
                             else Uint32(0)
@@ -2780,6 +2970,9 @@ class MoEMicroKernelBackend:
         bidx_x, _, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
         gdim_x, _, _ = cute.arch.grid_dim()
+        l2_policy = Uint64(0)
+        if cutlass.const_expr(self.m_const == 1):
+            l2_policy = _l2_evict_first_policy()
         if cutlass.const_expr(self.compile_time_phase in (2, 3)):
             self._run_fc2(
                 Int32(bidx_x),
@@ -2797,6 +2990,7 @@ class MoEMicroKernelBackend:
                 scatter_output,
                 trellis_lut,
                 w2_prefill_global,
+                l2_policy,
             )
             return
         is_cta_leader = Int32(1) if Int32(tidx) == Int32(0) else Int32(0)
@@ -3126,21 +3320,25 @@ class MoEMicroKernelBackend:
                             w1_base_addr + ((tr_off_g + Int64(tr_ia)) << Int64(2)),
                             w1_base_addr,
                             w1s_base_addr,
+                            l2_policy,
                         )
                         gb = self._load_weight_word(
                             w1_base_addr + ((tr_off_g + Int64(tr_ib)) << Int64(2)),
                             w1_base_addr,
                             w1s_base_addr,
+                            l2_policy,
                         )
                         ua = self._load_weight_word(
                             w1_base_addr + ((tr_off_u + Int64(tr_ia)) << Int64(2)),
                             w1_base_addr,
                             w1s_base_addr,
+                            l2_policy,
                         )
                         ub = self._load_weight_word(
                             w1_base_addr + ((tr_off_u + Int64(tr_ib)) << Int64(2)),
                             w1_base_addr,
                             w1s_base_addr,
+                            l2_policy,
                         )
                         x01 = Uint32(smem_xh[tr_xb + tr_r])
                         x89 = Uint32(smem_xh[tr_xb + tr_r + Int32(4)])
@@ -3634,17 +3832,17 @@ class MoEMicroKernelBackend:
                             cfg.k_segments_aligned and cfg.k_segments == 8
                         ):
                             if cutlass.const_expr(self.is_gated):
-                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                    up_byte_addr
+                                uw_a0, uw_a1, uw_a2, uw_a3 = self._ld_nc_v4_u32(
+                                    up_byte_addr, l2_policy
                                 )
-                                uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(16)
+                                uw_b0, uw_b1, uw_b2, uw_b3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(16), l2_policy
                                 )
-                                uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(32)
+                                uw_c0, uw_c1, uw_c2, uw_c3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(32), l2_policy
                                 )
-                                uw_d0, uw_d1, uw_d2, uw_d3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(48)
+                                uw_d0, uw_d1, uw_d2, uw_d3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(48), l2_policy
                                 )
 
                                 if cutlass.const_expr(self.scale_format_e8m0_k32):
@@ -3657,6 +3855,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc1,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k1 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -3665,6 +3864,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc1,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k2 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -3673,6 +3873,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc1,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k3 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -3681,6 +3882,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc1,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     sf_u0 = u_k0
                                     sf_u1 = u_k0
@@ -3698,6 +3900,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(0),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u1 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -3705,6 +3908,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(1),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u2 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -3712,6 +3916,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(2),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u3 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -3719,6 +3924,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(3),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u4 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -3726,6 +3932,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(4),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u5 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -3733,6 +3940,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(5),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u6 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -3740,6 +3948,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(6),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u7 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -3747,6 +3956,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(7),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                 else:
                                     bsf_addr_u_a = (
@@ -3758,26 +3968,35 @@ class MoEMicroKernelBackend:
                                     bsf_addr_u_b = bsf_addr_u_a + Int64(512)
                                     sf_u0, sf_u1, sf_u2, sf_u3 = (
                                         self._scale_word_to_f32x4(
-                                            ld_global_nc_u32(bsf_addr_u_a)
+                                            self._ld_nc_u32(bsf_addr_u_a, l2_policy)
                                         )
                                     )
                                     sf_u4, sf_u5, sf_u6, sf_u7 = (
                                         self._scale_word_to_f32x4(
-                                            ld_global_nc_u32(bsf_addr_u_b)
+                                            self._ld_nc_u32(bsf_addr_u_b, l2_policy)
                                         )
                                     )
 
                             gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
-                                gate_byte_addr, w1_base_addr, w1s_base_addr
+                                gate_byte_addr, w1_base_addr, w1s_base_addr, l2_policy
                             )
                             gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(16), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(16),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
                             gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(32), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(32),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
                             gw_d0, gw_d1, gw_d2, gw_d3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(48), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(48),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
 
                             if cutlass.const_expr(self.scale_format_e8m0_k32):
@@ -3790,6 +4009,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc1g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k1 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -3798,6 +4018,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc1g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k2 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -3806,6 +4027,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc1g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k3 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -3814,6 +4036,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc1g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 sf_g0 = g_k0
                                 sf_g1 = g_k0
@@ -3831,6 +4054,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(0),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g1 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -3838,6 +4062,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(1),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g2 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -3845,6 +4070,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(2),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g3 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -3852,6 +4078,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(3),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g4 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -3859,6 +4086,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(4),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g5 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -3866,6 +4094,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(5),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g6 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -3873,6 +4102,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(6),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g7 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -3880,6 +4110,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(7),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                             else:
                                 bsf_addr_g_a = (
@@ -3893,6 +4124,7 @@ class MoEMicroKernelBackend:
                                         cfg.k_dim,
                                         cfg.n,
                                         w1_prefill_global,
+                                        l2_policy,
                                     )
                                 )
                                 sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
@@ -3902,6 +4134,7 @@ class MoEMicroKernelBackend:
                                         cfg.k_dim,
                                         cfg.n,
                                         w1_prefill_global,
+                                        l2_policy,
                                     )
                                 )
 
@@ -4115,14 +4348,14 @@ class MoEMicroKernelBackend:
                             scale_lane_mod = lane_seg_base % Int32(4)
 
                             if cutlass.const_expr(self.is_gated):
-                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                    up_byte_addr
+                                uw_a0, uw_a1, uw_a2, uw_a3 = self._ld_nc_v4_u32(
+                                    up_byte_addr, l2_policy
                                 )
-                                uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(16)
+                                uw_b0, uw_b1, uw_b2, uw_b3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(16), l2_policy
                                 )
-                                uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(32)
+                                uw_c0, uw_c1, uw_c2, uw_c3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(32), l2_policy
                                 )
 
                                 sf_u0 = Float32(0.0)
@@ -4141,6 +4374,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k1 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -4149,6 +4383,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k2 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -4157,6 +4392,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     sf_u0 = u_k0
                                     sf_u1 = u_k0
@@ -4171,6 +4407,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base + Int32(0),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u1 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4178,6 +4415,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base + Int32(1),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u2 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4185,6 +4423,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base + Int32(2),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u3 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4192,6 +4431,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base + Int32(3),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u4 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4199,6 +4439,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base + Int32(4),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u5 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4206,20 +4447,23 @@ class MoEMicroKernelBackend:
                                         lane_seg_base + Int32(5),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                 else:
-                                    sf_word_u_a = ld_global_nc_u32(
+                                    sf_word_u_a = self._ld_nc_u32(
                                         w1s_base_addr
                                         + ebase_sf
                                         + bsf_base_u
-                                        + scale_pair_off
+                                        + scale_pair_off,
+                                        l2_policy,
                                     )
-                                    sf_word_u_b = ld_global_nc_u32(
+                                    sf_word_u_b = self._ld_nc_u32(
                                         w1s_base_addr
                                         + ebase_sf
                                         + bsf_base_u
                                         + scale_pair_off
-                                        + Int64(512)
+                                        + Int64(512),
+                                        l2_policy,
                                     )
                                     if scale_lane_mod == Int32(0):
                                         sf_u0 = self._scale_byte_to_f32(
@@ -4261,13 +4505,19 @@ class MoEMicroKernelBackend:
                                         )
 
                             gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
-                                gate_byte_addr, w1_base_addr, w1s_base_addr
+                                gate_byte_addr, w1_base_addr, w1s_base_addr, l2_policy
                             )
                             gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(16), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(16),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
                             gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(32), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(32),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
 
                             sf_g0 = Float32(0.0)
@@ -4286,6 +4536,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k1 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -4294,6 +4545,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k2 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -4302,6 +4554,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 sf_g0 = g_k0
                                 sf_g1 = g_k0
@@ -4316,6 +4569,7 @@ class MoEMicroKernelBackend:
                                     lane_seg_base + Int32(0),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g1 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4323,6 +4577,7 @@ class MoEMicroKernelBackend:
                                     lane_seg_base + Int32(1),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g2 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4330,6 +4585,7 @@ class MoEMicroKernelBackend:
                                     lane_seg_base + Int32(2),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g3 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4337,6 +4593,7 @@ class MoEMicroKernelBackend:
                                     lane_seg_base + Int32(3),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g4 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4344,6 +4601,7 @@ class MoEMicroKernelBackend:
                                     lane_seg_base + Int32(4),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g5 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4351,6 +4609,7 @@ class MoEMicroKernelBackend:
                                     lane_seg_base + Int32(5),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                             else:
                                 sf_word_g_a = self._load_scale_word(
@@ -4362,6 +4621,7 @@ class MoEMicroKernelBackend:
                                     cfg.k_dim,
                                     cfg.n,
                                     w1_prefill_global,
+                                    l2_policy,
                                 )
                                 sf_word_g_b = self._load_scale_word(
                                     w1s_base_addr
@@ -4373,6 +4633,7 @@ class MoEMicroKernelBackend:
                                     cfg.k_dim,
                                     cfg.n,
                                     w1_prefill_global,
+                                    l2_policy,
                                 )
                                 if scale_lane_mod == Int32(0):
                                     sf_g0 = self._scale_byte_to_f32(
@@ -4544,23 +4805,23 @@ class MoEMicroKernelBackend:
                             )
 
                             if cutlass.const_expr(self.is_gated):
-                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                    up_byte_addr
+                                uw_a0, uw_a1, uw_a2, uw_a3 = self._ld_nc_v4_u32(
+                                    up_byte_addr, l2_policy
                                 )
-                                uw_b0, uw_b1, uw_b2, uw_b3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(16)
+                                uw_b0, uw_b1, uw_b2, uw_b3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(16), l2_policy
                                 )
-                                uw_c0, uw_c1, uw_c2, uw_c3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(32)
+                                uw_c0, uw_c1, uw_c2, uw_c3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(32), l2_policy
                                 )
-                                uw_d0, uw_d1, uw_d2, uw_d3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(48)
+                                uw_d0, uw_d1, uw_d2, uw_d3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(48), l2_policy
                                 )
-                                uw_e0, uw_e1, uw_e2, uw_e3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(64)
+                                uw_e0, uw_e1, uw_e2, uw_e3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(64), l2_policy
                                 )
-                                uw_f0, uw_f1, uw_f2, uw_f3 = ld_global_nc_v4_u32(
-                                    up_byte_addr + Int64(80)
+                                uw_f0, uw_f1, uw_f2, uw_f3 = self._ld_nc_v4_u32(
+                                    up_byte_addr + Int64(80), l2_policy
                                 )
 
                                 if cutlass.const_expr(self.scale_format_e8m0_k32):
@@ -4573,6 +4834,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k1 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -4581,6 +4843,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k2 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -4589,6 +4852,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k3 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -4597,6 +4861,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k4 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -4605,6 +4870,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     u_k5 = self._ld_e8m0_scale(
                                         w1s_base_addr,
@@ -4613,6 +4879,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         nc_u,
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     sf_u0 = u_k0
                                     sf_u1 = u_k0
@@ -4634,6 +4901,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(0),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u1 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4641,6 +4909,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(1),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u2 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4648,6 +4917,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(2),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u3 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4655,6 +4925,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(3),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u4 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4662,6 +4933,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(4),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u5 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4669,6 +4941,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(5),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u6 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4676,6 +4949,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(6),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u7 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4683,6 +4957,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(7),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u8 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4690,6 +4965,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(8),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u9 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4697,6 +4973,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(9),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u10 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4704,6 +4981,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(10),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u11 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -4711,6 +4989,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(11),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                 else:
                                     bsf_addr_u_a = (
@@ -4723,37 +5002,52 @@ class MoEMicroKernelBackend:
                                     bsf_addr_u_c = bsf_addr_u_a + Int64(1024)
                                     sf_u0, sf_u1, sf_u2, sf_u3 = (
                                         self._scale_word_to_f32x4(
-                                            ld_global_nc_u32(bsf_addr_u_a)
+                                            self._ld_nc_u32(bsf_addr_u_a, l2_policy)
                                         )
                                     )
                                     sf_u4, sf_u5, sf_u6, sf_u7 = (
                                         self._scale_word_to_f32x4(
-                                            ld_global_nc_u32(bsf_addr_u_b)
+                                            self._ld_nc_u32(bsf_addr_u_b, l2_policy)
                                         )
                                     )
                                     sf_u8, sf_u9, sf_u10, sf_u11 = (
                                         self._scale_word_to_f32x4(
-                                            ld_global_nc_u32(bsf_addr_u_c)
+                                            self._ld_nc_u32(bsf_addr_u_c, l2_policy)
                                         )
                                     )
 
                             gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
-                                gate_byte_addr, w1_base_addr, w1s_base_addr
+                                gate_byte_addr, w1_base_addr, w1s_base_addr, l2_policy
                             )
                             gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(16), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(16),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
                             gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(32), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(32),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
                             gw_d0, gw_d1, gw_d2, gw_d3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(48), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(48),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
                             gw_e0, gw_e1, gw_e2, gw_e3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(64), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(64),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
                             gw_f0, gw_f1, gw_f2, gw_f3 = self._load_weight_v4(
-                                gate_byte_addr + Int64(80), w1_base_addr, w1s_base_addr
+                                gate_byte_addr + Int64(80),
+                                w1_base_addr,
+                                w1s_base_addr,
+                                l2_policy,
                             )
 
                             if cutlass.const_expr(self.scale_format_e8m0_k32):
@@ -4766,6 +5060,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k1 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -4774,6 +5069,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k2 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -4782,6 +5078,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k3 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -4790,6 +5087,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k4 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -4798,6 +5096,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 g_k5 = self._ld_e8m0_scale(
                                     w1s_base_addr,
@@ -4806,6 +5105,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     nc_g,
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 sf_g0 = g_k0
                                 sf_g1 = g_k0
@@ -4827,6 +5127,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(0),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g1 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4834,6 +5135,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(1),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g2 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4841,6 +5143,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(2),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g3 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4848,6 +5151,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(3),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g4 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4855,6 +5159,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(4),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g5 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4862,6 +5167,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(5),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g6 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4869,6 +5175,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(6),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g7 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4876,6 +5183,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(7),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g8 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4883,6 +5191,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(8),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g9 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4890,6 +5199,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(9),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g10 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4897,6 +5207,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(10),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g11 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -4904,6 +5215,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(11),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                             else:
                                 bsf_addr_g_a = (
@@ -4918,6 +5230,7 @@ class MoEMicroKernelBackend:
                                         cfg.k_dim,
                                         cfg.n,
                                         w1_prefill_global,
+                                        l2_policy,
                                     )
                                 )
                                 sf_g4, sf_g5, sf_g6, sf_g7 = self._scale_word_to_f32x4(
@@ -4927,6 +5240,7 @@ class MoEMicroKernelBackend:
                                         cfg.k_dim,
                                         cfg.n,
                                         w1_prefill_global,
+                                        l2_policy,
                                     )
                                 )
                                 sf_g8, sf_g9, sf_g10, sf_g11 = (
@@ -4937,6 +5251,7 @@ class MoEMicroKernelBackend:
                                             cfg.k_dim,
                                             cfg.n,
                                             w1_prefill_global,
+                                            l2_policy,
                                         )
                                     )
                                 )
@@ -5121,18 +5436,24 @@ class MoEMicroKernelBackend:
                             cfg.k_segments_aligned and cfg.k_segments == 2
                         ):
                             if cutlass.const_expr(self.is_gated):
-                                uw_a0, uw_a1, uw_a2, uw_a3 = ld_global_nc_v4_u32(
-                                    up_byte_addr
+                                uw_a0, uw_a1, uw_a2, uw_a3 = self._ld_nc_v4_u32(
+                                    up_byte_addr, l2_policy
                                 )
                             if cutlass.const_expr(self.nrv2):
                                 gw_a0, gw_a1, gw_a2, gw_a3, sf_g = (
                                     self._load_nrv2_v4_scale(
-                                        gate_byte_addr, w1_base_addr, w1s_base_addr
+                                        gate_byte_addr,
+                                        w1_base_addr,
+                                        w1s_base_addr,
+                                        l2_policy,
                                     )
                                 )
                             else:
                                 gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
-                                    gate_byte_addr, w1_base_addr, w1s_base_addr
+                                    gate_byte_addr,
+                                    w1_base_addr,
+                                    w1s_base_addr,
+                                    l2_policy,
                                 )
 
                             col_blk_off_2 = Int64(lane // Int32(2)) * Int64(512)
@@ -5148,6 +5469,7 @@ class MoEMicroKernelBackend:
                                         row_u,
                                         Int32(e8m0_w1_n_cols),
                                         Int32(cfg.k_dim // 32),
+                                        l2_policy,
                                     )
                                     sf_u1 = sf_u0
                                 elif cutlass.const_expr(self.w4a16_packed_scales):
@@ -5158,6 +5480,7 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(0),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     sf_u1 = self._ld_e4m3_packed_scale_col(
                                         w1s_base_addr,
@@ -5165,13 +5488,15 @@ class MoEMicroKernelBackend:
                                         k16_u + Int32(1),
                                         scale_col_u,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                 else:
-                                    sf_word_u = ld_global_nc_u32(
+                                    sf_word_u = self._ld_nc_u32(
                                         w1s_base_addr
                                         + ebase_sf
                                         + bsf_base_u
-                                        + col_blk_off_2
+                                        + col_blk_off_2,
+                                        l2_policy,
                                     )
                                     sf_u0 = self._scale_byte_to_f32(
                                         (sf_word_u >> sf_shift0) & Uint32(0xFF)
@@ -5196,6 +5521,7 @@ class MoEMicroKernelBackend:
                                     row_g,
                                     Int32(e8m0_w1_n_cols),
                                     Int32(cfg.k_dim // 32),
+                                    l2_policy,
                                 )
                                 sf_g1 = sf_g0
                             elif cutlass.const_expr(self.w4a16_packed_scales):
@@ -5206,6 +5532,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(0),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                                 sf_g1 = self._ld_e4m3_packed_scale_col(
                                     w1s_base_addr,
@@ -5213,6 +5540,7 @@ class MoEMicroKernelBackend:
                                     k16_g + Int32(1),
                                     scale_col_g,
                                     Int32(cfg.two_n),
+                                    l2_policy,
                                 )
                             else:
                                 sf_word_g = self._load_scale_word(
@@ -5224,6 +5552,7 @@ class MoEMicroKernelBackend:
                                     cfg.k_dim,
                                     cfg.n,
                                     w1_prefill_global,
+                                    l2_policy,
                                 )
                                 sf_g0 = self._scale_byte_to_f32(
                                     (sf_word_g >> sf_shift0) & Uint32(0xFF)
@@ -5340,68 +5669,81 @@ class MoEMicroKernelBackend:
                                     gate_row_addr_u6 + lane_byte_base,
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_a1 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(4),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_a2 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(8),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_a3 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(12),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_b0 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(16),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_b1 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(20),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_b2 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(24),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_b3 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(28),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_c0 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(32),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_c1 = self._load_weight_word(
                                     gate_row_addr_u6 + lane_byte_base + Int64(36),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                             else:
                                 gw_a0, gw_a1, gw_a2, gw_a3 = self._load_weight_v4(
                                     gate_row_addr_u6 + lane_byte_base,
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                                 gw_b0, gw_b1, gw_b2, gw_b3 = self._load_weight_v4(
                                     gate_row_addr_u6 + lane_byte_base + Int64(16),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
                             if tail_seg_count == Int32(6):
                                 gw_c0, gw_c1, gw_c2, gw_c3 = self._load_weight_v4(
                                     gate_row_addr_u6 + lane_byte_base + Int64(32),
                                     w1_base_addr,
                                     w1s_base_addr,
+                                    l2_policy,
                                 )
 
                             scale_pair_off = Int64(
@@ -5422,6 +5764,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base_tail + Int32(0),
                                         scale_col_g,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     if tail_seg_count > Int32(0)
                                     else Float32(0.0)
@@ -5433,6 +5776,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base_tail + Int32(1),
                                         scale_col_g,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     if tail_seg_count > Int32(1)
                                     else Float32(0.0)
@@ -5444,6 +5788,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base_tail + Int32(2),
                                         scale_col_g,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     if tail_seg_count > Int32(2)
                                     else Float32(0.0)
@@ -5455,6 +5800,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base_tail + Int32(3),
                                         scale_col_g,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     if tail_seg_count > Int32(3)
                                     else Float32(0.0)
@@ -5466,6 +5812,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base_tail + Int32(4),
                                         scale_col_g,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     if tail_seg_count > Int32(4)
                                     else Float32(0.0)
@@ -5477,6 +5824,7 @@ class MoEMicroKernelBackend:
                                         lane_seg_base_tail + Int32(5),
                                         scale_col_g,
                                         Int32(cfg.two_n),
+                                        l2_policy,
                                     )
                                     if tail_seg_count > Int32(5)
                                     else Float32(0.0)
@@ -5491,6 +5839,7 @@ class MoEMicroKernelBackend:
                                     cfg.k_dim,
                                     cfg.n,
                                     w1_prefill_global,
+                                    l2_policy,
                                 )
                                 sf_word_g_b = (
                                     self._load_scale_word(
@@ -5503,6 +5852,7 @@ class MoEMicroKernelBackend:
                                         cfg.k_dim,
                                         cfg.n,
                                         w1_prefill_global,
+                                        l2_policy,
                                     )
                                     if tail_seg_count > Int32(4)
                                     else Uint32(0)
@@ -5655,19 +6005,21 @@ class MoEMicroKernelBackend:
                                     if cutlass.const_expr(
                                         self.fc1_two_ctas and not self.nrv2
                                     ):
-                                        gw0, gw1 = ld_global_nc_v2_u32(
-                                            gate_byte_addr + seg_byte_off
+                                        gw0, gw1 = self._ld_nc_v2_u32(
+                                            gate_byte_addr + seg_byte_off, l2_policy
                                         )
                                     else:
                                         gw0 = self._load_weight_word(
                                             gate_byte_addr + seg_byte_off,
                                             w1_base_addr,
                                             w1s_base_addr,
+                                            l2_policy,
                                         )
                                         gw1 = self._load_weight_word(
                                             gate_byte_addr + seg_byte_off + Int64(4),
                                             w1_base_addr,
                                             w1s_base_addr,
+                                            l2_policy,
                                         )
                                     if cutlass.const_expr(self.scale_format_e8m0_k32):
                                         sf_g = self._ld_e8m0_scale(
@@ -5677,6 +6029,7 @@ class MoEMicroKernelBackend:
                                             row_g,
                                             Int32(e8m0_w1_n_cols),
                                             Int32(cfg.k_dim // 32),
+                                            l2_policy,
                                         )
                                     elif cutlass.const_expr(self.w4a16_packed_scales):
                                         sf_g = self._ld_e4m3_packed_scale_col(
@@ -5685,6 +6038,7 @@ class MoEMicroKernelBackend:
                                             scale_col,
                                             scale_col_g,
                                             Int32(cfg.two_n),
+                                            l2_policy,
                                         )
                                     else:
                                         sf_word_g = self._load_scale_word(
@@ -5696,6 +6050,7 @@ class MoEMicroKernelBackend:
                                             cfg.k_dim,
                                             cfg.n,
                                             w1_prefill_global,
+                                            l2_policy,
                                         )
                                         sf_g = self._scale_byte_to_f32(
                                             (sf_word_g >> sf_shift) & Uint32(0xFF)
@@ -5703,15 +6058,16 @@ class MoEMicroKernelBackend:
 
                                     if cutlass.const_expr(self.is_gated):
                                         if cutlass.const_expr(self.fc1_two_ctas):
-                                            uw0, uw1 = ld_global_nc_v2_u32(
-                                                up_byte_addr + seg_byte_off
+                                            uw0, uw1 = self._ld_nc_v2_u32(
+                                                up_byte_addr + seg_byte_off, l2_policy
                                             )
                                         else:
-                                            uw0 = ld_global_nc_u32(
-                                                up_byte_addr + seg_byte_off
+                                            uw0 = self._ld_nc_u32(
+                                                up_byte_addr + seg_byte_off, l2_policy
                                             )
-                                            uw1 = ld_global_nc_u32(
-                                                up_byte_addr + seg_byte_off + Int64(4)
+                                            uw1 = self._ld_nc_u32(
+                                                up_byte_addr + seg_byte_off + Int64(4),
+                                                l2_policy,
                                             )
                                         if cutlass.const_expr(
                                             self.scale_format_e8m0_k32
@@ -5723,6 +6079,7 @@ class MoEMicroKernelBackend:
                                                 row_u,
                                                 Int32(e8m0_w1_n_cols),
                                                 Int32(cfg.k_dim // 32),
+                                                l2_policy,
                                             )
                                         elif cutlass.const_expr(
                                             self.w4a16_packed_scales
@@ -5733,13 +6090,15 @@ class MoEMicroKernelBackend:
                                                 scale_col,
                                                 scale_col_u,
                                                 Int32(cfg.two_n),
+                                                l2_policy,
                                             )
                                         else:
-                                            sf_word_u = ld_global_nc_u32(
+                                            sf_word_u = self._ld_nc_u32(
                                                 w1s_base_addr
                                                 + ebase_sf
                                                 + bsf_base_u
-                                                + sf_group_off
+                                                + sf_group_off,
+                                                l2_policy,
                                             )
                                             sf_u = self._scale_byte_to_f32(
                                                 (sf_word_u >> sf_shift) & Uint32(0xFF)
@@ -5804,6 +6163,7 @@ class MoEMicroKernelBackend:
                                             gate_row_addr + seg_byte_off,
                                             w1_base_addr,
                                             w1s_base_addr,
+                                            l2_policy,
                                         )
                                         if valid_seg > Int32(0)
                                         else Uint32(0)
@@ -5813,6 +6173,7 @@ class MoEMicroKernelBackend:
                                             gate_row_addr + seg_byte_off + Int64(4),
                                             w1_base_addr,
                                             w1s_base_addr,
+                                            l2_policy,
                                         )
                                         if valid_seg > Int32(0)
                                         else Uint32(0)
@@ -5826,6 +6187,7 @@ class MoEMicroKernelBackend:
                                                 row_g,
                                                 Int32(e8m0_w1_n_cols),
                                                 Int32(cfg.k_dim // 32),
+                                                l2_policy,
                                             )
                                             if valid_seg > Int32(0)
                                             else Float32(0.0)
@@ -5838,6 +6200,7 @@ class MoEMicroKernelBackend:
                                                 scale_col,
                                                 scale_col_g,
                                                 Int32(cfg.two_n),
+                                                l2_policy,
                                             )
                                             if valid_seg > Int32(0)
                                             else Float32(0.0)
@@ -5853,6 +6216,7 @@ class MoEMicroKernelBackend:
                                                 cfg.k_dim,
                                                 cfg.n,
                                                 w1_prefill_global,
+                                                l2_policy,
                                             )
                                             if valid_seg > Int32(0)
                                             else Uint32(0)
@@ -5867,13 +6231,16 @@ class MoEMicroKernelBackend:
 
                                     if cutlass.const_expr(self.is_gated):
                                         uw0 = (
-                                            ld_global_nc_u32(up_row_addr + seg_byte_off)
+                                            self._ld_nc_u32(
+                                                up_row_addr + seg_byte_off, l2_policy
+                                            )
                                             if valid_seg > Int32(0)
                                             else Uint32(0)
                                         )
                                         uw1 = (
-                                            ld_global_nc_u32(
-                                                up_row_addr + seg_byte_off + Int64(4)
+                                            self._ld_nc_u32(
+                                                up_row_addr + seg_byte_off + Int64(4),
+                                                l2_policy,
                                             )
                                             if valid_seg > Int32(0)
                                             else Uint32(0)
@@ -5889,6 +6256,7 @@ class MoEMicroKernelBackend:
                                                     row_u,
                                                     Int32(e8m0_w1_n_cols),
                                                     Int32(cfg.k_dim // 32),
+                                                    l2_policy,
                                                 )
                                                 if valid_seg > Int32(0)
                                                 else Float32(0.0)
@@ -5903,17 +6271,19 @@ class MoEMicroKernelBackend:
                                                     scale_col,
                                                     scale_col_u,
                                                     Int32(cfg.two_n),
+                                                    l2_policy,
                                                 )
                                                 if valid_seg > Int32(0)
                                                 else Float32(0.0)
                                             )
                                         else:
                                             sf_word_u = (
-                                                ld_global_nc_u32(
+                                                self._ld_nc_u32(
                                                     w1s_base_addr
                                                     + ebase_sf
                                                     + bsf_base_u
-                                                    + sf_group_off
+                                                    + sf_group_off,
+                                                    l2_policy,
                                                 )
                                                 if valid_seg > Int32(0)
                                                 else Uint32(0)
@@ -6355,6 +6725,7 @@ class MoEMicroKernelBackend:
             scatter_output,
             trellis_lut,
             w2_prefill_global,
+            l2_policy,
         )
 
     @cute.jit
@@ -6373,6 +6744,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         trellis_lut: cute.Tensor,
+        l2_policy: Uint64,
     ):
         """Trellis FC2: one 16-row output tile per task, one K16 window of
         the intermediate per warp step, top-k routes accumulated serially
@@ -6425,11 +6797,11 @@ class MoEMicroKernelBackend:
                             intermediate[x_base + w16 * Int32(8) + tr_r + Int32(4)]
                         )
                         off = base_e + Int64(w16) * Int64(tr_row2)
-                        wa = ld_global_nc_u32(
-                            w2_base_addr + ((off + Int64(tr_ia)) << Int64(2))
+                        wa = self._ld_nc_u32(
+                            w2_base_addr + ((off + Int64(tr_ia)) << Int64(2)), l2_policy
                         )
-                        wb = ld_global_nc_u32(
-                            w2_base_addr + ((off + Int64(tr_ib)) << Int64(2))
+                        wb = self._ld_nc_u32(
+                            w2_base_addr + ((off + Int64(tr_ib)) << Int64(2)), l2_policy
                         )
                         merged = (Int64(wa) << Int64(32)) | Int64(wb)
                         win_a = Uint32(merged >> Int64(tr_s2))
@@ -6488,6 +6860,7 @@ class MoEMicroKernelBackend:
         scatter_output: cute.Tensor,
         trellis_lut: cute.Tensor,
         w2_prefill_global: cute.Tensor,
+        l2_policy: Uint64,
     ):
         # FC2 is intentionally factored out so native NVFP4 decode can run it
         # in a second, non-cooperative launch after FC1 has materialized the
@@ -6510,6 +6883,7 @@ class MoEMicroKernelBackend:
                 route_expert_limit,
                 scatter_output,
                 trellis_lut,
+                l2_policy,
             )
         # ---- m==1 FC2 rowpair ----
         if cutlass.const_expr(
@@ -6538,6 +6912,7 @@ class MoEMicroKernelBackend:
                         route_expert_limit,
                         scatter_output,
                         w2_prefill_global,
+                        l2_policy,
                     )
                 elif cutlass.const_expr(cfg.fc2_n_chunks > 1):
                     self._m1_fc2_rowpair_wide(
@@ -6553,6 +6928,7 @@ class MoEMicroKernelBackend:
                         route_expert_limit,
                         scatter_output,
                         w2_prefill_global,
+                        l2_policy,
                     )
                 else:
                     self._m1_fc2_rowpair_narrow(
@@ -6568,6 +6944,7 @@ class MoEMicroKernelBackend:
                         route_expert_limit,
                         scatter_output,
                         w2_prefill_global,
+                        l2_policy,
                     )
                 fc2_task += Int32(gdim_x)
 
@@ -6596,6 +6973,7 @@ class MoEMicroKernelBackend:
                         route_expert_limit,
                         scatter_output,
                         w2_prefill_global,
+                        l2_policy,
                     )
                 elif cutlass.const_expr(cfg.fc2_n_chunks > 1):
                     self._m2_fc2_rowquad_wide(
@@ -6611,6 +6989,7 @@ class MoEMicroKernelBackend:
                         route_expert_limit,
                         scatter_output,
                         w2_prefill_global,
+                        l2_policy,
                     )
                 else:
                     self._m2_fc2_rowquad_narrow(
@@ -6626,6 +7005,7 @@ class MoEMicroKernelBackend:
                         route_expert_limit,
                         scatter_output,
                         w2_prefill_global,
+                        l2_policy,
                     )
                 fc2_task += Int32(gdim_x)
 

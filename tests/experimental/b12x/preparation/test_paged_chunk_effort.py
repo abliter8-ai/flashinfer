@@ -60,6 +60,8 @@ def lower(q, *, residency=1, policy=False, split=True):
             graph_ctas_per_sm=residency,
             force_split_kv=split,
             apply_chunk_efficiency_policy=policy,
+            extend_bf16_wide_tile=None,
+            extend_fp8_pv_repack=None,
         ),
     )
 

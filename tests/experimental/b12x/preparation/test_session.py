@@ -3540,3 +3540,2434 @@ def test_effective_collective_rounds_consistent_across_measurement_collective_le
     assert checkpoint_keys[0] == checkpoint_keys[1]
     assert ledger_rounds == [15, 15]
     assert observed_measure_rounds and all(r == 15 for r in observed_measure_rounds)
+
+
+def test_multirank_shared_cache_persists_tp_consensus_when_nonleader_finishes_last(
+    tmp_path, monkeypatch
+):
+    from b12x.preparation import _measurement
+
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+
+    def install_latencies(latency_by_width):
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(float(latency_by_width[call.output // 3]) for call in race.calls),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    def make_req(name, query_value):
+        base = request(
+            name=name,
+            tuning=contract(default=1, values=(1, 2, 4)),
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        return replace(base, plan=replace(base.plan, query=Query(query_value)))
+
+    # Case 1: Rank 0 finishes first with width=1, then Rank 2 finishes LAST with
+    # a divergent local winner width=4 against the same shared selection JSON.
+    # Rank 2 must not clobber Rank 0's persisted selection on disk.
+    cache_a = tmp_path / "case_a"
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    install_latencies({1: 20.86, 2: 21.70, 4: 21.51})
+    with session(cache_a, compile_workers=0) as eng0:
+        r0 = make_req("wo_m6", 6)
+        res0 = eng0.prepare((r0,))
+        assert res0.selections["wo_m6"].config.width == 1
+        assert res0.benchmarked_candidates == 3
+
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    install_latencies({1: 21.16, 2: 21.70, 4: 20.85})
+    with session(cache_a, compile_workers=0) as eng2:
+        # Simulate Rank 2 having opened the cache before Rank 0 flushed (cold view).
+        eng2._cache.records.clear()
+        r2 = make_req("wo_m6", 6)
+        res2 = eng2.prepare((r2,))
+        assert res2.selections["wo_m6"].config.width == 4
+        assert res2.benchmarked_candidates == 3
+
+    # A fresh session reading the shared JSON must load Rank 0's width=1, not Rank 2's width=4.
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    with session(cache_a, compile_workers=0) as verify_eng:
+        rv = make_req("wo_m6", 6)
+        resv = verify_eng.prepare((rv,))
+        assert resv.selections["wo_m6"].source == "cached"
+        assert resv.selections["wo_m6"].config.width == 1
+        assert resv.benchmarked_candidates == 0
+
+    # Case 2: Rank 2 finishes FIRST with divergent width=4 (writing to disk while
+    # absent) and also owns a rank-unique query. Rank 0 flushes an unrelated query
+    # mid-session (must not absorb Rank 2's foreign write into its lookup table),
+    # then races the shared query to width=1 and overwrites disk with width=1.
+    cache_b = tmp_path / "case_b"
+    eng0 = session(cache_b, compile_workers=0)
+    eng2 = session(cache_b, compile_workers=0)
+    try:
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        monkeypatch.setenv("LOCAL_RANK", "2")
+        install_latencies({1: 21.16, 2: 21.70, 4: 20.85})
+        r2_shared = make_req("wo_m6", 6)
+        r2_unique = make_req("rank2_only", 99)
+        res2 = eng2.prepare((r2_shared, r2_unique))
+        assert res2.selections["wo_m6"].config.width == 4
+        assert res2.selections["rank2_only"].config.width == 4
+
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        install_latencies({1: 20.86, 2: 21.70, 4: 21.51})
+        # Flush an unrelated query first on Rank 0; must not poison Rank 0's view of wo_m6.
+        r0_other = make_req("other", 17)
+        eng0.prepare((r0_other,))
+        r0_shared = make_req("wo_m6", 6)
+        res0 = eng0.prepare((r0_shared,))
+        assert res0.selections["wo_m6"].source == "tuned"
+        assert res0.selections["wo_m6"].config.width == 1
+        assert res0.benchmarked_candidates == 3
+    finally:
+        eng0.close()
+        eng2.close()
+
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    with session(cache_b, compile_workers=0) as verify_eng:
+        rv_shared = make_req("wo_m6", 6)
+        rv_unique = make_req("rank2_only", 99)
+        resv = verify_eng.prepare((rv_shared, rv_unique))
+        assert resv.selections["wo_m6"].source == "cached"
+        assert resv.selections["wo_m6"].config.width == 1
+        assert resv.selections["rank2_only"].source == "cached"
+        assert resv.selections["rank2_only"].config.width == 4
+        assert resv.benchmarked_candidates == 0
+
+    # Case 3: Non-rank-0 cohort (Ranks 1 & 2) where Rank 2 finished first with
+    # divergent width=4 and TP consensus reconciles Rank 2 to width=1 via
+    # selected_configs (changed-payload path). Shared disk JSON must persist width=1.
+    cache_c = tmp_path / "case_c"
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    install_latencies({1: 21.16, 2: 21.70, 4: 20.85})
+    with session(cache_c, compile_workers=0) as eng2:
+        r2 = make_req("cohort_op", 7)
+        res2 = eng2.prepare((r2,))
+        assert res2.selections["cohort_op"].config.width == 4
+        # Reconcile Rank 2 to TP-consensus Config(1).
+        reconciled = eng2.prepare(
+            (r2,),
+            autotune=True,
+            selected_configs={r2.plan: Config(1)},
+        )
+        assert reconciled.selections["cohort_op"].config.width == 1
+        assert reconciled.benchmarked_candidates == 0
+
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    with session(cache_c, compile_workers=0) as verify_eng:
+        rv = make_req("cohort_op", 7)
+        resv = verify_eng.prepare((rv,))
+        assert resv.selections["cohort_op"].source == "cached"
+        assert resv.selections["cohort_op"].config.width == 1
+        assert resv.benchmarked_candidates == 0
+
+    # Case 4: Same-payload post-consensus selected_configs overwrites a stale
+    # non-leader on-disk record without re-benchmarking.
+    cache_d = tmp_path / "case_d"
+    eng1 = session(cache_d, compile_workers=0)
+    eng2 = session(cache_d, compile_workers=0)
+    try:
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        monkeypatch.setenv("LOCAL_RANK", "2")
+        install_latencies({1: 21.16, 2: 21.70, 4: 20.85})
+        r2 = make_req("same_payload_op", 8)
+        res2 = eng2.prepare((r2,))
+        assert res2.selections["same_payload_op"].config.width == 4
+
+        monkeypatch.setenv("LOCAL_RANK", "1")
+        install_latencies({1: 20.86, 2: 21.70, 4: 21.51})
+        r1 = make_req("same_payload_op", 8)
+        res1 = eng1.prepare((r1,))
+        assert res1.selections["same_payload_op"].config.width == 1
+        # Rank 1's unsharded non-leader save did not overwrite Rank 2's disk record yet;
+        # confirming Rank 1's own Config(1) via selected_configs must overwrite disk.
+        reconciled1 = eng1.prepare(
+            (r1,),
+            autotune=True,
+            selected_configs={r1.plan: Config(1)},
+        )
+        assert reconciled1.selections["same_payload_op"].config.width == 1
+        assert reconciled1.benchmarked_candidates == 0
+    finally:
+        eng1.close()
+        eng2.close()
+
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    with session(cache_d, compile_workers=0) as verify_eng:
+        rv = make_req("same_payload_op", 8)
+        resv = verify_eng.prepare((rv,))
+        assert resv.selections["same_payload_op"].source == "cached"
+        assert resv.selections["same_payload_op"].config.width == 1
+        assert resv.benchmarked_candidates == 0
+
+    # Case 5: Unsharded multi-rank RaceCache checkpoint keys include process_rank
+    # so concurrent ranks do not collide on progress checkpoints.
+    cache_e = tmp_path / "case_e"
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    with session(cache_e, compile_workers=0) as eng_ck:
+        req_ck = make_req("ck_op", 11)
+        job_ck = eng_ck.begin((req_ck,))
+        ob_ck = SimpleNamespace(key="shared_race_key", request=req_ck)
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        ck0 = job_ck._checkpoint_key(ob_ck, 0, 1)
+        monkeypatch.setenv("LOCAL_RANK", "2")
+        ck2 = job_ck._checkpoint_key(ob_ck, 0, 1)
+        assert ck0 != ck2
+        # Sharded races (rank_count > 1) stay keyed by shard_index without process_rank.
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        ck_sharded0 = job_ck._checkpoint_key(ob_ck, 0, 4)
+        monkeypatch.setenv("LOCAL_RANK", "2")
+        ck_sharded2 = job_ck._checkpoint_key(ob_ck, 0, 4)
+        assert ck_sharded0 == ck_sharded2
+
+
+def test_selected_configs_dependent_requests_recompute_dependency_cache_key(
+    tmp_path, monkeypatch
+):
+    """Post-consensus selected_configs for dependent requests writes under the post-consensus dependency key."""
+    from b12x.preparation import _measurement
+
+    def install_latencies(latency_by_width):
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(float(latency_by_width[call.output // 3]) for call in race.calls),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    def make_pair(query_a, query_b):
+        base_a = request(
+            name="req_a",
+            tuning=contract(default=1, values=(1, 2, 4)),
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        req_a = replace(base_a, plan=replace(base_a.plan, query=Query(query_a)))
+        base_b = request(
+            name="req_b",
+            tuning=contract(default=1, values=(1, 2, 4)),
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+            dependencies=("req_a",),
+        )
+        req_b = replace(base_b, plan=replace(base_b.plan, query=Query(query_b)))
+        return req_a, req_b
+
+    # Case 1: Both req_a and dependent req_b change config under selected_configs.
+    # The pre-consensus key K(B | A=4) must keep width=4, and K(B | A=1) must
+    # receive width=2 so a subsequent cold start hits cache for both requests.
+    cache_changed = tmp_path / "dep_changed"
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    install_latencies({1: 25.0, 2: 24.0, 4: 20.0})
+    with session(cache_changed, compile_workers=0) as eng:
+        req_a, req_b = make_pair(6, 7)
+        initial = eng.prepare((req_a, req_b))
+        assert initial.selections["req_a"].config.width == 4
+        assert initial.selections["req_b"].config.width == 4
+        pre_records = dict(eng._cache.records)
+        assert len(pre_records) == 2
+
+        # Exercise the uncached plan.contract.iterate(configuration) path in
+        # _resolve_selected_assignment as well as dependency key recomputation.
+        eng._enumeration_cache.clear()
+        reconciled = eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(1), req_b.plan: Config(2)},
+        )
+        assert reconciled.selections["req_a"].config.width == 1
+        assert reconciled.selections["req_b"].config.width == 2
+        assert reconciled.benchmarked_candidates == 0
+        post_records, _, _ = eng._cache._read_disk()
+        # K(A) was overwritten in place (4 -> 1), K(B | A=4) stayed untouched (width=4),
+        # and K(B | A=1) was added with width=2.
+        assert len(post_records) == 3
+        old_b_keys = [
+            key
+            for key, rec in pre_records.items()
+            if post_records[key]["assignment"]["width"] == 4
+        ]
+        assert len(old_b_keys) == 1
+        new_b_keys = set(post_records) - set(pre_records)
+        assert len(new_b_keys) == 1
+        assert post_records[next(iter(new_b_keys))]["assignment"]["width"] == 2
+
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    with session(cache_changed, compile_workers=0) as verify_eng:
+        fresh_a, fresh_b = make_pair(6, 7)
+        reloaded = verify_eng.prepare((fresh_a, fresh_b))
+        assert reloaded.selections["req_a"].source == "cached"
+        assert reloaded.selections["req_a"].config.width == 1
+        assert reloaded.selections["req_b"].source == "cached"
+        assert reloaded.selections["req_b"].config.width == 2
+        assert reloaded.benchmarked_candidates == 0
+
+    # Case 2: Dependency req_a changes (4 -> 1) while dependent req_b keeps the
+    # same payload (4 -> 4). K(B | A=1) must be persisted without poisoning K(B | A=4).
+    cache_same_b = tmp_path / "dep_same_b"
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    install_latencies({1: 25.0, 2: 24.0, 4: 20.0})
+    with session(cache_same_b, compile_workers=0) as eng:
+        req_a, req_b = make_pair(8, 9)
+        initial = eng.prepare((req_a, req_b))
+        assert initial.selections["req_a"].config.width == 4
+        assert initial.selections["req_b"].config.width == 4
+        pre_keys = set(eng._cache.records)
+
+        reconciled = eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(1), req_b.plan: Config(4)},
+        )
+        assert reconciled.selections["req_a"].config.width == 1
+        assert reconciled.selections["req_b"].config.width == 4
+        assert reconciled.benchmarked_candidates == 0
+        post_records, _, _ = eng._cache._read_disk()
+        assert len(post_records) == 3
+        assert len(set(post_records) - pre_keys) == 1
+
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    with session(cache_same_b, compile_workers=0) as verify_eng:
+        fresh_a, fresh_b = make_pair(8, 9)
+        reloaded = verify_eng.prepare((fresh_a, fresh_b))
+        assert reloaded.selections["req_a"].source == "cached"
+        assert reloaded.selections["req_a"].config.width == 1
+        assert reloaded.selections["req_b"].source == "cached"
+        assert reloaded.selections["req_b"].config.width == 4
+        assert reloaded.benchmarked_candidates == 0
+
+    # Case 3: Dependency req_a is unchanged (4 -> 4) while dependent req_b is
+    # reconciled (4 -> 2). K(B | A=4) must overwrite cleanly to width=2.
+    cache_unchanged_a = tmp_path / "dep_unchanged_a"
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    install_latencies({1: 25.0, 2: 24.0, 4: 20.0})
+    with session(cache_unchanged_a, compile_workers=0) as eng:
+        req_a, req_b = make_pair(10, 11)
+        eng.prepare((req_a, req_b))
+        reconciled = eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(4), req_b.plan: Config(2)},
+        )
+        assert reconciled.selections["req_b"].config.width == 2
+
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    with session(cache_unchanged_a, compile_workers=0) as verify_eng:
+        fresh_a, fresh_b = make_pair(10, 11)
+        reloaded = verify_eng.prepare((fresh_a, fresh_b))
+        assert reloaded.selections["req_a"].source == "cached"
+        assert reloaded.selections["req_a"].config.width == 4
+        assert reloaded.selections["req_b"].source == "cached"
+        assert reloaded.selections["req_b"].config.width == 2
+        assert reloaded.benchmarked_candidates == 0
+
+
+def test_distributed_rank_info_prefers_global_rank_and_honors_singleton_shard(
+    tmp_path, monkeypatch
+):
+    """Global RANK/WORLD_SIZE takes precedence over node-local vars, and singleton non-zero tuning shards isolate rank."""
+    from b12x.preparation import _measurement
+    from b12x.preparation.session import _distributed_rank_info
+
+    def install_latencies(latency_by_width):
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(float(latency_by_width[call.output // 3]) for call in race.calls),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    def make_req(name, query_value):
+        base = request(
+            name=name,
+            tuning=contract(default=1, values=(1, 2, 4)),
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        return replace(base, plan=replace(base.plan, query=Query(query_value)))
+
+    # Multi-node launch: both nodes have LOCAL_RANK=0, LOCAL_WORLD_SIZE=4, while
+    # global RANK distinguishes node 0 (RANK=0) from node 1 (RANK=4).
+    cache_multinode = tmp_path / "multinode"
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    monkeypatch.setenv("RANK", "0")
+    install_latencies({1: 20.0, 2: 22.0, 4: 24.0})
+    with session(cache_multinode, compile_workers=0) as node0:
+        assert _distributed_rank_info(node0) == (0, 8)
+        req0 = make_req("op", 12)
+        job0 = node0.begin((req0,))
+        ob0 = SimpleNamespace(key="shared_key", request=req0)
+        ck_node0 = job0._checkpoint_key(ob0, 0, 1)
+        job0.close()
+        res0 = node0.prepare((req0,))
+        assert res0.selections["op"].config.width == 1
+
+    monkeypatch.setenv("RANK", "4")
+    install_latencies({1: 24.0, 2: 22.0, 4: 20.0})
+    with session(cache_multinode, compile_workers=0) as node1:
+        assert _distributed_rank_info(node1) == (4, 8)
+        req1 = make_req("op", 12)
+        job1 = node1.begin((req1,))
+        ob1 = SimpleNamespace(key="shared_key", request=req1)
+        ck_node1 = job1._checkpoint_key(ob1, 0, 1)
+        job1.close()
+        assert ck_node0 != ck_node1
+        node1._cache.records.clear()
+        res1 = node1.prepare((req1,))
+        assert res1.selections["op"].config.width == 4
+
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    with session(cache_multinode, compile_workers=0) as verify_eng:
+        rv = make_req("op", 12)
+        resv = verify_eng.prepare((rv,))
+        assert resv.selections["op"].source == "cached"
+        assert resv.selections["op"].config.width == 1
+
+    # Explicit singleton non-zero configure_tuning_shard(rank=2, ranks=(2,)) without
+    # env vars or torch.distributed must not clobber rank 0 or share its checkpoint key.
+    cache_singleton = tmp_path / "singleton"
+    install_latencies({1: 20.0, 2: 22.0, 4: 24.0})
+    with session(cache_singleton, compile_workers=0) as eng0:
+        eng0.configure_tuning_shard(rank=0, ranks=(0,))
+        assert _distributed_rank_info(eng0) == (0, 1)
+        req0 = make_req("op", 13)
+        job0 = eng0.begin((req0,))
+        ck0 = job0._checkpoint_key(SimpleNamespace(key="k", request=req0), 0, 1)
+        job0.close()
+        assert eng0.prepare((req0,)).selections["op"].config.width == 1
+
+    install_latencies({1: 24.0, 2: 22.0, 4: 20.0})
+    with session(cache_singleton, compile_workers=0) as eng2:
+        eng2.configure_tuning_shard(rank=2, ranks=(2,))
+        assert _distributed_rank_info(eng2) == (2, 3)
+        req2 = make_req("op", 13)
+        job2 = eng2.begin((req2,))
+        ck2 = job2._checkpoint_key(SimpleNamespace(key="k", request=req2), 0, 1)
+        job2.close()
+        assert ck0 != ck2
+        eng2._cache.records.clear()
+        assert eng2.prepare((req2,)).selections["op"].config.width == 4
+
+    with session(cache_singleton, compile_workers=0) as verify_eng:
+        rv = make_req("op", 13)
+        resv = verify_eng.prepare((rv,))
+        assert resv.selections["op"].source == "cached"
+        assert resv.selections["op"].config.width == 1
+
+
+def test_cache_only_session_does_not_mutate_disk_on_selected_configs(
+    tmp_path, monkeypatch
+):
+    """cache_only=True sessions must never write to SelectionCache on selected_configs."""
+    from b12x.preparation import _measurement
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    def measure(race, **kwargs):
+        yield
+        latency_by_width = {1: 25.0, 2: 24.0, 4: 20.0}
+        return _measurement.RaceMeasurements(
+            tuple(float(latency_by_width[call.output // 3]) for call in race.calls),
+            0,
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    def make_req():
+        base = request(
+            name="cache_only_op",
+            tuning=contract(default=1, values=(1, 2, 4)),
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        return replace(base, plan=replace(base.plan, query=Query(14)))
+
+    # Seed disk cache with width=4.
+    with session(tmp_path, compile_workers=0) as seed_eng:
+        seed_req = make_req()
+        assert (
+            seed_eng.prepare((seed_req,)).selections["cache_only_op"].config.width == 4
+        )
+        cache_path = seed_eng._cache.path
+        before_stat = cache_path.stat()
+        before_bytes = cache_path.read_bytes()
+
+    # Changed-payload selected_configs inside cache_only=True must not mutate disk.
+    with session(tmp_path, compile_workers=0, cache_only=True) as ro_changed:
+        req_c = make_req()
+        hit = ro_changed.prepare((req_c,))
+        assert hit.selections["cache_only_op"].source == "cached"
+        assert hit.selections["cache_only_op"].config.width == 4
+        overridden = ro_changed.prepare(
+            (req_c,),
+            autotune=True,
+            selected_configs={req_c.plan: Config(1)},
+        )
+        assert overridden.selections["cache_only_op"].config.width == 1
+        assert overridden.selections["cache_only_op"].source == "override"
+
+    after_changed_stat = cache_path.stat()
+    assert (after_changed_stat.st_ino, after_changed_stat.st_mtime_ns) == (
+        before_stat.st_ino,
+        before_stat.st_mtime_ns,
+    )
+    assert cache_path.read_bytes() == before_bytes
+
+    # Same-payload selected_configs inside cache_only=True must also leave disk untouched.
+    with session(tmp_path, compile_workers=0, cache_only=True) as ro_same:
+        req_s = make_req()
+        ro_same.prepare((req_s,))
+        reconfirmed = ro_same.prepare(
+            (req_s,),
+            autotune=True,
+            selected_configs={req_s.plan: Config(4)},
+        )
+        assert reconfirmed.selections["cache_only_op"].config.width == 4
+
+    after_same_stat = cache_path.stat()
+    assert (after_same_stat.st_ino, after_same_stat.st_mtime_ns) == (
+        before_stat.st_ino,
+        before_stat.st_mtime_ns,
+    )
+    assert cache_path.read_bytes() == before_bytes
+
+    with session(tmp_path, compile_workers=0) as verify_eng:
+        rv = make_req()
+        reloaded = verify_eng.prepare((rv,))
+        assert reloaded.selections["cache_only_op"].source == "cached"
+        assert reloaded.selections["cache_only_op"].config.width == 4
+
+
+def test_selected_configs_dependent_compile_jobs_refresh_program_identity(
+    tmp_path, monkeypatch
+):
+    """Dependent plans whose _compile_jobs read upstream prepared state refresh candidate_program_identity."""
+    import hashlib
+
+    from b12x._lib import compile_plan, compile_pool
+    from b12x._lib.compile_plan import ProgramKey, record_program
+    from b12x._lib.compile_pool import CompilationPlan, CompileJob
+    from b12x.preparation import _measurement, session as session_module
+
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+
+    def program_for(tag: str) -> ProgramKey:
+        return ProgramKey("cute", hashlib.sha256(tag.encode()).hexdigest(), tag)
+
+    compiled_programs: set[ProgramKey] = set()
+
+    def fake_describe(job):
+        return CompilationPlan(job, (program_for(job.factory),))
+
+    def fake_compile(plans):
+        for item in plans:
+            compiled_programs.update(item.programs)
+
+    monkeypatch.setattr(session_module, "describe_compilation", fake_describe)
+    monkeypatch.setattr(compile_pool, "describe_compilation", fake_describe)
+    monkeypatch.setattr(session_module, "compile_in_process", fake_compile)
+    monkeypatch.setattr(compile_pool, "compile_in_process", fake_compile)
+    monkeypatch.setattr(
+        session_module,
+        "compiled_program_available",
+        lambda key: key in compiled_programs,
+    )
+    monkeypatch.setattr(
+        compile_plan,
+        "compiled_program_available",
+        lambda key: key in compiled_programs,
+    )
+
+    def install_latencies(latency_by_width):
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(float(latency_by_width[call.output // 3]) for call in race.calls),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    def make_state_dependent_pair(
+        query_a, query_b, *, scratch_bytes_by_width=None, compile_calls=None
+    ):
+        plan_a = Plan(
+            contract=contract(default=1, values=(1, 2, 4)),
+            query=Query(query_a),
+            _compile_jobs=lambda config, device: (
+                CompileJob.create(f"test:scale_w{config.width}"),
+            ),
+            _memory_requirements=lambda config, device: MemoryRequirements(),
+            _materialize=lambda selection, device: SimpleNamespace(
+                value=selection.config.width * 3,
+                scale_tag=f"scale_w{selection.config.width}",
+            ),
+        )
+
+        def bind_a(state):
+            record_program(program_for(f"test:{state.scale_tag}"))
+            return PreparedCall(
+                run=lambda: state.value,
+                produce=lambda: None,
+                output=state.value,
+            )
+
+        req_a = plan_a.request(
+            name="scale_expansion",
+            prepare_call=bind_a,
+            benchmark_call=bind_a,
+        )
+
+        def b_compile_jobs(config, device):
+            if compile_calls is not None:
+                compile_calls.append(config.width)
+            dep_tag = (
+                plan_a.prepared.state.scale_tag
+                if plan_a.prepared is not None
+                else "unprepared"
+            )
+            return (CompileJob.create(f"test:moe_w{config.width}_dep_{dep_tag}"),)
+
+        def b_memory(config, device):
+            if scratch_bytes_by_width is None:
+                return MemoryRequirements()
+            return MemoryRequirements(
+                scratch=(
+                    ScratchBufferSpec(
+                        name="moe_scratch",
+                        shape=(scratch_bytes_by_width[config.width],),
+                        dtype=torch.uint8,
+                        device=torch.device("cpu"),
+                    ),
+                )
+            )
+
+        def b_materialize(selection, device):
+            dep_state = plan_a.prepared.state
+            return SimpleNamespace(
+                value=selection.config.width * 3,
+                dep_tag=dep_state.scale_tag,
+                program_tag=f"test:moe_w{selection.config.width}_dep_{dep_state.scale_tag}",
+            )
+
+        def bind_b(state):
+            record_program(program_for(state.program_tag))
+            return PreparedCall(
+                run=lambda: state.value,
+                produce=lambda: None,
+                output=state.value,
+            )
+
+        plan_b = Plan(
+            contract=contract(default=1, values=(1, 2, 4)),
+            query=Query(query_b),
+            _compile_jobs=b_compile_jobs,
+            _memory_requirements=b_memory,
+            _materialize=b_materialize,
+        )
+        req_b = plan_b.request(
+            name="fused_moe",
+            prepare_call=bind_b,
+            benchmark_call=bind_b,
+            dependencies=("scale_expansion",),
+        )
+        return req_a, req_b
+
+    # Case 1: Both scale_expansion (4 -> 1) and fused_moe (4 -> 2) change config
+    # under selected_configs; fused_moe._compile_jobs depends on scale_expansion.prepared.state.
+    cache_changed = tmp_path / "dep_state_changed"
+    install_latencies({1: 25.0, 2: 24.0, 4: 20.0})
+    with session(cache_changed, compile_workers=0) as eng:
+        req_a, req_b = make_state_dependent_pair(21, 22)
+        initial = eng.prepare((req_a, req_b))
+        assert initial.selections["scale_expansion"].config.width == 4
+        assert initial.selections["fused_moe"].config.width == 4
+        old_identity = req_b.plan.prepared.cache_candidate_program_identity
+        assert old_identity is not None
+
+        eng._enumeration_cache.clear()
+        reconciled = eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(1), req_b.plan: Config(2)},
+        )
+        assert reconciled.selections["scale_expansion"].config.width == 1
+        assert reconciled.selections["fused_moe"].config.width == 2
+        assert reconciled.benchmarked_candidates == 0
+        assert req_b.plan.prepared.state.dep_tag == "scale_w1"
+        assert req_b.plan.prepared.cache_candidate_program_identity != old_identity
+
+    for cache_only in (False, True):
+        with session(cache_changed, compile_workers=0, cache_only=cache_only) as verify:
+            fresh_a, fresh_b = make_state_dependent_pair(21, 22)
+            reloaded = verify.prepare((fresh_a, fresh_b))
+            assert reloaded.selections["scale_expansion"].source == "cached"
+            assert reloaded.selections["scale_expansion"].config.width == 1
+            assert reloaded.selections["fused_moe"].source == "cached"
+            assert reloaded.selections["fused_moe"].config.width == 2
+            assert reloaded.benchmarked_candidates == 0
+            assert fresh_b.plan.prepared.state.dep_tag == "scale_w1"
+
+    # Case 2: Upstream scale_expansion changes (4 -> 1) while fused_moe keeps the
+    # same config payload (4 -> 4). Candidate discovery, compiled programs, and
+    # prepared state must all refresh to scale_w1 so cache_only=True reload succeeds.
+    cache_same = tmp_path / "dep_state_same_payload"
+    install_latencies({1: 25.0, 2: 24.0, 4: 20.0})
+    with session(cache_same, compile_workers=0) as eng:
+        req_a, req_b = make_state_dependent_pair(23, 24)
+        initial = eng.prepare((req_a, req_b))
+        assert initial.selections["scale_expansion"].config.width == 4
+        assert initial.selections["fused_moe"].config.width == 4
+        old_identity = req_b.plan.prepared.cache_candidate_program_identity
+        pre_keys = set(eng._cache.records)
+
+        reconciled = eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(1), req_b.plan: Config(4)},
+        )
+        assert reconciled.selections["scale_expansion"].config.width == 1
+        assert reconciled.selections["fused_moe"].config.width == 4
+        assert reconciled.benchmarked_candidates == 0
+        assert req_b.plan.prepared.state.dep_tag == "scale_w1"
+        assert req_b.plan.prepared.cache_candidate_program_identity != old_identity
+        expected_prog = program_for("test:moe_w4_dep_scale_w1")
+        assert expected_prog in compiled_programs
+        post_records, _, _ = eng._cache._read_disk()
+        new_keys = set(post_records) - pre_keys
+        assert len(new_keys) == 1
+        assert post_records[next(iter(new_keys))]["programs"] == [
+            [expected_prog.dialect, expected_prog.key]
+        ]
+
+    for cache_only in (False, True):
+        with session(cache_same, compile_workers=0, cache_only=cache_only) as verify:
+            fresh_a, fresh_b = make_state_dependent_pair(23, 24)
+            reloaded = verify.prepare((fresh_a, fresh_b))
+            assert reloaded.selections["scale_expansion"].source == "cached"
+            assert reloaded.selections["scale_expansion"].config.width == 1
+            assert reloaded.selections["fused_moe"].source == "cached"
+            assert reloaded.selections["fused_moe"].config.width == 4
+            assert reloaded.benchmarked_candidates == 0
+            assert fresh_b.plan.prepared.state.dep_tag == "scale_w1"
+
+    # Case 3: Unchanged upstream dependency preserves the O(1) fast path without
+    # re-running full candidate discovery.
+    cache_fast = tmp_path / "dep_state_unchanged_fast_path"
+    compile_calls: list[int] = []
+    with session(cache_fast, compile_workers=0) as eng:
+        req_a, req_b = make_state_dependent_pair(25, 26, compile_calls=compile_calls)
+        eng.prepare((req_a, req_b))
+        compile_calls.clear()
+        eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(4), req_b.plan: Config(4)},
+        )
+        assert compile_calls == []
+        eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(4), req_b.plan: Config(2)},
+        )
+        assert compile_calls == [2]
+
+    # Case 4: Session scratch_limit filtering applies consistently during
+    # post-consensus dependency discovery refresh so cache_only=True reload hits.
+    cache_scratch = tmp_path / "dep_state_scratch_limit"
+    scratch_map = {1: 256, 2: 256, 4: 4096}
+    install_latencies({1: 25.0, 2: 20.0, 4: 10.0})
+    with session(cache_scratch, compile_workers=0) as eng:
+        eng.configure_scratch_limit(512)
+        req_a, req_b = make_state_dependent_pair(
+            27, 28, scratch_bytes_by_width=scratch_map
+        )
+        initial = eng.prepare((req_a, req_b))
+        assert initial.selections["scale_expansion"].config.width == 4
+        assert initial.selections["fused_moe"].config.width == 2
+
+        reconciled = eng.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(1), req_b.plan: Config(1)},
+        )
+        assert reconciled.selections["scale_expansion"].config.width == 1
+        assert reconciled.selections["fused_moe"].config.width == 1
+        assert reconciled.benchmarked_candidates == 0
+
+    with session(cache_scratch, compile_workers=0, cache_only=True) as verify:
+        verify.configure_scratch_limit(512)
+        fresh_a, fresh_b = make_state_dependent_pair(
+            27, 28, scratch_bytes_by_width=scratch_map
+        )
+        reloaded = verify.prepare((fresh_a, fresh_b))
+        assert reloaded.selections["scale_expansion"].source == "cached"
+        assert reloaded.selections["scale_expansion"].config.width == 1
+        assert reloaded.selections["fused_moe"].source == "cached"
+        assert reloaded.selections["fused_moe"].config.width == 1
+        assert reloaded.benchmarked_candidates == 0
+        assert fresh_b.plan.prepared.state.dep_tag == "scale_w1"
+
+
+def test_small_m_candidate_score_blocks_noise_tie_and_keeps_genuine_win(
+    tmp_path, monkeypatch
+):
+    from b12x.preparation import _measurement
+
+    def score_split_k(_query, _device, config, latency_us):
+        # Penalize width > 1 (representing split_k > 1) by max(2.0 us, 5%).
+        if config.width > 1:
+            return float(latency_us) + max(2.0, 0.05 * float(latency_us))
+        return float(latency_us)
+
+    def score_split_k_alt(_query, _device, config, latency_us):
+        if config.width > 1:
+            return float(latency_us) + max(1.0, 0.05 * float(latency_us))
+        return float(latency_us)
+
+    def install_latencies(latency_by_width):
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(float(latency_by_width[call.output // 3]) for call in race.calls),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    base_contract = contract(default=1, values=(1, 2, 4))
+    scored_contract = replace(base_contract, candidate_score_us=score_split_k)
+    alt_scored_contract = replace(base_contract, candidate_score_us=score_split_k_alt)
+    # TuningContract.source_fingerprint tracks candidate_score_us changes.
+    assert base_contract.source_fingerprint != scored_contract.source_fingerprint
+    assert scored_contract.source_fingerprint != alt_scored_contract.source_fingerprint
+
+    # 1. A 0.01 us noise win for width=4 (20.85 us vs 20.86 us) must NOT beat width=1,
+    #    while ledger_v1 records unmodified raw measured latencies.
+    install_latencies({1: 20.86, 2: 21.70, 4: 20.85})
+    with session(tmp_path / "noise_tie", compile_workers=0) as engine:
+        req = request(
+            name="noise_tie",
+            tuning=scored_contract,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        result = engine.prepare((req,))
+        assert result.selections["noise_tie"].config.width == 1
+        ledger_rows = engine._race_progress_cache().ledger_records()
+        assert ledger_rows
+        batch_measurements = ledger_rows[-1]["record"]["batches"][0]["latencies_us"]
+        assert sorted(batch_measurements) == pytest.approx([20.85, 20.86, 21.70])
+
+    # 2. A genuine >2 us / >10% win for width=4 (15.0 us vs 20.86 us) must STILL win.
+    install_latencies({1: 20.86, 2: 19.50, 4: 15.00})
+    with session(tmp_path / "genuine_win", compile_workers=0) as engine:
+        req = request(
+            name="genuine_win",
+            tuning=scored_contract,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        result = engine.prepare((req,))
+        assert result.selections["genuine_win"].config.width == 4
+
+    # 3. Sharded multi-rank consolidation uses the same scored latency so a non-leader
+    # shard's 0.01 us split_k > 1 noise tie cannot beat rank 0's split_k = 1.
+    sharded_contract = replace(
+        contract(default=1, values=(1, 4)),
+        candidate_score_us=score_split_k,
+    )
+    install_latencies({1: 20.86, 4: 20.85})
+    engines = [session(tmp_path / f"shard-{r}", compile_workers=0) for r in range(2)]
+    try:
+        jobs = []
+        for rank, eng in enumerate(engines):
+            eng.configure_tuning_shard(rank, (0, 1))
+            req = request(
+                name="sharded_scored",
+                tuning=sharded_contract,
+                benchmark=lambda state: PreparedCall(
+                    run=lambda: state.value, produce=lambda: None
+                ),
+            )
+            jobs.append(eng.begin((req,)))
+        p1 = [job.advance() for job in jobs]
+        snaps = tuple(state.ready_cache for state in p1)
+        progress = [job.advance(cache=snaps) for job in jobs]
+        while not all(state.ready_tuning for state in progress):
+            progress = [
+                state if state.ready_tuning else job.advance()
+                for job, state in zip(jobs, progress, strict=True)
+            ]
+        contributions = [item for state in progress for item in state.ready_tuning]
+        winner = min(
+            contributions,
+            key=lambda item: (item.latency_us, item.candidate_index),
+        )
+        assert winner.assignment["width"] == 1
+        assert winner.latency_us == pytest.approx(20.86)
+        # Verify the losing shard's width=4 contribution carries the penalized score.
+        other = next(item for item in contributions if item is not winner)
+        assert other.assignment["width"] == 4
+        assert other.latency_us == pytest.approx(22.85)
+    finally:
+        for eng in engines:
+            eng.close()
+
+
+def test_measure_race_steps_score_fns_elimination_and_raw_latencies(monkeypatch):
+    """Real measure_race_steps validates score_fns length, eliminates penalized
+    candidates using scored latencies, and returns unmodified raw latencies."""
+    from contextlib import contextmanager
+
+    from b12x.preparation import _measurement
+
+    class _FakeTimer:
+        def __init__(self, *latencies_us: float):
+            self.latencies_us = latencies_us
+            self.replays = 0
+            self.repetitions = 1
+            self.call = SimpleNamespace(capture_safe=False)
+
+        def replay(self):
+            self.replays += 1
+
+        def samples(self):
+            index = min(self.replays - 1, len(self.latencies_us) - 1)
+            return (self.latencies_us[index],)
+
+    @contextmanager
+    def _scope(*_args, **_kwargs):
+        yield None
+
+    monkeypatch.setattr(torch.cuda, "device", _scope)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda *_args: SimpleNamespace(synchronize=lambda: None),
+    )
+    monkeypatch.setattr(_measurement, "no_compilation", _scope)
+    monkeypatch.setattr(_measurement, "ROUND_BUDGET_US", 0)
+
+    def _run_measure(prepared, **kwargs):
+        gen = _measurement.measure_race_steps(prepared, device_ordinal=0, **kwargs)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as finished:
+                return finished.value
+
+    # Length mismatch between score_fns and timers must fail closed.
+    bad_race = _measurement.PreparedRace((_FakeTimer(10.0), _FakeTimer(9.9)), None, 1)
+    with pytest.raises(
+        ValueError, match="score_fns length must match candidate timer count"
+    ):
+        _run_measure(bad_race, score_fns=(lambda x: x,))
+
+    # Candidate 1 has faster raw latency (9.9 us vs 10.0 us) but a +2.5 us penalty
+    # pushes its scored latency (12.4 us) past leader * ELIMINATION_MARGIN, so it is
+    # eliminated after round 1 and does not trigger confirmation extension, while
+    # RaceMeasurements still returns unmodified raw latencies (10.0, 9.9).
+    unpenalized = _FakeTimer(10.0)
+    penalized = _FakeTimer(9.9)
+    prepared = _measurement.PreparedRace((unpenalized, penalized), None, 1)
+    result = _run_measure(
+        prepared,
+        rounds=7,
+        eliminate=True,
+        score_fns=(lambda x: x, lambda x: x + 2.5),
+    )
+    assert unpenalized.replays == _measurement.SURVIVOR_ROUNDS
+    assert penalized.replays == 1
+    assert prepared.active_count == 1
+    assert prepared.completed_rounds == _measurement.SURVIVOR_ROUNDS
+    assert result.latencies_us == pytest.approx((10.0, 9.9))
+
+
+@pytest.mark.parametrize("bad_value", (float("nan"), float("inf"), -1.0, True))
+def test_candidate_score_us_rejects_invalid_scores(tmp_path, monkeypatch, bad_value):
+    """candidate_score_us returning NaN, Inf, or negative scores must raise ValueError."""
+    from b12x.preparation import _measurement
+
+    def _bad_scorer(_query, _device, _config, _latency_us):
+        return bad_value
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    def measure(race, **kwargs):
+        yield
+        # Exercise both the score_fns validation wrapper and _score_candidate.
+        score_fns = kwargs.get("score_fns")
+        if score_fns is not None:
+            score_fns[0](10.0)
+        return _measurement.RaceMeasurements(
+            tuple(10.0 for _ in race.calls),
+            0,
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    bad_contract = replace(
+        contract(default=1, values=(1, 2)), candidate_score_us=_bad_scorer
+    )
+    with session(tmp_path / "invalid_score", compile_workers=0) as engine:
+        req = request(
+            name="invalid_score",
+            tuning=bad_contract,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        with pytest.raises(
+            ValueError,
+            match="candidate_score_us must return a finite nonnegative float",
+        ):
+            engine.prepare((req,))
+
+    # Also verify _score_candidate rejects invalid scores even if measure ignores score_fns.
+    def measure_no_score(race, **kwargs):
+        yield
+        return _measurement.RaceMeasurements(
+            tuple(10.0 for _ in race.calls),
+            0,
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_no_score)
+    with session(tmp_path / "invalid_score_post", compile_workers=0) as engine:
+        req = request(
+            name="invalid_score_post",
+            tuning=bad_contract,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        with pytest.raises(
+            ValueError,
+            match="candidate_score_us must return a finite nonnegative float",
+        ):
+            engine.prepare((req,))
+
+
+def test_distributed_rank_info_prefers_global_rank_and_guards_dependent_selected_configs(
+    tmp_path, monkeypatch
+):
+    """Multi-node global RANK beats LOCAL_RANK, and dependent selected_configs never poison stale keys."""
+    from b12x.preparation import _measurement
+    from b12x.preparation.session import _distributed_rank_info
+
+    def install_latencies(latency_by_width):
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(float(latency_by_width[call.output // 3]) for call in race.calls),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+
+    def make_req(name, query_value, *, dependencies=()):
+        base = request(
+            name=name,
+            tuning=contract(default=1, values=(1, 2, 4)),
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        return replace(
+            base,
+            plan=replace(base.plan, query=Query(query_value)),
+            dependencies=dependencies,
+        )
+
+    # Multi-node torchrun environment on node 1 local rank 0 (RANK=8, WORLD_SIZE=16,
+    # LOCAL_RANK=0, LOCAL_WORLD_SIZE=8) must resolve global (8, 16), never local (0, 8).
+    cache_multi = tmp_path / "multinode"
+    monkeypatch.setenv("WORLD_SIZE", "16")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("RANK", "0")
+    install_latencies({1: 20.0, 2: 21.0, 4: 22.0})
+    with session(cache_multi, compile_workers=0) as eng0:
+        assert _distributed_rank_info(eng0) == (0, 16)
+        r0 = make_req("mn_op", 6)
+        res0 = eng0.prepare((r0,))
+        assert res0.selections["mn_op"].config.width == 1
+        job0 = eng0.begin((r0,))
+        ck_global0 = job0._checkpoint_key(
+            SimpleNamespace(key="mn_race_key", request=r0), 0, 1
+        )
+
+    monkeypatch.setenv("RANK", "8")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    install_latencies({1: 22.0, 2: 21.0, 4: 20.0})
+    with session(cache_multi, compile_workers=0) as eng8:
+        assert _distributed_rank_info(eng8) == (8, 16)
+        eng8._cache.records.clear()
+        r8 = make_req("mn_op", 6)
+        res8 = eng8.prepare((r8,))
+        assert res8.selections["mn_op"].config.width == 4
+        job8 = eng8.begin((r8,))
+        ck_global8 = job8._checkpoint_key(
+            SimpleNamespace(key="mn_race_key", request=r8), 0, 1
+        )
+        assert ck_global0 != ck_global8
+
+    # Global rank 8 (local rank 0 on node 1) must not have overwritten global rank 0's entry.
+    for key in ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE"):
+        monkeypatch.delenv(key, raising=False)
+    with session(cache_multi, compile_workers=0) as verify:
+        rv = make_req("mn_op", 6)
+        resv = verify.prepare((rv,))
+        assert resv.selections["mn_op"].source == "cached"
+        assert resv.selections["mn_op"].config.width == 1
+
+    # Reconciling a dependency A and dependent B via selected_configs must not
+    # overwrite B's pre-consensus cache entry (keyed on old A) with B's new config.
+    cache_dep = tmp_path / "dep_selected"
+    install_latencies({1: 22.0, 2: 20.0, 4: 21.0})
+    with session(cache_dep, compile_workers=0) as eng_dep:
+        req_a = make_req("dep_a", 10)
+        req_b = make_req("dep_b", 11, dependencies=("dep_a",))
+        first = eng_dep.prepare((req_a, req_b))
+        assert first.selections["dep_a"].config.width == 2
+        assert first.selections["dep_b"].config.width == 2
+        assert req_b.plan.prepared.cache_candidate_program_identity is not None
+        pre_records = dict(eng_dep._cache.records)
+        assert len(pre_records) == 2
+
+        reconciled = eng_dep.prepare(
+            (req_a, req_b),
+            autotune=True,
+            selected_configs={req_a.plan: Config(1), req_b.plan: Config(4)},
+        )
+        assert reconciled.selections["dep_a"].config.width == 1
+        assert reconciled.selections["dep_b"].config.width == 4
+
+    disk_cache = SelectionCache(
+        cache_dep, {"schema_version": 23, "tuning_cache_version": 1}
+    )
+    post_records, _, _ = disk_cache._read_disk()
+    # K(A) was overwritten in place (2 -> 1), K(B | A=2) kept width=2, and
+    # K(B | A=1) was added under the recomputed dependency key with width=4.
+    assert len(post_records) == 3
+    old_b_keys = [
+        key for key in pre_records if post_records[key]["assignment"]["width"] == 2
+    ]
+    assert len(old_b_keys) == 1
+    new_b_keys = set(post_records) - set(pre_records)
+    assert len(new_b_keys) == 1
+    assert post_records[next(iter(new_b_keys))]["assignment"]["width"] == 4
+
+
+def test_candidate_score_us_rejects_collective_contracts_and_propagates_physical_sm_count(
+    tmp_path, monkeypatch
+):
+    """Collective contracts reject candidate_score_us, and session scoring propagates physical_sm_count."""
+    from b12x._lib.utils.split_k_scoring import (
+        small_m_split_k_penalty_us,
+        split_k_needs_memset,
+    )
+    from b12x.preparation import _measurement
+    from b12x.preparation.tuning import (
+        CollectiveBucket,
+        CollectiveGrid,
+        scoring_physical_sm_count,
+    )
+
+    def _noop_score(_query, _device, _config, latency_us):
+        return float(latency_us)
+
+    base = contract(default=1, values=(1, 2))
+    with pytest.raises(
+        ValueError,
+        match="candidate_score_us is not supported on collective tuning contracts",
+    ):
+        replace(
+            base,
+            collective_signature=lambda q: {"size": q.size},
+            candidate_score_us=_noop_score,
+        )
+    with pytest.raises(
+        ValueError,
+        match="candidate_score_us is not supported on collective tuning contracts",
+    ):
+        replace(
+            base,
+            collective_bucket=lambda _q: CollectiveBucket(
+                size_bytes=16,
+                grid=CollectiveGrid(upper_bytes=64, band=1),
+                limit=2,
+            ),
+            candidate_score_us=_noop_score,
+        )
+
+    # measure_race_steps fails closed when adaptive_collective_pair and score_fns are combined.
+    fake_timer = SimpleNamespace(
+        repetitions=1, call=SimpleNamespace(capture_safe=False)
+    )
+    fake_race = _measurement.PreparedRace((fake_timer, fake_timer), None, 1)
+    gen = _measurement.measure_race_steps(
+        fake_race,
+        device_ordinal=0,
+        adaptive_collective_pair=True,
+        sample_exchange=lambda *_a, **_kw: None,
+        score_fns=(lambda x: x, lambda x: x),
+    )
+    with pytest.raises(
+        ValueError,
+        match="score_fns is not supported with adaptive_collective_pair",
+    ):
+        next(gen)
+
+    # PreparationSession on a partitioned SM121 device propagates physical_sm_count=48
+    # during candidate_score_us evaluation (while keeping device as DeviceIdentity)
+    # and resets the context immediately after scoring returns.
+    sm121_part = DeviceIdentity("nvidia", (12, 1), 24, "NVIDIA GB10")
+    observed: list[tuple[object, int | None]] = []
+
+    def _partition_aware_score(_query, device, config, latency_us):
+        phys = scoring_physical_sm_count()
+        observed.append((device, phys))
+        if config.width <= 1:
+            return float(latency_us)
+        needs_memset = split_k_needs_memset(
+            split_k=config.width,
+            explicit_dsmem=None,
+            n_blocks=128,
+            n_tiles=1,
+            device=device,
+            physical_sm_count=phys,
+        )
+        return float(latency_us) + small_m_split_k_penalty_us(
+            latency_us, needs_memset=needs_memset
+        )
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    def measure(race, **kwargs):
+        yield
+        score_fns = kwargs.get("score_fns")
+        assert score_fns is not None
+        # Trigger both _score_fns wrapper and post-measure _score_candidate.
+        for fn in score_fns:
+            fn(20.0)
+        return _measurement.RaceMeasurements(
+            tuple(20.0 if call.output // 3 == 1 else 19.0 for call in race.calls),
+            0,
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+
+    scored_part = replace(
+        contract(default=1, values=(1, 2)),
+        candidate_score_us=_partition_aware_score,
+    )
+    assert scoring_physical_sm_count() is None
+    with PreparationSession(
+        device=DetectedDevice(None, sm121_part, physical_sm_count=48),
+        compile_workers=0,
+    ) as eng_part:
+        eng_part._cache = SelectionCache(
+            tmp_path / "sm121_part", {"schema_version": 23, "tuning_cache_version": 1}
+        )
+        req = request(
+            name="part_sm121",
+            tuning=scored_part,
+            benchmark=lambda state: PreparedCall(
+                run=lambda: state.value, produce=lambda: None
+            ),
+        )
+        # Raw width=2 is 1.0 us faster (19.0 vs 20.0), which would beat width=1 under
+        # full-device SM121 DSMEM (+0.5 us -> 19.5 < 20.0), but loses under partitioned
+        # SM121 single-wave memset (+2.0 us -> 21.0 > 20.0).
+        result = eng_part.prepare((req,))
+        assert result.selections["part_sm121"].config.width == 1
+    assert observed
+    assert all(dev == sm121_part and phys == 48 for dev, phys in observed)
+    assert scoring_physical_sm_count() is None
+
+
+def test_matched_clock_playoff_corrects_drift_and_skips_short_races(
+    tmp_path, monkeypatch
+):
+    """Races with >=4 batches run a matched-clock playoff; <=3-batch races skip it."""
+    from b12x.preparation import _measurement
+    from b12x.tools import tuning_ledger
+
+    def make_benchmark():
+        return lambda state: PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    def install_timer(latency_fn):
+        recorded = []
+
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            batch_no = len(recorded) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            rounds = kwargs.get("rounds")
+            champion = kwargs.get("champion")
+            recorded.append((widths, eliminate, rounds, champion))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(latency_fn(batch_no, w, eliminate) for w in widths),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+        return recorded
+
+    # 1. Short race (3 batches, 6 candidates at race_batch=2): no playoff.
+    short_batches = install_timer(lambda _b, w, _e: float(abs(w - 2) + 1))
+    with session(tmp_path / "short", race_batch=2, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="short",
+                    tuning=contract(default=3, values=(1, 2, 3, 4, 5, 6)),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["short"].config.width == 2
+        assert res.benchmarked_candidates == 6
+        short_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert all(batch["playoff"] is False for batch in short_record["batches"])
+    assert len(short_batches) == 3
+    assert all(elim is True for _, elim, _, _ in short_batches)
+
+    # 2. Long race (4 batches, 12 candidates at race_batch=3): simulated
+    # mid-race clock drift crowns width=10 after batch 4, then matched-clock
+    # playoff re-races {champion=10, default=3, batch winners 1 and 4} with
+    # bounded SURVIVOR_ROUNDS and restores the truly fastest width=1.
+    def drift_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            matched = {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}
+            return matched.get(width, 20.0 + width)
+        if batch_no == 1:
+            return {1: 10.0, 2: 14.0, 3: 13.0}[width]
+        if batch_no == 2:
+            # Mid-race clock drop slows carried width=1 so width=4 takes lead.
+            return {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0}[width]
+        if batch_no == 3:
+            return {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5}[width]
+        return {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0}[width]
+
+    drift_batches = install_timer(drift_latency)
+    with session(tmp_path / "drift", race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="drift",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["drift"].config.width == 1
+        assert res.benchmarked_candidates == 12
+        assert res.coverage["drift"]["measured_count"] == 12
+        drift_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert [batch["playoff"] for batch in drift_record["batches"]] == [
+            False,
+            False,
+            False,
+            False,
+            True,
+        ]
+        assert (
+            tuning_ledger.analyze(drift_record)["winner_index"]
+            == (drift_record["champion"]["index"])
+        )
+    assert len(drift_batches) == 5
+    assert all(elim is True for _, elim, _, _ in drift_batches[:4])
+    playoff_widths, playoff_elim, playoff_rounds, playoff_champ = drift_batches[4]
+    assert playoff_elim is False
+    assert playoff_rounds == _measurement.SURVIVOR_ROUNDS
+    assert playoff_champ is False
+    assert playoff_widths[0] == 10
+    assert set(playoff_widths) == {1, 3, 4, 10}
+
+    # 3. Exact ties in the playoff break by earliest global candidate index
+    # (consistent with ordinary batches and tuning_ledger.analyze).
+    def tie_lowest_index_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            return 10.0 if width in (1, 3) else 15.0
+        return drift_latency(batch_no, width, eliminate)
+
+    tie_batches = install_timer(tie_lowest_index_latency)
+    with session(tmp_path / "tie-low", race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="tie-low",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        # width=1 (index 0) beats default width=3 (index 2) on an exact tie.
+        assert res.selections["tie-low"].config.width == 1
+        tie_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert tie_record["champion"]["index"] == 0
+        assert tuning_ledger.analyze(tie_record)["winner_index"] == 0
+    assert len(tie_batches) == 5
+    assert tie_batches[4][1] is False
+
+    def tie_default_earlier_latency(
+        batch_no: int, width: int, eliminate: bool
+    ) -> float:
+        if not eliminate:
+            return 10.0 if width in (3, 10) else 15.0
+        return drift_latency(batch_no, width, eliminate)
+
+    install_timer(tie_default_earlier_latency)
+    with session(tmp_path / "tie-def", race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="tie-def",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        # width=3 (index 2) beats carried champion width=10 (index 9) on tie.
+        assert res.selections["tie-def"].config.width == 3
+        tie_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert tie_record["champion"]["index"] == 2
+        assert tuning_ledger.analyze(tie_record)["winner_index"] == 2
+
+    # 4. Checkpoint-resumed race counts restored_batches toward the >=4 threshold:
+    # stop after 3 batches (9 of 12 measured), then resume for the final 1 batch
+    # (restored_batches=3 + batches_run=1 == 4) and confirm the playoff runs.
+    resumed_dir = tmp_path / "resumed"
+    interrupted_batches = []
+
+    def stop_after_three_prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    with session(resumed_dir, race_batch=3, compile_workers=0) as engine:
+
+        def stop_after_three_measure(race, **kwargs):
+            batch_no = len(interrupted_batches) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            if batch_no == 4:
+                engine.cancel_tuning()
+                yield
+                return _measurement.RaceMeasurements(tuple(1.0 for _ in widths), 0)
+            interrupted_batches.append((widths, eliminate))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(drift_latency(batch_no, w, eliminate) for w in widths),
+                0,
+            )
+
+        monkeypatch.setattr(
+            _measurement, "prepare_race_steps", stop_after_three_prepare
+        )
+        monkeypatch.setattr(
+            _measurement, "measure_race_steps", stop_after_three_measure
+        )
+        engine.prepare(
+            (
+                request(
+                    name="resumed",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+    assert len(interrupted_batches) == 3
+
+    resumed_batches = install_timer(
+        lambda b, w, e: drift_latency(b + 3, w, e) if e else drift_latency(b, w, e)
+    )
+    with session(resumed_dir, race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="resumed",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["resumed"].config.width == 1
+        assert res.coverage["resumed"]["measured_count"] == 12
+    assert len(resumed_batches) == 2
+    assert resumed_batches[0][1] is True
+    assert resumed_batches[1][1] is False
+    assert resumed_batches[1][2] == _measurement.SURVIVOR_ROUNDS
+    assert set(resumed_batches[1][0]) == {1, 3, 4, 10}
+
+
+def test_matched_clock_playoff_real_measure_rounds_and_ledger_integrity(
+    tmp_path, monkeypatch
+):
+    """Real measure_race_steps bounds playoff to SURVIVOR_ROUNDS and isolates ledger rounds."""
+    from contextlib import contextmanager
+    from b12x.preparation import _measurement
+    from b12x.preparation import session as session_module
+    from b12x.tools import tuning_ledger
+    from .test_race_elimination import _Timer
+
+    @contextmanager
+    def _noop_scope(*_args, **_kwargs):
+        yield None
+
+    monkeypatch.setattr(torch.cuda, "device", _noop_scope)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda *_args: SimpleNamespace(synchronize=lambda: None),
+    )
+    monkeypatch.setattr(_measurement, "no_compilation", _noop_scope)
+    monkeypatch.setattr(_measurement, "ROUND_BUDGET_US", 0)
+
+    class _HostTimer(_Timer):
+        def close(self):
+            pass
+
+    now = [100.0]
+    monkeypatch.setattr(session_module.time, "perf_counter", lambda: now[0])
+
+    batch_timers = []
+    screening_latencies = {
+        1: {1: 10.0, 2: 14.0, 3: 13.0},
+        2: {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0},
+        3: {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5},
+        4: {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0},
+    }
+    playoff_latencies = {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}
+
+    def prepare(calls, **kwargs):
+        batch_no = len(batch_timers) + 1
+        table = screening_latencies.get(batch_no, playoff_latencies)
+        timers = tuple(_HostTimer(table[call.output // 3]) for call in calls)
+        batch_timers.append(
+            (batch_no, tuple(call.output // 3 for call in calls), timers)
+        )
+        yield
+        return _measurement.PreparedRace(timers, None, 1)
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    def benchmark(state):
+        now[0] += 0.05
+        return PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    with session(
+        tmp_path / "default-rounds", race_batch=3, compile_workers=0
+    ) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="real-playoff",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            )
+        )
+        assert res.selections["real-playoff"].config.width == 1
+        record = engine._race_progress_cache().ledger_records()[-1]["record"]
+
+    assert len(batch_timers) == 5
+    _, playoff_widths, playoff_timers = batch_timers[4]
+    assert set(playoff_widths) == {1, 3, 4, 10}
+    # Every finalist completes exactly SURVIVOR_ROUNDS (3), not COLLECTIVE_MAX_ROUNDS (15).
+    assert all(
+        timer.replays == _measurement.SURVIVOR_ROUNDS for timer in playoff_timers
+    )
+
+    assert [batch["playoff"] for batch in record["batches"]] == [
+        False,
+        False,
+        False,
+        False,
+        True,
+    ]
+    assert record["batches"][4]["scoring_start_round"] == 0
+    assert record["champion"]["index"] == 0
+    assert record["champion"]["latency_us"] == pytest.approx(9.5)
+
+    # Finalists' rounds hold isolated matched-clock playoff samples only.
+    for width, expected_batch in ((1, 1), (3, 1), (4, 2), (10, 4)):
+        cand = record["candidates"][width - 1]
+        assert cand["batch"] == expected_batch
+        assert cand["latency_us"] == pytest.approx(playoff_latencies[width])
+        assert [row["round"] for row in cand["rounds"]] == [0, 1, 2]
+        assert all(row["n"] == 1 and row["repetitions"] == 1 for row in cand["rounds"])
+        assert all(
+            row["mean_us"] == pytest.approx(playoff_latencies[width])
+            and row["stdev_us"] == pytest.approx(0.0)
+            for row in cand["rounds"]
+        )
+        assert cand["screening_rounds"]
+
+    # Non-finalists carry no screening_rounds key and retain their original rounds.
+    non_finalist = record["candidates"][1]  # width=2
+    assert "screening_rounds" not in non_finalist
+    assert non_finalist["latency_us"] == pytest.approx(14.0)
+
+    # Playoff preparation (3 non-champion finalists * 0.05s) is booked to prepare phase
+    # alongside the 12 ordinary candidates (15 * 0.05s = 0.75s).
+    assert record["phase_seconds"]["prepare"] == pytest.approx(0.75, abs=1e-6)
+
+    analysis = tuning_ledger.analyze(record)
+    assert analysis["winner_index"] == 0
+    assert analysis["winner_cv"] == pytest.approx(0.0)
+    assert analysis["noise_cv"] == pytest.approx(0.0)
+
+    # A smaller session.rounds budget (2 < SURVIVOR_ROUNDS) still bounds the playoff.
+    batch_timers.clear()
+    with session(
+        tmp_path / "small-rounds", rounds=2, race_batch=3, compile_workers=0
+    ) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="small-rounds",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            )
+        )
+        assert res.selections["small-rounds"].config.width == 1
+    assert len(batch_timers) == 5
+    assert all(timer.replays == 2 for timer in batch_timers[4][2])
+
+
+def test_matched_clock_playoff_cancel_resume_and_reclaim(tmp_path, monkeypatch):
+    """Cancel during playoff resumes the pending playoff on restart and arms reclaim."""
+    from b12x.preparation import _measurement
+    from b12x.preparation import session as session_module
+
+    now = [200.0]
+    monkeypatch.setattr(session_module.time, "perf_counter", lambda: now[0])
+
+    def benchmark(state):
+        now[0] += 0.02
+        return PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    def drift_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            return {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}.get(width, 20.0 + width)
+        if batch_no == 1:
+            # width=2 is faster than width=1's later drifted batch-2 timing (11.8),
+            # verifying persisted batch_winners preserves early winner width=1 across resume.
+            return {1: 10.0, 2: 11.4, 3: 13.0}[width]
+        if batch_no == 2:
+            return {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0}[width]
+        if batch_no == 3:
+            return {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5}[width]
+        return {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0}[width]
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+    cache_dir = tmp_path / "cancel-playoff"
+
+    # Run 1: complete all 4 ordinary batches, then cancel when the playoff starts.
+    run1_batches = []
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+
+        def cancel_on_playoff(race, **kwargs):
+            batch_no = len(run1_batches) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            if not eliminate:
+                engine.cancel_tuning()
+                yield
+                return _measurement.RaceMeasurements(tuple(1.0 for _ in widths), 0)
+            run1_batches.append((widths, eliminate))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(drift_latency(batch_no, w, eliminate) for w in widths), 0
+            )
+
+        monkeypatch.setattr(_measurement, "measure_race_steps", cancel_on_playoff)
+        engine.prepare(
+            (
+                request(
+                    name="cancel-playoff",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            )
+        )
+        assert not engine._cache.records
+        race_cache = engine._race_progress_cache()
+        rows = race_cache.connection.execute("SELECT key FROM races_v1").fetchall()
+        assert len(rows) == 1
+        ckpt_key = rows[0][0]
+        ckpt = race_cache.load(ckpt_key)
+        assert ckpt is not None
+        assert len(ckpt.measurements) == 12
+        assert ckpt.champion == 9  # drifted pre-playoff width=10
+        assert ckpt.batches_run == 4
+        assert ckpt.playoff_done is False
+        assert 0 in ckpt.batch_winners
+
+    assert len(run1_batches) == 4
+
+    # Run 2: resume with all 12 candidates restored (batches_run=0, remaining=[]),
+    # even with a larger race_batch=32. The pending playoff must still run,
+    # instantiate the carried champion, select width=1, cache it, and arm reclaim.
+    run2_batches = []
+    reclaim_calls = []
+
+    def resume_measure(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run2_batches.append((widths, eliminate, kwargs.get("rounds")))
+        yield
+        return _measurement.RaceMeasurements(
+            tuple(drift_latency(5, w, eliminate) for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", resume_measure)
+    snapshots = []
+    with session(cache_dir, race_batch=32, compile_workers=0) as engine:
+        orig_reclaim = PreparationJob._maybe_reclaim_device_pressure
+
+        def spy_reclaim(job):
+            reclaim_calls.append((job._benchmarked, job._ran_playoff))
+            return orig_reclaim(job)
+
+        monkeypatch.setattr(
+            PreparationJob, "_maybe_reclaim_device_pressure", spy_reclaim
+        )
+        res = engine.prepare(
+            (
+                request(
+                    name="cancel-playoff",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            ),
+            progress=snapshots.append,
+        )
+        assert res.selections["cancel-playoff"].config.width == 1
+        assert res.selections["cancel-playoff"].source == "tuned"
+        assert res.benchmarked_candidates == 0
+        assert res.restored_candidates == 12
+        assert res.rejected_candidates == 0
+        assert (
+            snapshots[-1].completed_candidates == snapshots[-1].total_candidates == 12
+        )
+        assert snapshots[-1].candidates_prepared == 12
+        assert engine._cache.records
+        ckpt_after = engine._race_progress_cache().load(ckpt_key)
+        assert ckpt_after is not None
+        assert ckpt_after.playoff_done is True
+        assert ckpt_after.champion == 0
+        record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert len(record["batches"]) == 1
+        assert record["batches"][0]["playoff"] is True
+        assert record["phase_seconds"]["prepare"] == pytest.approx(0.08, abs=1e-6)
+        for idx in (0, 2, 3, 9):
+            assert record["candidates"][idx]["prepare_seconds"] == pytest.approx(
+                0.02, abs=1e-6
+            )
+
+    assert len(run2_batches) == 1
+    assert run2_batches[0][1] is False
+    assert run2_batches[0][2] == _measurement.SURVIVOR_ROUNDS
+    assert run2_batches[0][0][0] == 10
+    assert set(run2_batches[0][0]) == {1, 3, 4, 10}
+    assert reclaim_calls == [(0, True)]
+
+
+def test_matched_clock_playoff_race_batch_one_and_sharded_tp(tmp_path, monkeypatch):
+    """Playoff respects race_batch=1 cap and does not rerun on completed TP shards."""
+    from b12x.preparation import _measurement
+    from b12x.tools import tuning_ledger
+
+    def make_benchmark():
+        return lambda state: PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    # 1. race_batch=1 with 4 candidates -> 4 batches -> playoff capped at min(4, 1+1) = 2.
+    rb1_batches = []
+
+    def rb1_measure(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        rb1_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            scores = {1: 8.0, 2: 9.0, 3: 10.0, 4: 9.5}
+        else:
+            scores = {1: 11.0, 2: 12.0, 3: 13.0, 4: 10.0}
+        return _measurement.RaceMeasurements(tuple(scores[w] for w in widths), 0)
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", rb1_measure)
+    with session(tmp_path / "rb1", race_batch=1, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="rb1",
+                    tuning=contract(default=2, values=(1, 2, 3, 4)),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["rb1"].config.width == 2
+    assert len(rb1_batches) == 5
+    assert rb1_batches[4][1] is False
+    assert len(rb1_batches[4][0]) == 2
+    assert set(rb1_batches[4][0]) == {4, 2}
+
+    # 2. Sharded TP (2 ranks, 16 candidates -> 8 local per shard, race_batch=2 -> 4 batches):
+    # each shard runs its local playoff and persists playoff_done=True; resuming a completed
+    # shard before consolidation must not rerun _trial or _measure.
+    tp_dir = tmp_path / "sharded-tp"
+    shard_batches = {0: [], 1: []}
+
+    def make_tp_measure(rank):
+        def _measure(race, **kwargs):
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            batch_no = len(shard_batches[rank]) + 1
+            shard_batches[rank].append((widths, eliminate))
+            yield
+            if not eliminate:
+                latencies = tuple(
+                    7.5 if w == 1 else (8.0 if w == 2 else 10.0 + 0.1 * w)
+                    for w in widths
+                )
+            else:
+                # Simulate late-batch candidates looking faster before playoff.
+                latencies = tuple(12.0 - 0.1 * batch_no + 0.01 * w for w in widths)
+            return _measurement.RaceMeasurements(latencies, 0)
+
+        return _measure
+
+    def make_tp_req():
+        return request(
+            name="tp-race",
+            tuning=contract(default=3, values=tuple(range(1, 17))),
+            benchmark=make_benchmark(),
+        )
+
+    contributions = []
+    for rank in (0, 1):
+        monkeypatch.setattr(_measurement, "measure_race_steps", make_tp_measure(rank))
+        with session(tp_dir, race_batch=2, compile_workers=0) as engine:
+            engine.configure_tuning_shard(rank, (0, 1))
+            job = engine.begin((make_tp_req(),))
+            snap = job.advance().ready_cache
+            progress = job.advance(cache=(snap, snap))
+            while not progress.ready_tuning:
+                progress = job.advance()
+            contributions.append(progress.ready_tuning[0])
+            job.close()
+
+    assert len(shard_batches[0]) == 5 and shard_batches[0][4][1] is False
+    assert len(shard_batches[1]) == 5 and shard_batches[1][4][1] is False
+
+    # Resuming completed shard 0 before winner consolidation must not rerun _trial.
+    monkeypatch.setattr(
+        PreparationJob, "_trial", lambda *args: pytest.fail("completed shard retuned")
+    )
+    winner = min(contributions, key=lambda c: (c.latency_us, c.candidate_index))
+    with session(tp_dir, race_batch=2, compile_workers=0) as engine:
+        engine.configure_tuning_shard(0, (0, 1))
+        job = engine.begin((make_tp_req(),))
+        snap = job.advance().ready_cache
+        progress = job.advance(cache=(snap, snap))
+        while not progress.ready_tuning:
+            progress = job.advance()
+        assert progress.ready_tuning == (contributions[0],)
+        assert progress.measured_candidates == 0
+        assert progress.restored_candidates == 8
+        progress = job.advance(tuning=(winner,))
+        while not progress.done:
+            progress = job.advance()
+        res = job.result()
+        assert res.selections["tp-race"].config.width == 1
+
+    runs = tuning_ledger.merge_runs(tuning_ledger.load_records(tp_dir))
+    complete_runs = [r for r in runs if r["_ledger"].get("shards_merged") == 2]
+    assert complete_runs
+    merged = complete_runs[0]
+    assert merged["champion"]["index"] == 0
+    assert sum(1 for b in merged["batches"] if b.get("playoff")) == 2
+    assert tuning_ledger.analyze(merged)["winner_index"] == 0
+
+
+def test_matched_clock_playoff_launch_rejection_handling(tmp_path, monkeypatch, caplog):
+    """Playoff launch rejections log/record rejections, skip caching, and keep counters valid."""
+    import json
+    import logging
+    from b12x.preparation import _measurement
+
+    error = _cuda_error(monkeypatch)
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    def drift_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            return {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}.get(width, 20.0 + width)
+        if batch_no == 1:
+            return {1: 10.0, 2: 14.0, 3: 13.0}[width]
+        if batch_no == 2:
+            return {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0}[width]
+        if batch_no == 3:
+            return {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5}[width]
+        return {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0}[width]
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    # Sub-case A: non-champion finalist (width=1) fails launch during playoff.
+    trace_dir = tmp_path / "trace-reject"
+    monkeypatch.setenv("B12X_PREPARATION_TRACE_DIR", str(trace_dir))
+    batches_seen = []
+    width1_calls = [0]
+
+    def reject_playoff_benchmark(state):
+        def run():
+            if state.value // 3 == 1:
+                width1_calls[0] += 1
+                if width1_calls[0] >= 2:
+                    raise error
+            return state.value
+
+        return PreparedCall(run=run, produce=lambda: None)
+
+    def measure_a(race, **kwargs):
+        batch_no = len(batches_seen) + 1
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        batches_seen.append((widths, eliminate))
+        yield
+        return _measurement.RaceMeasurements(
+            tuple(drift_latency(batch_no, w, eliminate) for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_a)
+    snapshots = []
+    with caplog.at_level(logging.WARNING, logger="b12x.preparation"):
+        with session(tmp_path / "reject-a", race_batch=3, compile_workers=0) as engine:
+            res = engine.prepare(
+                (
+                    request(
+                        name="reject-playoff",
+                        tuning=contract(default=3, values=tuple(range(1, 13))),
+                        benchmark=reject_playoff_benchmark,
+                    ),
+                ),
+                progress=snapshots.append,
+            )
+            # Remaining finalists {10, 3, 4} still race; width=4 wins, but selection is NOT cached.
+            assert res.selections["reject-playoff"].config.width == 4
+            assert not engine._cache.records
+            assert res.benchmarked_candidates == 11
+            assert res.rejected_candidates == 1
+            assert res.coverage["reject-playoff"]["measured_count"] == 11
+            assert (
+                snapshots[-1].completed_candidates
+                == snapshots[-1].total_candidates
+                == 12
+            )
+            assert snapshots[-1].candidates_prepared == 11
+            record = engine._race_progress_cache().ledger_records()[-1]["record"]
+            assert record["rejected_count"] == 1
+            assert [item["index"] for item in record["rejected"]] == [0]
+            assert record["candidates"][0]["latency_us"] is None
+            rows = (
+                engine._race_progress_cache()
+                .connection.execute("SELECT key FROM races_v1")
+                .fetchall()
+            )
+            ckpt = engine._race_progress_cache().load(rows[0][0])
+            assert ckpt is not None and ckpt.playoff_done is False
+
+    assert any("playoff candidate 0" in rec.message for rec in caplog.records)
+    trace_events = [
+        json.loads(line)
+        for path in trace_dir.glob("*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+    assert any(
+        ev.get("event") == "candidate_rejected"
+        and ev.get("candidate_index") == 0
+        and ev.get("playoff") is True
+        for ev in trace_events
+    )
+    monkeypatch.delenv("B12X_PREPARATION_TRACE_DIR", raising=False)
+
+    # Sub-case B: resumed champion fails launch when resuming straight into a pending playoff.
+    resume_dir = tmp_path / "reject-champ"
+    run1_batches = []
+    with session(resume_dir, race_batch=3, compile_workers=0) as engine:
+
+        def cancel_playoff(race, **kwargs):
+            batch_no = len(run1_batches) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            if not eliminate:
+                engine.cancel_tuning()
+                yield
+                return _measurement.RaceMeasurements(tuple(1.0 for _ in widths), 0)
+            run1_batches.append((widths, eliminate))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(drift_latency(batch_no, w, eliminate) for w in widths), 0
+            )
+
+        monkeypatch.setattr(_measurement, "measure_race_steps", cancel_playoff)
+        engine.prepare(
+            (
+                request(
+                    name="reject-champ",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=lambda: state.value, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+
+    # On restart, carried champion width=10 fails launch -> checkpoint deleted and full re-race runs.
+    run2_batches = []
+
+    def measure_b(race, **kwargs):
+        batch_no = len(run2_batches) + 1
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run2_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            return _measurement.RaceMeasurements(
+                tuple({1: 9.5, 3: 11.5, 4: 10.5}.get(w, 12.0 + w) for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(tuple(10.0 + 0.1 * w for w in widths), 0)
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_b)
+    snapshots.clear()
+    with session(resume_dir, race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="reject-champ",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=(lambda: (_ for _ in ()).throw(error))
+                        if state.value // 3 == 10
+                        else (lambda: state.value),
+                        produce=lambda: None,
+                    ),
+                ),
+            ),
+            progress=snapshots.append,
+        )
+        assert res.selections["reject-champ"].config.width == 1
+        assert res.restored_candidates == 0
+        assert res.benchmarked_candidates == 11
+        assert res.rejected_candidates == 1
+        assert res.coverage["reject-champ"]["measured_count"] == 11
+        assert (
+            snapshots[-1].completed_candidates == snapshots[-1].total_candidates == 12
+        )
+        assert snapshots[-1].candidates_prepared == 11
+        assert not engine._cache.records
+
+
+def test_matched_clock_playoff_screening_rejection_resume_and_sharded_rejection(
+    tmp_path, monkeypatch
+):
+    """Ordinary screening rejection still marks a clean playoff done, resets on retry success, and sharded playoff rejection blocks caching."""
+    from b12x.preparation import _measurement
+
+    error = _cuda_error(monkeypatch)
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    # 1. Ordinary screening batch rejects candidate width=12, then playoff finishes
+    # cleanly with playoff_rejected == 0 -> checkpoint persists playoff_done=True.
+    cache_dir = tmp_path / "screen-reject"
+    run1_batches = []
+
+    def measure_screen(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run1_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            scores = {1: 9.0, 3: 11.5, 4: 10.5, 10: 10.8, 12: 8.5}
+            return _measurement.RaceMeasurements(
+                tuple(scores.get(w, 20.0 + w) for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(
+            tuple(8.5 if w == 12 else (10.0 + 0.05 * w) for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_screen)
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+        res1 = engine.prepare(
+            (
+                request(
+                    name="screen-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=(lambda: (_ for _ in ()).throw(error))
+                        if state.value // 3 == 12
+                        else (lambda: state.value),
+                        produce=lambda: None,
+                    ),
+                ),
+            )
+        )
+        assert res1.rejected_candidates == 1
+        assert res1.benchmarked_candidates == 11
+        assert not engine._cache.records
+        rows = (
+            engine._race_progress_cache()
+            .connection.execute("SELECT key FROM races_v1")
+            .fetchall()
+        )
+        ckpt_key = rows[0][0]
+        ckpt1 = engine._race_progress_cache().load(ckpt_key)
+        assert ckpt1 is not None
+        assert len(ckpt1.measurements) == 11
+        assert ckpt1.playoff_done is True
+
+    assert any(not elim for _, elim in run1_batches)
+
+    # 2. Resume while width=12 still fails launch: batches_run == 0 and
+    # playoff_done is True, so the already-completed playoff is NOT rerun.
+    run2_batches = []
+
+    def measure_still_rejected(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        run2_batches.append((widths, kwargs.get("eliminate", True)))
+        yield
+        return _measurement.RaceMeasurements(tuple(10.0 for _ in widths), 0)
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_still_rejected)
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+        res2 = engine.prepare(
+            (
+                request(
+                    name="screen-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=(lambda: (_ for _ in ()).throw(error))
+                        if state.value // 3 == 12
+                        else (lambda: state.value),
+                        produce=lambda: None,
+                    ),
+                ),
+            )
+        )
+        assert res2.rejected_candidates == 1
+        assert res2.restored_candidates == 11
+        assert res2.benchmarked_candidates == 0
+        assert not engine._cache.records
+    assert run2_batches == []
+
+    # 3. Resume once width=12 launches cleanly: the new ordinary batch resets
+    # playoff_done to False, triggers a fresh playoff, selects width=12, and caches.
+    run3_batches = []
+
+    def measure_recovered(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run3_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            scores = {1: 9.0, 3: 11.5, 4: 10.5, 10: 10.8, 12: 8.5}
+            return _measurement.RaceMeasurements(
+                tuple(scores.get(w, 20.0 + w) for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(
+            tuple(8.5 if w == 12 else 9.0 for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_recovered)
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+        res3 = engine.prepare(
+            (
+                request(
+                    name="screen-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=lambda: state.value, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+        assert res3.selections["screen-reject"].config.width == 12
+        assert res3.rejected_candidates == 0
+        assert res3.benchmarked_candidates == 1
+        assert res3.restored_candidates == 11
+        assert engine._cache.records
+        ckpt3 = engine._race_progress_cache().load(ckpt_key)
+        assert ckpt3 is not None and ckpt3.playoff_done is True
+    assert len(run3_batches) == 2
+    assert run3_batches[0][1] is True
+    assert run3_batches[1][1] is False
+
+    # 4. Sharded TP playoff finalist rejection propagates rejected_count == 1
+    # on TuningRequirement and prevents SelectionCache publication on consolidation.
+    tp_dir = tmp_path / "sharded-playoff-reject"
+    width1_calls = [0]
+
+    def sharded_reject_benchmark(state):
+        def run():
+            if state.value // 3 == 1:
+                width1_calls[0] += 1
+                if width1_calls[0] >= 2:
+                    raise error
+            return state.value
+
+        return PreparedCall(run=run, produce=lambda: None)
+
+    def sharded_measure(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        yield
+        if not eliminate:
+            return _measurement.RaceMeasurements(
+                tuple(8.0 if w == 3 else 10.0 + 0.1 * w for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(
+            tuple(
+                9.0 if w == 15 else (9.5 if w == 1 else 10.0 + 0.05 * w) for w in widths
+            ),
+            0,
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", sharded_measure)
+    with session(tp_dir, race_batch=2, compile_workers=0) as engine:
+        engine.configure_tuning_shard(0, (0, 1))
+        job = engine.begin(
+            (
+                request(
+                    name="tp-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 17))),
+                    benchmark=sharded_reject_benchmark,
+                ),
+            )
+        )
+        snap = job.advance().ready_cache
+        progress = job.advance(cache=(snap, snap))
+        while not progress.ready_tuning:
+            progress = job.advance()
+        contrib0 = progress.ready_tuning[0]
+        assert contrib0.rejected_count == 1
+        progress = job.advance(tuning=(contrib0,))
+        while not progress.done:
+            progress = job.advance()
+        res_tp = job.result()
+        assert res_tp.rejected_candidates == 1
+        assert not engine._cache.records

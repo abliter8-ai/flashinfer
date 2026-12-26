@@ -357,6 +357,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         balanced_scheduler: bool = False,
         gqa_pack_size: int = 1,
         paged_kv_layout: str = "HND",
+        valid_head_dim: int | None = None,
     ) -> None:
         """Initialize the FMHA prefill kernel configuration.
 
@@ -374,6 +375,13 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             that causal masking is enabled when this option is true.
         :param gqa_pack_size: Q heads sharing one K/V head packed into each Q
             tile (row ``r`` is token ``r // gqa_pack_size``). Must divide ``q_tile``.
+        :param valid_head_dim: Logical head dimension (positive multiple of 8
+            at most ``head_tile``) when packed ragged Q/K/V inputs are padded to
+            ``head_tile``. Bounds Q loads, masks padded K tail columns before QK
+            MMA, shrinks QK/PV MMA fragments, and bounds output writes so ``o``
+            has shape ``(total_q, Hq, valid_head_dim)`` and padded Q/K/V columns
+            ``[valid_head_dim, head_tile)`` are NaN-safe. Defaults to
+            ``head_tile``.
         """
         if paged_kv_layout not in ("HND", "NHD"):
             raise ValueError("paged_kv_layout must be HND or NHD")
@@ -400,6 +408,23 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         if kv_tile not in self.SEQ_KV_TILES:
             raise ValueError(f"kv_tile must be one of {self.SEQ_KV_TILES}")
         self.head_tile = head_tile
+        if valid_head_dim is not None:
+            if (
+                isinstance(valid_head_dim, bool)
+                or not isinstance(valid_head_dim, int)
+                or not (1 <= valid_head_dim <= head_tile)
+                or valid_head_dim % 8 != 0
+            ):
+                raise ValueError(
+                    f"valid_head_dim must be a positive multiple of 8 <= head_tile={head_tile}, got {valid_head_dim}"
+                )
+            if use_paged_kv and valid_head_dim != head_tile:
+                raise ValueError(
+                    "valid_head_dim < head_tile is only supported for packed ragged kernels (use_paged_kv=False)"
+                )
+            self.valid_head_dim = int(valid_head_dim)
+        else:
+            self.valid_head_dim = int(head_tile)
         self.q_tile = q_tile
         self.kv_tile = kv_tile
         if gqa_pack_size < 1 or q_tile % gqa_pack_size != 0:
@@ -464,9 +489,9 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
 
         # MMA
         self.qk_k_frags = self.kv_tile // self.MMA_TILER[1]
-        self.qk_d_frags = self.head_tile // self.MMA_TILER[2]
+        self.qk_d_frags = ceil_div(self.valid_head_dim, self.MMA_TILER[2])
         self.pv_v_frags = self.kv_tile // self.MMA_TILER[2]
-        self.pv_d_frags = self.head_tile // self.MMA_TILER[1]
+        self.pv_d_frags = ceil_div(self.valid_head_dim, 16) * 2
 
         # TMA
         tma_copy_head_bytes = self.head_tile * self.in_dtype.bytes
@@ -796,7 +821,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 )
                 if (
                     cur_q_seq_idx < basic_params.seqlen_q
-                    and col_in_cta < basic_params.head_dim
+                    and col_in_cta < self.valid_head_dim
                 ):
                     if cutlass.const_expr(
                         self.head_tile == 256
@@ -958,19 +983,43 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
         for d_frag in cutlass.range_constexpr(self.qk_d_frags):
             # The last wraparound load is discarded; identical unrolled
             # iterations keep the register-load/MMA pipeline branch-free.
+            d_offset = d_frag * self.MMA_TILER[2]
+            rem = self.valid_head_dim - d_offset
+            mask_k0 = cutlass.const_expr(rem < 16)
+            zero_k1 = cutlass.const_expr(rem <= 16)
+            mask_k1 = cutlass.const_expr(16 < rem < self.MMA_TILER[2])
+            if cutlass.const_expr(mask_k0):
+                k0_mask = cutlass.Uint32(
+                    basic_params.lane_mod4 < (rem // 4)
+                ) * cutlass.Uint32(0xFFFFFFFF)
+            if cutlass.const_expr(mask_k1):
+                k1_mask = cutlass.Uint32(
+                    basic_params.lane_mod4 < ((rem - 16) // 4)
+                ) * cutlass.Uint32(0xFFFFFFFF)
+
             d_next = ((d_frag + 1) % self.qk_d_frags) * self.MMA_TILER[2]
             k_next = [None] * self.qk_k_frags
             load_k_fragments(k_next, d_next)
             q_off = d_frag * 4
             for k_frag in cutlass.range_constexpr(self.qk_k_frags):
                 s_off = k_frag * 4
+                k0 = k_cur[k_frag][0]
+                k1 = k_cur[k_frag][1]
+                # Mask padded K tail columns before MMA so FP8 NaN bytes in
+                # [valid_head_dim, qk_d_frags * 32) never evaluate 0.0 * NaN.
+                if cutlass.const_expr(mask_k0):
+                    k0 = cutlass.Int32(cutlass.Uint32(k0) & k0_mask)
+                if cutlass.const_expr(zero_k1):
+                    k1 = cutlass.Int32(0)
+                elif cutlass.const_expr(mask_k1):
+                    k1 = cutlass.Int32(cutlass.Uint32(k1) & k1_mask)
                 s_regs[s_off:4] = ptx_mma_m16n8k32_f32(
                     q_regs[q_off + 0],
                     q_regs[q_off + 1],
                     q_regs[q_off + 2],
                     q_regs[q_off + 3],
-                    k_cur[k_frag][0],
-                    k_cur[k_frag][1],
+                    k0,
+                    k1,
                     s_regs[s_off + 0],
                     s_regs[s_off + 1],
                     s_regs[s_off + 2],
@@ -1025,6 +1074,20 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             )
 
         for d_frag in cutlass.range_constexpr(self.qk_d_frags):
+            d_offset = d_frag * self.MMA_TILER[2]
+            rem = self.valid_head_dim - d_offset
+            mask_k0 = cutlass.const_expr(rem < 16)
+            zero_k1 = cutlass.const_expr(rem <= 16)
+            mask_k1 = cutlass.const_expr(16 < rem < self.MMA_TILER[2])
+            if cutlass.const_expr(mask_k0):
+                k0_mask = cutlass.Uint32(
+                    basic_params.lane_mod4 < (rem // 4)
+                ) * cutlass.Uint32(0xFFFFFFFF)
+            if cutlass.const_expr(mask_k1):
+                k1_mask = cutlass.Uint32(
+                    basic_params.lane_mod4 < ((rem - 16) // 4)
+                ) * cutlass.Uint32(0xFFFFFFFF)
+
             d_next = ((d_frag + 1) % self.qk_d_frags) * self.MMA_TILER[2]
             k_next = [None] * self.qk_k_frags
             q_off = d_frag * 4
@@ -1032,13 +1095,23 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 for k_in_block in cutlass.range_constexpr(4):
                     k_frag = k_block * 4 + k_in_block
                     s_off = k_frag * 4
+                    k0 = k_cur[k_frag][0]
+                    k1 = k_cur[k_frag][1]
+                    # Mask padded K tail columns before MMA so FP8 NaN bytes in
+                    # [valid_head_dim, qk_d_frags * 32) never evaluate 0.0 * NaN.
+                    if cutlass.const_expr(mask_k0):
+                        k0 = cutlass.Int32(cutlass.Uint32(k0) & k0_mask)
+                    if cutlass.const_expr(zero_k1):
+                        k1 = cutlass.Int32(0)
+                    elif cutlass.const_expr(mask_k1):
+                        k1 = cutlass.Int32(cutlass.Uint32(k1) & k1_mask)
                     s_regs[s_off:4] = ptx_mma_m16n8k32_f32(
                         q_regs[q_off + 0],
                         q_regs[q_off + 1],
                         q_regs[q_off + 2],
                         q_regs[q_off + 3],
-                        k_cur[k_frag][0],
-                        k_cur[k_frag][1],
+                        k0,
+                        k1,
                         s_regs[s_off + 0],
                         s_regs[s_off + 1],
                         s_regs[s_off + 2],
@@ -2397,14 +2470,15 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
 
         q_seq_stride = num_heads_q * head_dim
         q_head_base = q_token_base * q_seq_stride + q_head_idx * head_dim
-        o_head_base = q_head_base
-        o_seq_stride = q_seq_stride
+        out_head_dim = o.shape[2]
+        o_seq_stride = num_heads_q * out_head_dim
+        o_head_base = q_token_base * o_seq_stride + q_head_idx * out_head_dim
         if cutlass.const_expr(kv_tile_ranges is not None):
             # Chunk c of token p writes O/LSE row p * num_kv_chunks + c.
-            o_seq_stride = q_seq_stride * num_kv_chunks
-            o_head_base = (
-                q_token_base * num_kv_chunks + kv_chunk
-            ) * q_seq_stride + q_head_idx * head_dim
+            o_seq_stride = o_seq_stride * num_kv_chunks
+            o_head_base = (q_token_base * num_kv_chunks + kv_chunk) * (
+                num_heads_q * out_head_dim
+            ) + q_head_idx * out_head_dim
 
         num_kv_tiles = ceil_div(seqlen_k, self.kv_tile)
         if cutlass.const_expr(self.is_causal):
@@ -3030,7 +3104,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             store_col = lane_div16 * 8
             store_row_in_cta = q_warp_row0 + store_row
             store_q_seq_idx = q_seq_idx + self.q_row_token(store_row_in_cta)
-            store_head_col = self.q_row_head_offset(store_row_in_cta, head_dim)
+            store_head_col = self.q_row_head_offset(store_row_in_cta, out_head_dim)
             for d_frag_pair in cutlass.range_constexpr(self.pv_d_frags // 2):
                 store_col_in_cta = d_frag_pair * 16 + store_col
                 sO_ptr = (
@@ -3047,7 +3121,7 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                     + store_head_col
                     + store_col_in_cta
                 )
-                if store_q_seq_idx < seqlen_q and store_col_in_cta < head_dim:
+                if store_q_seq_idx < seqlen_q and store_col_in_cta < out_head_dim:
                     if cutlass.const_expr(output_gate is not None):
                         gate_ptr = (
                             output_gate.iterator.raw_ptr()
@@ -3103,14 +3177,14 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                         q_head_idx
                         + self.q_row_head_offset(zero_row_in_cta, cutlass.Int32(1)),
                     ] = -cutlass.Float32.inf
-            for head_chunk in cutlass.range_constexpr(self.head_tile // 16):
+            for head_chunk in cutlass.range_constexpr(self.pv_d_frags // 2):
                 zero_head_col = head_chunk * 16 + lane_div16 * 8
-                if zero_q_seq_idx < seqlen_q:
+                if zero_q_seq_idx < seqlen_q and zero_head_col < out_head_dim:
                     (
                         o_ptr
                         + o_head_base
                         + zero_q_seq_idx * o_seq_stride
-                        + self.q_row_head_offset(zero_row_in_cta, head_dim)
+                        + self.q_row_head_offset(zero_row_in_cta, out_head_dim)
                         + zero_head_col
                     ).store(zero_vector, alignment=16)
 
@@ -3271,11 +3345,11 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             if cutlass.const_expr(
                 head_dim != k.shape[2]
                 or head_dim != v.shape[2]
-                or head_dim != o.shape[2]
+                or output_head_dim != self.valid_head_dim
                 or head_dim != self.head_tile
             ):
                 raise ValueError(
-                    "runtime packed tensors must match the kernel head_tile"
+                    "runtime packed tensors must match the kernel head_tile / valid_head_dim"
                 )
             tma_k_desc = cuda.create_tensor_map_tiled_from_view(
                 k,

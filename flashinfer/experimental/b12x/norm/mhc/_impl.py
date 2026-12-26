@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import sys
 
 import torch
 
@@ -228,13 +229,247 @@ def _run_finalize_or_mxfp8(
             )
 
 
-def _fused_l2_chunk_tokens(hidden_size: int) -> int:
-    """Token chunk size keeping per-chunk residual_out (~46 MiB) L2-resident
-    between _FusedPartial and _FusedFinalize on 128 MiB L2 GPUs."""
+_FUSED_L2_LEGACY_BUDGET_BYTES = 46 * 1024 * 1024
+_FUSED_L2_REFERENCE_BYTES = 128 * 1024 * 1024
+_FUSED_L2_LEGACY_MIN_BYTES = 96 * 1024 * 1024
+_FUSED_L2_DEFAULT_ALIGN = 64
+_TORCH_CURRENT_STREAM = torch.cuda.current_stream
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+_DEVICE_L2_CACHE_BYTES: dict[int, int] = {}
+_DEVICE_ACTIVE_SMS: dict[tuple[int, int | None, int | None], int] = {}
+_DEVICE_ACTIVE_SMS_MAX_ENTRIES = 256
+
+
+def _normalize_cuda_ordinal_no_init(
+    device: torch.device | int | str | None,
+) -> int | None:
+    """Resolve ``device`` to a CUDA ordinal without triggering CUDA lazy initialization."""
+    if device is None or isinstance(device, bool):
+        return None
+    if isinstance(device, int):
+        return int(device) if device >= 0 else None
+    try:
+        dev = torch.device(device)
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    if dev.type != "cuda":
+        return None
+    if dev.index is not None:
+        return int(dev.index)
+    if torch.cuda.is_initialized():
+        return int(torch.cuda.current_device())
+    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compiler"
+    )
+    if compiler is not None:
+        offline = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+        if offline is not None:
+            return int(offline)
+    return None
+
+
+def _current_raw_stream_no_init(ordinal: int) -> int | None:
+    """Return the current CUDA stream handle via PyTorch TLS without driver calls."""
+    if not torch.cuda.is_initialized():
+        return None
+    if torch.cuda.current_stream is _TORCH_CURRENT_STREAM and hasattr(
+        torch._C, "_cuda_getCurrentRawStream"
+    ):
+        try:
+            return int(torch._C._cuda_getCurrentRawStream(ordinal))
+        except (AssertionError, RuntimeError, TypeError, ValueError):
+            return None
+    return None
+
+
+def _resolve_device_l2_cache_bytes(
+    device: torch.device | int | str | None,
+) -> int | None:
+    """Return hardware L2 cache capacity in bytes for ``device``, memoized per CUDA ordinal.
+
+    Returns ``None`` when ``device`` is unspecified, non-CUDA, an uninitialized
+    index-less ``"cuda"`` specifier, or when CUDA device properties cannot be
+    queried (including CPU-only PyTorch). Memoizes only while
+    ``torch.cuda.get_device_properties`` is unpatched so test doubles and
+    offline compile workers remain isolated across calls.
+    """
+    ordinal = _normalize_cuda_ordinal_no_init(device)
+    if ordinal is None:
+        return None
+    get_props = torch.cuda.get_device_properties
+    use_cache = get_props is _TORCH_GET_DEVICE_PROPERTIES
+    if use_cache:
+        cached = _DEVICE_L2_CACHE_BYTES.get(ordinal)
+        if cached is not None:
+            return cached
+        if not torch.cuda.is_available():
+            return None
+    try:
+        props = get_props(ordinal)
+        l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+    except (AssertionError, RuntimeError, TypeError, ValueError):
+        return None
+    if l2_bytes <= 0:
+        return None
+    if use_cache:
+        _DEVICE_L2_CACHE_BYTES[ordinal] = l2_bytes
+    return l2_bytes
+
+
+def _resolve_device_active_sms(
+    device: torch.device | int | str | None,
+) -> int | None:
+    """Return active SM count for ``device``, memoized by ``(ordinal, stream, sm_limit)``.
+
+    Uses ``b12x._lib.utils.device.get_active_sm_count`` (respecting CUDA Green
+    Contexts and ``limit_active_sm_count`` scopes) and memoizes the result per
+    ``(ordinal, raw_stream, sm_limit)`` while device-query helpers remain
+    unpatched, avoiding per-launch CUDA driver probes.
+    """
+    ordinal = _normalize_cuda_ordinal_no_init(device)
+    if ordinal is None:
+        return None
+    get_props = torch.cuda.get_device_properties
+    props_unpatched = get_props is _TORCH_GET_DEVICE_PROPERTIES
+
+    try:
+        from b12x._lib.utils import device as device_utils
+    except ImportError:
+        device_utils = None
+
+    if props_unpatched:
+        if not torch.cuda.is_available():
+            return None
+        if device_utils is not None:
+            mod_name = device_utils.__name__
+            use_cache = (
+                getattr(device_utils.get_active_sm_count, "__module__", None)
+                == mod_name
+                and getattr(device_utils.get_num_sm, "__module__", None) == mod_name
+                and getattr(device_utils._active_green_ctx_sm_count, "__module__", None)
+                == mod_name
+                and torch.cuda.current_stream is _TORCH_CURRENT_STREAM
+            )
+            limit = device_utils.active_sm_count_limit(ordinal)
+            raw_stream = _current_raw_stream_no_init(ordinal)
+            cache_key = (ordinal, raw_stream, limit)
+            if use_cache:
+                cached = _DEVICE_ACTIVE_SMS.get(cache_key)
+                if cached is not None:
+                    return cached
+            try:
+                sms = int(
+                    device_utils.get_active_sm_count(torch.device("cuda", ordinal))
+                )
+            except (AssertionError, RuntimeError, TypeError, ValueError):
+                sms = 0
+            if sms > 0:
+                if use_cache:
+                    if len(_DEVICE_ACTIVE_SMS) >= _DEVICE_ACTIVE_SMS_MAX_ENTRIES:
+                        _DEVICE_ACTIVE_SMS.clear()
+                    _DEVICE_ACTIVE_SMS[cache_key] = sms
+                return sms
+
+    try:
+        props = get_props(ordinal)
+        sms = int(getattr(props, "multi_processor_count", 0) or 0)
+    except (AssertionError, RuntimeError, TypeError, ValueError):
+        return None
+    if sms <= 0:
+        return None
+    if device_utils is not None:
+        limit = device_utils.active_sm_count_limit(ordinal)
+        if limit is not None and limit > 0:
+            sms = min(sms, int(limit))
+    return sms
+
+
+def _fused_l2_chunk_tokens(
+    hidden_size: int,
+    *,
+    device: torch.device | int | str | None = None,
+    l2_cache_bytes: int | None = None,
+    align: int = _FUSED_L2_DEFAULT_ALIGN,
+    tokens: int | None = None,
+    k_splits: int | None = None,
+    tile_m: int = _FUSED_L2_DEFAULT_ALIGN,
+    active_sms: int | None = None,
+) -> int:
+    """Token chunk size keeping per-chunk ``residual_out`` L2-resident between
+    ``_FusedPartial`` and ``_FusedFinalize``.
+
+    Preserves the 46 MiB legacy target (1408 tokens at ``hidden_size=4096``)
+    when hardware L2 capacity is at least 96 MiB or unavailable. Below 96 MiB
+    L2, skips chunking when the full ``residual_out`` fits in L2, scales the
+    base target proportionally (``46 / 128`` of L2), and floors the chunk to at
+    least one full SM wave of ``_FusedPartial`` CTAs (``ceil(active_sms / k_splits) * tile_m``,
+    capped at the legacy chunk size) so low-``k_splits`` configs do not starve
+    active SMs.
+    """
+    for name, value in (
+        ("hidden_size", hidden_size),
+        ("align", align),
+        ("tile_m", tile_m),
+    ):
+        if isinstance(value, bool) or int(value) <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    for name, value in (("k_splits", k_splits), ("active_sms", active_sms)):
+        if value is not None and (isinstance(value, bool) or int(value) <= 0):
+            raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    if l2_cache_bytes is not None and isinstance(l2_cache_bytes, bool):
+        raise ValueError(
+            f"l2_cache_bytes must be an integer or None, got {l2_cache_bytes!r}"
+        )
+    if tokens is not None and (isinstance(tokens, bool) or int(tokens) < 0):
+        raise ValueError(f"tokens must be a non-negative integer, got {tokens!r}")
+
+    hidden_size = int(hidden_size)
+    align = int(align)
+    tile_m = int(tile_m)
+    bytes_per_token = MHC_MULT * hidden_size * 2
+
     if hidden_size == 4096:
-        return 1408
-    raw = (46 * 1024 * 1024) // (MHC_MULT * hidden_size * 2)
-    return max(64, (raw // 64) * 64)
+        legacy_tokens = max(align, (1408 // align) * align)
+    else:
+        legacy_raw = _FUSED_L2_LEGACY_BUDGET_BYTES // bytes_per_token
+        legacy_tokens = max(align, (legacy_raw // align) * align)
+
+    resolved_l2 = (
+        int(l2_cache_bytes)
+        if l2_cache_bytes is not None
+        else _resolve_device_l2_cache_bytes(device)
+    )
+    if (
+        resolved_l2 is None
+        or resolved_l2 <= 0
+        or resolved_l2 >= _FUSED_L2_LEGACY_MIN_BYTES
+    ):
+        return legacy_tokens
+
+    if tokens is not None and int(tokens) > 0:
+        if int(tokens) * bytes_per_token <= resolved_l2:
+            return min(int(tokens), legacy_tokens)
+
+    budget_bytes = (
+        _FUSED_L2_LEGACY_BUDGET_BYTES * resolved_l2
+    ) // _FUSED_L2_REFERENCE_BYTES
+    raw = budget_bytes // bytes_per_token
+    chunk = max(align, (raw // align) * align)
+
+    if k_splits is not None:
+        resolved_sms = (
+            int(active_sms)
+            if active_sms is not None
+            else _resolve_device_active_sms(device)
+        )
+        if resolved_sms is not None and resolved_sms > 0:
+            k_splits_i = int(k_splits)
+            wave_tiles = (resolved_sms + k_splits_i - 1) // k_splits_i
+            wave_tokens = wave_tiles * tile_m
+            wave_tokens = max(align, ((wave_tokens + align - 1) // align) * align)
+            chunk = min(legacy_tokens, max(chunk, wave_tokens))
+
+    return chunk
 
 
 def is_same_row_inplace(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -1259,7 +1494,13 @@ def _b12x_mhc_pre_impl(
         and sinkhorn_iters == 20
     ):
         chunk_m = (
-            _fused_l2_chunk_tokens(hidden_size)
+            _fused_l2_chunk_tokens(
+                hidden_size,
+                device=residual.device,
+                tokens=tokens,
+                k_splits=int(_state.config.projection_k_splits),
+                tile_m=int(_state.config.projection_tile_m),
+            )
             if _state.config.backend == "tf32_fused"
             and not _has_cross_chunk_overlap(
                 (residual_out, y_out, post_out, comb_out),
@@ -1700,7 +1941,13 @@ def _b12x_mhc_post_pre_impl(
         and sinkhorn_iters == 20
     ):
         chunk_m = (
-            _fused_l2_chunk_tokens(hidden_size)
+            _fused_l2_chunk_tokens(
+                hidden_size,
+                device=residual.device,
+                tokens=tokens,
+                k_splits=int(_state.config.projection_k_splits),
+                tile_m=int(_state.config.projection_tile_m),
+            )
             if _state.config.backend == "tf32_fused"
             and not _has_cross_chunk_overlap(
                 (residual_out, y_out, post_out, comb_out),

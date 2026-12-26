@@ -509,6 +509,24 @@ class SourceDependencyTests(unittest.TestCase):
         self.assertTrue(expected_symbols, "expected scratch symbols to be non-empty")
         self.assertEqual(reexported, expected_symbols)
 
+    def test_pcie_oneshot_cute_keeps_narrow_compile_closure(self):
+        b12x_root = SOURCE.parents[1]
+        resolver = dependencies.SourceDependencies(b12x_root)
+        oneshot_cute_closure = dict(
+            resolver.closure(
+                "b12x.comm.pcie._oneshot_cute",
+                b12x_root / "comm" / "pcie" / "_oneshot_cute.py",
+            )
+        )
+        self.assertIn("b12x.comm.pcie._oneshot_transports", oneshot_cute_closure)
+        self.assertNotIn("b12x.comm.pcie._collective_tuning", oneshot_cute_closure)
+        self.assertFalse(
+            any(
+                mod == "b12x.preparation" or mod.startswith("b12x.preparation.")
+                for mod in oneshot_cute_closure
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

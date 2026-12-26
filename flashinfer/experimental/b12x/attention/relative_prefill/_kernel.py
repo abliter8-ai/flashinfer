@@ -30,11 +30,14 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Uint32, const_expr
-from cutlass.cutlass_dsl import BaseDSL, Int64
+from cutlass import Boolean, Float32, Int32, Uint32, Uint64, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import BaseDSL, Int64, T, dsl_user_op
 from cutlass.cute.nvgpu import cpasync
 
 from b12x._lib.intrinsics.memory import (
+    create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     get_ptr_as_int64,
     ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
@@ -77,6 +80,30 @@ LN_2 = 0.6931471805599453
 @cute.jit
 def _sigmoid_f32(x: Float32) -> Float32:
     return Float32(1.0) / (Float32(1.0) + _exp2_approx_ftz_f32(-x * Float32(LOG2_E)))
+
+
+@dsl_user_op
+def _selp_l2_policy(
+    pred: Boolean, if_true: Uint64, if_false: Uint64, *, loc=None, ip=None
+) -> Uint64:
+    """Select between two L2 cache-policy descriptors without branching."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                Int32(pred).ir_value(loc=loc, ip=ip),
+                Uint64(if_true).ir_value(loc=loc, ip=ip),
+                Uint64(if_false).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred p; setp.ne.s32 p, $1, 0; selp.u64 $0, $2, $3, p; }",
+            "=l,r,l,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 def _make_4d_kv_tma_source(t: cute.Tensor):
@@ -641,7 +668,37 @@ def _tail_scale_bias_mask_softmax(
 
 def _use_ragged_grid() -> bool:
     arch = BaseDSL._get_dsl().get_arch_enum()
-    return (arch.major, arch.minor) == (12, 0)
+    return (arch.major, arch.minor) in ((12, 0), (12, 1))
+
+
+def _use_localized_ragged_grid() -> bool:
+    arch = BaseDSL._get_dsl().get_arch_enum()
+    return (arch.major, arch.minor) == (12, 1)
+
+
+@cute.jit
+def _merge_path_slot(
+    cu: cute.Tensor,
+    num_reqs: Int32,
+    num_cuts: Int32,
+    slot: Int32,
+    q_tile_tokens: Int32,
+) -> Int32:
+    # Merge sorted request starts cu[0..num_reqs-1] with interior tile cuts
+    # (1..num_cuts) * q_tile_tokens so all Q tiles of a request stay adjacent.
+    lo = slot - num_cuts
+    if lo < Int32(0):
+        lo = Int32(0)
+    hi = slot
+    if hi > num_reqs:
+        hi = num_reqs
+    while lo < hi:
+        mid = lo + (hi - lo) // Int32(2)
+        if cu[mid] <= (slot - mid) * q_tile_tokens:
+            lo = mid + Int32(1)
+        else:
+            hi = mid
+    return lo
 
 
 @cute.jit
@@ -799,6 +856,39 @@ class RelativePrefillKernel:
         min_blocks = (
             2 if (self.num_warps <= 4 and self.shared_storage_bytes <= 49152) else 1
         )
+        if const_expr(_use_localized_ragged_grid()):
+            if const_expr(self.split_kv):
+                # Schedule head fastest, then split, then request-localized
+                # slot so sibling heads and splits share Q/KV in L2.
+                launch_grid = (
+                    num_q_tiles * grid_z * head_grid,
+                    Int32(1),
+                    Int32(1),
+                )
+            elif const_expr(isinstance(mLengths.shape[0], int)):
+                if const_expr(mLengths.shape[0] > 1):
+                    launch_grid = (
+                        num_q_tiles * head_grid,
+                        Int32(1),
+                        grid_z,
+                    )
+                else:
+                    launch_grid = (num_q_tiles, head_grid, grid_z)
+            else:
+                # For batched non-split prefill, schedule head fastest then
+                # request-localized slot so sibling GQA heads and multi-tile
+                # requests share KV pages in L2. For single-request non-split
+                # prefill, keep Q tiles contiguous per head for L2 KV reuse.
+                batched = num_reqs > Int32(1)
+                launch_grid = (
+                    Int32(
+                        cutlass.select_(batched, num_q_tiles * head_grid, num_q_tiles)
+                    ),
+                    Int32(cutlass.select_(batched, Int32(1), head_grid)),
+                    grid_z,
+                )
+        else:
+            launch_grid = (num_q_tiles, head_grid, grid_z)
         self.kernel(
             mQ,
             tma_tensor_K,
@@ -818,7 +908,7 @@ class RelativePrefillKernel:
             num_q_tiles,
             num_splits,
         ).launch(
-            grid=(num_q_tiles, head_grid, grid_z),
+            grid=launch_grid,
             block=[32, self.num_warps, 1],
             min_blocks_per_mp=min_blocks,
             stream=stream,
@@ -851,10 +941,29 @@ class RelativePrefillKernel:
         S = self.num_stages
         NCW = self.ncw
         lane, warp, _ = cute.arch.thread_idx()
-        bx, by, bz = cute.arch.block_idx()
-        tidx = lane + warp * Int32(32)
-
+        raw_bx, raw_by, raw_bz = cute.arch.block_idx()
         num_reqs = mLengths.shape[0]
+        if const_expr(_use_localized_ragged_grid()):
+            head_grid = (
+                Int32(self.num_kv_heads)
+                if const_expr(self.grouped)
+                else Int32(self.num_q_heads)
+            )
+            if const_expr(self.split_kv):
+                by = raw_bx % head_grid
+                slot_split = raw_bx // head_grid
+                bz = slot_split % num_splits
+                bx = slot_split // num_splits
+            else:
+                bx = raw_bx
+                by = raw_by
+                bz = raw_bz
+                if num_reqs > Int32(1):
+                    by = raw_bx % head_grid
+                    bx = raw_bx // head_grid
+        else:
+            bx, by, bz = raw_bx, raw_by, raw_bz
+        tidx = lane + warp * Int32(32)
         kv_head_idx = by if const_expr(self.grouped) else (by // Int32(self.group_size))
 
         # Zero padding before the owning block can exit on an unused cut.
@@ -902,21 +1011,52 @@ class RelativePrefillKernel:
             request_idx = Int32(0)
             q_tile_idx = slot
             if num_reqs > Int32(1):
-                request_idx = slot
-                q_tile_idx = Int32(0)
-                if slot >= num_reqs:
-                    # Local tile i > 0 at start + i*M owns the global cut
-                    # (floor(start/M) + i)*M. It lies strictly inside this
-                    # request. Never shift the actual Q tile to the cut.
-                    cut = slot - num_reqs + Int32(1)
-                    request_idx = _request_for_row(
-                        mCuSeqlensQ, num_reqs, cut * Int32(self.q_tile_tokens)
+                if const_expr(_use_localized_ragged_grid()):
+                    num_cuts = num_q_tiles - num_reqs
+                    req_pos = _merge_path_slot(
+                        mCuSeqlensQ,
+                        num_reqs,
+                        num_cuts,
+                        slot,
+                        Int32(self.q_tile_tokens),
                     )
-                    q_tile_idx = cut - mCuSeqlensQ[request_idx] // Int32(
-                        self.q_tile_tokens
-                    )
-                    if q_tile_idx <= Int32(0):
-                        _exit_thread()  # Aligned start already has a first tile.
+                    cut_pos = slot - req_pos
+                    is_first = req_pos < num_reqs
+                    if is_first:
+                        if cut_pos < num_cuts:
+                            is_first = mCuSeqlensQ[req_pos] <= (
+                                cut_pos + Int32(1)
+                            ) * Int32(self.q_tile_tokens)
+                    if is_first:
+                        request_idx = req_pos
+                        q_tile_idx = Int32(0)
+                    else:
+                        # Local tile i > 0 at start + i*M owns the global cut
+                        # (floor(start/M) + i)*M. req_pos - 1 is the upper
+                        # bound on request starts <= that cut.
+                        request_idx = req_pos - Int32(1)
+                        cut = cut_pos + Int32(1)
+                        q_tile_idx = cut - mCuSeqlensQ[request_idx] // Int32(
+                            self.q_tile_tokens
+                        )
+                        if q_tile_idx <= Int32(0):
+                            _exit_thread()  # Aligned start already has a first tile.
+                else:
+                    request_idx = slot
+                    q_tile_idx = Int32(0)
+                    if slot >= num_reqs:
+                        # Local tile i > 0 at start + i*M owns the global cut
+                        # (floor(start/M) + i)*M. It lies strictly inside this
+                        # request. Never shift the actual Q tile to the cut.
+                        cut = slot - num_reqs + Int32(1)
+                        request_idx = _request_for_row(
+                            mCuSeqlensQ, num_reqs, cut * Int32(self.q_tile_tokens)
+                        )
+                        q_tile_idx = cut - mCuSeqlensQ[request_idx] // Int32(
+                            self.q_tile_tokens
+                        )
+                        if q_tile_idx <= Int32(0):
+                            _exit_thread()  # Aligned start already has a first tile.
         else:
             request_idx = bz // num_splits
             split_idx = bz - request_idx * num_splits
@@ -1048,6 +1188,14 @@ class RelativePrefillKernel:
         stages_per_page = Int32(self.page_size // STAGE)
         pt_base = my_tile_lo // stages_per_page
         pid_lane = Int32(0)
+        allow_stream_kv = const_expr(self.grouped or self.group_size == 1)
+        kv_l2_policy = Int64(0)
+        if const_expr(allow_stream_kv):
+            kv_l2_policy = _selp_l2_policy(
+                qo_len <= Int32(self.q_tile_tokens),
+                create_l2_evict_first_policy(),
+                create_l2_evict_normal_policy(),
+            ).to(Int64)
 
         # Pre-issue the first min(S, ntiles) TMA stages from warp 0 before Q loading
         # so initial global->shared KV transfers overlap with Q register loads.
@@ -1076,18 +1224,34 @@ class RelativePrefillKernel:
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         full_V + tp, self.kv_plane_stage_bytes
                     )
-                cute.copy(
-                    tma_atom_K,
-                    gK_part[None, tile_in_block, block_id],
-                    sK_part[None, tp],
-                    tma_bar_ptr=full_K + tp,
-                )
-                cute.copy(
-                    tma_atom_V,
-                    gV_part[None, tile_in_block, block_id],
-                    sV_part[None, tp],
-                    tma_bar_ptr=full_V + tp,
-                )
+                if const_expr(allow_stream_kv):
+                    cute.copy(
+                        tma_atom_K,
+                        gK_part[None, tile_in_block, block_id],
+                        sK_part[None, tp],
+                        tma_bar_ptr=full_K + tp,
+                        cache_policy=kv_l2_policy,
+                    )
+                    cute.copy(
+                        tma_atom_V,
+                        gV_part[None, tile_in_block, block_id],
+                        sV_part[None, tp],
+                        tma_bar_ptr=full_V + tp,
+                        cache_policy=kv_l2_policy,
+                    )
+                else:
+                    cute.copy(
+                        tma_atom_K,
+                        gK_part[None, tile_in_block, block_id],
+                        sK_part[None, tp],
+                        tma_bar_ptr=full_K + tp,
+                    )
+                    cute.copy(
+                        tma_atom_V,
+                        gV_part[None, tile_in_block, block_id],
+                        sV_part[None, tp],
+                        tma_bar_ptr=full_V + tp,
+                    )
                 tp += Int32(1)
 
         head_local = (
@@ -1256,18 +1420,34 @@ class RelativePrefillKernel:
                             cute.arch.mbarrier_arrive_and_expect_tx(
                                 full_V + buf, self.kv_plane_stage_bytes
                             )
-                        cute.copy(
-                            tma_atom_K,
-                            gK_part[None, tile_in_block, block_id],
-                            sK_part[None, buf],
-                            tma_bar_ptr=full_K + buf,
-                        )
-                        cute.copy(
-                            tma_atom_V,
-                            gV_part[None, tile_in_block, block_id],
-                            sV_part[None, buf],
-                            tma_bar_ptr=full_V + buf,
-                        )
+                        if const_expr(allow_stream_kv):
+                            cute.copy(
+                                tma_atom_K,
+                                gK_part[None, tile_in_block, block_id],
+                                sK_part[None, buf],
+                                tma_bar_ptr=full_K + buf,
+                                cache_policy=kv_l2_policy,
+                            )
+                            cute.copy(
+                                tma_atom_V,
+                                gV_part[None, tile_in_block, block_id],
+                                sV_part[None, buf],
+                                tma_bar_ptr=full_V + buf,
+                                cache_policy=kv_l2_policy,
+                            )
+                        else:
+                            cute.copy(
+                                tma_atom_K,
+                                gK_part[None, tile_in_block, block_id],
+                                sK_part[None, buf],
+                                tma_bar_ptr=full_K + buf,
+                            )
+                            cute.copy(
+                                tma_atom_V,
+                                gV_part[None, tile_in_block, block_id],
+                                sV_part[None, buf],
+                                tma_bar_ptr=full_V + buf,
+                            )
                 t += Int32(1)
 
         # ---- Region 1: Biased / causal / windowed tail (bias pointers live only here) ----
@@ -1493,18 +1673,34 @@ class RelativePrefillKernel:
                         cute.arch.mbarrier_arrive_and_expect_tx(
                             full_V + buf, self.kv_plane_stage_bytes
                         )
-                    cute.copy(
-                        tma_atom_K,
-                        gK_part[None, tile_in_block, block_id],
-                        sK_part[None, buf],
-                        tma_bar_ptr=full_K + buf,
-                    )
-                    cute.copy(
-                        tma_atom_V,
-                        gV_part[None, tile_in_block, block_id],
-                        sV_part[None, buf],
-                        tma_bar_ptr=full_V + buf,
-                    )
+                    if const_expr(allow_stream_kv):
+                        cute.copy(
+                            tma_atom_K,
+                            gK_part[None, tile_in_block, block_id],
+                            sK_part[None, buf],
+                            tma_bar_ptr=full_K + buf,
+                            cache_policy=kv_l2_policy,
+                        )
+                        cute.copy(
+                            tma_atom_V,
+                            gV_part[None, tile_in_block, block_id],
+                            sV_part[None, buf],
+                            tma_bar_ptr=full_V + buf,
+                            cache_policy=kv_l2_policy,
+                        )
+                    else:
+                        cute.copy(
+                            tma_atom_K,
+                            gK_part[None, tile_in_block, block_id],
+                            sK_part[None, buf],
+                            tma_bar_ptr=full_K + buf,
+                        )
+                        cute.copy(
+                            tma_atom_V,
+                            gV_part[None, tile_in_block, block_id],
+                            sV_part[None, buf],
+                            tma_bar_ptr=full_V + buf,
+                        )
             t += Int32(1)
 
         # ---- Epilogue: split partials or fused gate+sink BF16 output ----

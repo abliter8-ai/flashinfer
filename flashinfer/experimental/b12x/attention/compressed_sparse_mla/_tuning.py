@@ -154,11 +154,11 @@ class SparseMlaConfig:
         )
 
 
-def _sm121_decode_single_pass_supported(
+def _decode_single_pass_supported(
     query: SparseMlaQuery, device: DeviceIdentity | None
 ) -> bool:
     from b12x.attention._shared.mla.compressed_api import (
-        _supports_sm121_single_pass_decode,
+        _supports_single_pass_decode,
     )
 
     if (
@@ -172,7 +172,7 @@ def _sm121_decode_single_pass_supported(
         )
     ):
         return False
-    return _supports_sm121_single_pass_decode(
+    return _supports_single_pass_decode(
         rows=query.query_rows,
         heads=query.num_q_heads,
         swa_width=query.swa_width,
@@ -518,7 +518,7 @@ def _validate_config(
         raise ValueError("compressed MLA split capacity exceeds the production limit")
     if config.split_chunk_size <= 0:
         raise ValueError("compressed MLA split chunk size must be positive")
-    if not _sm121_decode_single_pass_supported(
+    if not _decode_single_pass_supported(
         query, device
     ) and config.single_pass != _single_pass(query, device):
         raise ValueError("compressed MLA config path does not match the declared query")
@@ -576,7 +576,7 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
     default = _default_config(query, device)
     single_pass_values = (
         (False, True)
-        if _sm121_decode_single_pass_supported(query, device)
+        if _decode_single_pass_supported(query, device)
         else (default.single_pass,)
     )
     if query.cache_format == "deepseek_v4":
@@ -689,7 +689,7 @@ TUNING = TuningContract(
         Knob(name="v41_heads_per_block", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="swa32_pipe", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=9,
+    candidate_contract_version=10,
     parameters=_parameters,
     materialize=_materialize,
     equivalence_key=lambda query, _device, config: (

@@ -32,7 +32,8 @@ from b12x._lib.compiler import (
 from b12x._lib.intrinsics.math import fmax_f32, fmin_f32
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_pred,
-    cp_async4_shared_global_pred_l2_256b,
+    cp_async4_shared_global_l2hint,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
@@ -660,6 +661,36 @@ def _admit_quad_4(
                 ) | Uint64(f32_to_raw_bits(s3))
 
 
+@dsl_user_op
+def _cp_async4_shared_global_l2_256b_l2hint(
+    smem_addr: Int32,
+    gmem_addr: Int64,
+    cache_policy: Uint64,
+    *,
+    loc=None,
+    ip=None,
+):
+    """16-byte ``cp.async.cg.shared.global.L2::256B.L2::cache_hint`` copy."""
+    # Masking smem_addr to 20 bits (1 MiB > SM120 SMEM) prevents ptxas 13.x on
+    # sm_120a from folding a uniform dynamic-SMEM base (UR) into LDGSTS alongside
+    # the L2 cache-policy descriptor, which otherwise mis-encodes desc[UR1] (err 715).
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+            Uint64(cache_policy).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .u32 sm; and.b32 sm, $0, 0x000fffff; cp.async.cg.shared.global.L2::256B.L2::cache_hint [sm], [$1], 16, $2; }",
+        "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _issue_4page_step_range(
     stage_idx: Int32,
@@ -683,6 +714,7 @@ def _issue_4page_step_range(
     ks_cp_dst_off: Int32,
     ks_cp_src_off: Int64,
     s_ctrl: cute.Tensor,
+    k_l2_policy: Uint64,
 ):
     p_my = p_base - cp_page_slot
     pid_my = (
@@ -693,34 +725,34 @@ def _issue_4page_step_range(
         s_ctrl[Int32(6) + stage_idx * Int32(4) + cp_page_slot] = v_my
     if v_my != Int32(0):
         poff = Int64(pid_my) * k_cache_row_stride + k_cp_src_off0
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off0,
             get_ptr_as_int64(index_k_cache, poff),
-            Int32(1),
+            k_l2_policy,
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off1,
             get_ptr_as_int64(index_k_cache, poff + Int64(16 * _INDEX_HEAD_DIM)),
-            Int32(1),
+            k_l2_policy,
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off2,
             get_ptr_as_int64(index_k_cache, poff + Int64(32 * _INDEX_HEAD_DIM)),
-            Int32(1),
+            k_l2_policy,
         )
-        cp_async4_shared_global_pred_l2_256b(
+        _cp_async4_shared_global_l2_256b_l2hint(
             s_k_stage_base + k_cp_dst_off3,
             get_ptr_as_int64(index_k_cache, poff + Int64(48 * _INDEX_HEAD_DIM)),
-            Int32(1),
+            k_l2_policy,
         )
         if ks_cp_active:
-            cp_async4_shared_global_pred(
+            cp_async4_shared_global_l2hint(
                 s_ks_stage_base + ks_cp_dst_off,
                 get_ptr_as_int64(
                     index_k_cache,
                     Int64(pid_my) * k_cache_row_stride + ks_cp_src_off,
                 ),
-                Int32(1),
+                k_l2_policy,
             )
     cute.arch.cp_async_commit_group()
 
@@ -1334,6 +1366,9 @@ class _FP8GroupedScoreKernel:
                             s_w[q_hi_local * Int32(num_heads) + Int32(h)]
                         )
 
+                # Stream K-index pages and scales evict-first so long-context
+                # indexer scans do not displace resident weights from L2.
+                k_l2_policy = create_l2_evict_first_policy()
                 _issue_4page_step_range(
                     Int32(0),
                     p_end - Int32(1),
@@ -1356,6 +1391,7 @@ class _FP8GroupedScoreKernel:
                     ks_cp_dst_off,
                     ks_cp_src_off,
                     s_ctrl,
+                    k_l2_policy,
                 )
 
                 step = Int32(0)
@@ -1390,6 +1426,7 @@ class _FP8GroupedScoreKernel:
                             ks_cp_dst_off,
                             ks_cp_src_off,
                             s_ctrl,
+                            k_l2_policy,
                         )
                         cute.arch.cp_async_wait_group(1)
                     else:
@@ -1629,6 +1666,7 @@ class _FP8GroupedScoreKernel:
                                 ks_cp_dst_off,
                                 ks_cp_src_off,
                                 s_ctrl,
+                                k_l2_policy,
                             )
                     step += Int32(1)
 
@@ -2601,7 +2639,7 @@ def run_fp8_grouped_decode(
     )
     score_spec = KernelCompileSpec.from_key(
         "attention.dsa_indexer.fp8_grouped_score",
-        3,
+        4,
         (
             num_heads,
             topk,

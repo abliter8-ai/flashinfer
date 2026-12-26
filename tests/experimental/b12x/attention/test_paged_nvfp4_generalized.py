@@ -189,7 +189,7 @@ def _reference_attention(
 
 
 def _prepare(decl, device: torch.device):
-    with PreparationSession(device=device) as session:
+    with PreparationSession(device=device, autotune=False) as session:
         session.prepare(
             (
                 decl.request(

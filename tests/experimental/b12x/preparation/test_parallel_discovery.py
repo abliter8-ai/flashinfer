@@ -398,6 +398,7 @@ def test_real_mhc_discovery_matches_serial_without_cuda_or_compilation():
         initialize_worker()
         device = detect_device("cuda:0")
         jobs = []
+        expected_operand_keys = set()
         for operation in ("pre", "post_pre"):
             with autotune_effort("audit"):
                 plan = mhc.plan(mhc.Caps(device="cuda:0", max_tokens=3584, hidden_size=5120),
@@ -407,6 +408,14 @@ def test_real_mhc_discovery_matches_serial_without_cuda_or_compilation():
             choices = list(plan.contract.choices(plan.query, device.identity))
             selected = choices[:5] + choices[::max(1, len(choices) // 48)]
             for _, config in selected:
+                expected_operand_keys.add(
+                    (
+                        operation,
+                        config.projection_k_splits
+                        if config.backend == "tf32_fused"
+                        else 0,
+                    )
+                )
                 jobs.extend(plan._compile_jobs(config, device))
         expected = []
         # Each fresh scope constructs its own FakeTensorMode and operands.
@@ -421,24 +430,16 @@ def test_real_mhc_discovery_matches_serial_without_cuda_or_compilation():
         with scope.activate():
             shared = [describe_compilation(job) for job in jobs]
             operands = scope._caches[_preparation._fake_operands]
-            assert operands._misses == 12
+            expected_shapes = sorted(
+                (3584, splits, 26) if splits else (3584, 80, 25)
+                for _, splits in expected_operand_keys
+            )
+            assert operands._misses == len(expected_operand_keys)
+            assert operands._misses < len(jobs)
             assert sorted(
                 tuple(value.tensors["partials"].shape)
                 for value in operands._values.values()
-            ) == [
-                (3584, 8, 26),
-                (3584, 8, 26),
-                (3584, 10, 26),
-                (3584, 10, 26),
-                (3584, 15, 26),
-                (3584, 15, 26),
-                (3584, 16, 26),
-                (3584, 16, 26),
-                (3584, 20, 26),
-                (3584, 20, 26),
-                (3584, 80, 25),
-                (3584, 80, 25),
-            ]
+            ) == expected_shapes
             evict_unretained(p for description in shared for p in description.programs)
         assert shared == expected
         scope.clear()

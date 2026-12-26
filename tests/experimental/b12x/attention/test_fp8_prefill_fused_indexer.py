@@ -11,6 +11,7 @@ from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.attention import dsa_indexer
 from b12x.attention.dsa_indexer.fp8_prefill_fused import (
     MultiQueryFusedFP8Kernel,
+    fp8_prefill_fused_q_tile,
     fp8_prefill_fused_scratch_shapes,
     resolve_fp8_prefill_fused_auto,
     run_fp8_prefill_fused,
@@ -22,6 +23,7 @@ from b12x.attention.dsa_indexer.scratch import (
     plan_indexer_paged_scratch,
 )
 from b12x.preparation import PreparedCall
+from b12x.testing.reference.helpers import require_b12x
 
 
 def _make_fp8_case(
@@ -253,12 +255,32 @@ def test_scratch_plan_explicit_prefill_fused_reduces_workspace_and_validates() -
                     **bad_caps,
                 )
             )
-    with pytest.raises(ValueError, match="q_tile must be 16"):
+    with pytest.raises(ValueError, match="q_tile must be in"):
         MultiQueryFusedFP8Kernel(
             num_heads=4,
             topk=512,
+            q_tile=24,
+            carry_cap=1536,
+            output_physical_slots=False,
+            write_scores=False,
+            weights_bf16=False,
+        )
+    with pytest.raises(ValueError, match="exceeds shared memory budget"):
+        MultiQueryFusedFP8Kernel(
+            num_heads=8,
+            topk=512,
             q_tile=32,
             carry_cap=1536,
+            output_physical_slots=False,
+            write_scores=False,
+            weights_bf16=False,
+        )
+    with pytest.raises(ValueError, match="exceeds in-stage radix capacity"):
+        MultiQueryFusedFP8Kernel(
+            num_heads=4,
+            topk=2048,
+            q_tile=16,
+            carry_cap=4608,
             output_physical_slots=False,
             write_scores=False,
             weights_bf16=False,
@@ -1174,3 +1196,893 @@ def test_fp8_prefill_fused_large_cache_over_2gib_parity() -> None:
     finally:
         del k_cache
         torch.cuda.empty_cache()
+
+
+def test_fp8_prefill_fused_q_tile_wave_and_l2_selection_cpu() -> None:
+    # Default call without device/SM geometry keeps q_tile=16.
+    assert fp8_prefill_fused_q_tile(4) == 16
+    assert fp8_prefill_fused_q_tile(14) == 16
+
+    l2_96mib = 96 * 1024 * 1024
+    l2_192mib = 192 * 1024 * 1024
+    l2_24mib = 24 * 1024 * 1024
+
+    # 110-SM and 102-SM (Green Context) 96 MiB L2 (72 MiB carry budget):
+    # q=256..1024 fit in 1 wave at q_tile=16; q=2048 promotes to q_tile=32 (1 wave, 64 MiB <= 72 MiB);
+    # q=4096 stays at q_tile=16 for topk=2048 (55 MiB <= 72 MiB; q_tile=48 would be 132 MiB > 72 MiB),
+    # while topk=1024 (carry_cap=2048) promotes q=4096 to q_tile=48 (64.5 MiB <= 72 MiB).
+    for sms in (102, 110):
+        for rows in (256, 512, 1024):
+            assert (
+                fp8_prefill_fused_q_tile(
+                    4, max_q_rows=rows, num_sms=sms, topk=2048, l2_cache_bytes=l2_96mib
+                )
+                == 16
+            )
+        assert (
+            fp8_prefill_fused_q_tile(
+                4, max_q_rows=2048, num_sms=sms, topk=2048, l2_cache_bytes=l2_96mib
+            )
+            == 32
+        )
+        assert (
+            fp8_prefill_fused_q_tile(
+                4, max_q_rows=4096, num_sms=sms, topk=2048, l2_cache_bytes=l2_96mib
+            )
+            == 16
+        )
+        assert (
+            fp8_prefill_fused_q_tile(
+                4, max_q_rows=4096, num_sms=sms, topk=1024, l2_cache_bytes=l2_96mib
+            )
+            == 48
+        )
+
+    # 170-SM / 188-SM: q=2048 fits in 1 wave at q_tile=16; q=4096 stays at q_tile=16 on 96 MiB L2
+    # (q_tile=32 would be 128 MiB > 72 MiB) and promotes to q_tile=32 when L2 fits (192 MiB -> 144 MiB).
+    for sms in (170, 188):
+        assert (
+            fp8_prefill_fused_q_tile(
+                4, max_q_rows=2048, num_sms=sms, topk=2048, l2_cache_bytes=l2_96mib
+            )
+            == 16
+        )
+        assert (
+            fp8_prefill_fused_q_tile(
+                4, max_q_rows=4096, num_sms=sms, topk=2048, l2_cache_bytes=l2_96mib
+            )
+            == 16
+        )
+        assert (
+            fp8_prefill_fused_q_tile(
+                4, max_q_rows=4096, num_sms=sms, topk=2048, l2_cache_bytes=l2_192mib
+            )
+            == 32
+        )
+
+    # 48-SM 24 MiB L2 (GB10): keeps q_tile=16 at q=2048/4096 for topk=2048 so carry stays L2-bounded.
+    assert (
+        fp8_prefill_fused_q_tile(
+            4, max_q_rows=2048, num_sms=48, topk=2048, l2_cache_bytes=l2_24mib
+        )
+        == 16
+    )
+    assert (
+        fp8_prefill_fused_q_tile(
+            4, max_q_rows=4096, num_sms=48, topk=2048, l2_cache_bytes=l2_24mib
+        )
+        == 16
+    )
+    # 8-head SMEM budget caps q_tile at 16 (32 * 8 * 128 > 28672).
+    assert (
+        fp8_prefill_fused_q_tile(
+            8, max_q_rows=4096, num_sms=110, topk=2048, l2_cache_bytes=l2_96mib
+        )
+        == 16
+    )
+
+
+def _probe_offline_worker_l2(
+    queue,
+    compute_capability: tuple[int, int],
+    sm_count: int,
+    l2_cache_size: int,
+    max_q_rows: int,
+) -> None:
+    import multiprocessing
+
+    from b12x._lib import compile_pool
+    from b12x.attention.dsa_indexer.fp8_prefill_fused import (
+        _device_l2_cache_bytes,
+        fp8_prefill_fused_scratch_shapes,
+    )
+
+    activity = multiprocessing.get_context("spawn").Array("q", (0, 0))
+    compile_pool._initialize_worker(
+        0,
+        compute_capability,
+        "synthetic-uuid",
+        f"synthetic-sm{compute_capability[0]}{compute_capability[1]}",
+        sm_count,
+        101376,
+        102400,
+        activity,
+        (),
+        sm_count,
+        l2_cache_size,
+    )
+    queue.put(
+        (
+            _device_l2_cache_bytes("cuda:0"),
+            fp8_prefill_fused_scratch_shapes(
+                max_q_rows=max_q_rows,
+                num_heads=4,
+                topk=2048,
+                device="cuda:0",
+                available_sms=sm_count,
+            ),
+        )
+    )
+
+
+def test_fp8_prefill_fused_offline_compile_pool_l2_agreement_cpu(monkeypatch) -> None:
+    """Verify real L2_cache_size plumbing across DetectedDevice, CompilePool, and all SM120 L2 tiers."""
+    import multiprocessing
+    from types import SimpleNamespace
+
+    from b12x.attention.dsa_indexer.fp8_prefill_fused import (
+        _device_l2_cache_bytes,
+        fp8_prefill_fused_num_ctas,
+    )
+    from b12x.preparation import device as device_mod
+
+    def _props(major: int, minor: int, sms: int, l2_bytes: int):
+        return SimpleNamespace(
+            major=major,
+            minor=minor,
+            multi_processor_count=sms,
+            shared_memory_per_block=101376,
+            shared_memory_per_block_optin=101376,
+            shared_memory_per_multiprocessor=102400,
+            L2_cache_size=l2_bytes,
+            name=f"synthetic-sm{major}{minor}-{sms}sm-{l2_bytes >> 20}mib",
+            uuid=f"uuid-{major}{minor}-{sms}-{l2_bytes}",
+        )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    # Verify every SM120 / SM121 L2 tier respects <= 75% L2 carry residency and
+    # keeps fp8_prefill_fused_num_ctas in lockstep with fp8_prefill_fused_scratch_shapes.
+    sku_cases = [
+        # (cc, sms, l2_mib, max_q_rows, expected_ctas, expected_q_tile)
+        ((12, 0), 34, 32, 1536, 34, 16),  # PRO 2000 (32 MiB -> 24 MiB budget)
+        ((12, 0), 48, 48, 2048, 48, 16),  # RTX 5070 (48 MiB -> 36 MiB budget)
+        ((12, 0), 70, 48, 2048, 70, 16),  # RTX 5070 Ti (48 MiB -> 36 MiB budget)
+        ((12, 0), 84, 64, 2048, 84, 16),  # RTX 5080 / PRO 4000 (64 MiB -> 48 MiB)
+        ((12, 0), 110, 96, 2048, 64, 32),  # PRO 5000 (96 MiB -> 72 MiB; 64 MiB fits!)
+        ((12, 0), 110, 96, 4096, 110, 16),  # PRO 5000 q=4096 (55 MiB <= 72 MiB)
+        ((12, 0), 170, 96, 2048, 128, 16),  # RTX 5090 (1 wave at qt=16)
+        ((12, 0), 188, 128, 3072, 96, 32),  # PRO 6000 (128 MiB -> 96 MiB; 96 MiB fits!)
+        (
+            (12, 0),
+            188,
+            128,
+            4096,
+            188,
+            16,
+        ),  # PRO 6000 q=4096 (qt=32 is 128 MiB > 96 MiB)
+        ((12, 1), 48, 24, 2048, 48, 16),  # GB10 (24 MiB -> 18 MiB budget)
+    ]
+    for cc, sms, l2_mib, rows, exp_ctas, exp_qt in sku_cases:
+        l2_bytes = l2_mib << 20
+        props = _props(cc[0], cc[1], sms, l2_bytes)
+        monkeypatch.setattr(device_mod, "_DEVICE_CACHE", {})
+        monkeypatch.setattr(device_mod, "_DEVICE_UUID_CACHE", {})
+        monkeypatch.setattr(device_mod, "_DEVICE_SHARED_MEMORY_CACHE", {})
+        monkeypatch.setattr(
+            device_mod, "_DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE", {}
+        )
+        monkeypatch.setattr(device_mod, "_DEVICE_L2_CACHE_SIZE_CACHE", {})
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda _d=None, p=props: p
+        )
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda _d=None, c=cc: c
+        )
+
+        detected = device_mod.detect_device("cuda:0")
+        assert detected.l2_cache_size == l2_bytes
+        assert _device_l2_cache_bytes("cuda:0") == l2_bytes
+        ctas, qt, ccap = fp8_prefill_fused_scratch_shapes(
+            max_q_rows=rows, num_heads=4, topk=2048, device="cuda:0", available_sms=sms
+        )
+        assert (ctas, qt, ccap) == (exp_ctas, exp_qt, 4096)
+        assert (
+            fp8_prefill_fused_num_ctas(
+                max_q_rows=rows,
+                num_heads=4,
+                topk=2048,
+                device="cuda:0",
+                available_sms=sms,
+            )
+            == exp_ctas
+        )
+        if qt > 16:
+            assert ctas * qt * ccap * 8 <= (3 * l2_bytes) // 4
+
+    # Missing L2_cache_size falls back via b12x._lib.utils.l2 capability defaults
+    # identically on live detect_device/resolve_l2_cache_bytes and offline CompilePool
+    # workers, while non-CUDA ("cpu") returns None (q_tile=16).
+    no_l2_sm121_props = SimpleNamespace(
+        major=12,
+        minor=1,
+        multi_processor_count=48,
+        shared_memory_per_block=101376,
+        shared_memory_per_block_optin=101376,
+        shared_memory_per_multiprocessor=102400,
+        name="synthetic-sm121-no-l2",
+        uuid="uuid-mock-sm121-no-l2",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(device_mod, "_DEVICE_CACHE", {})
+        mp.setattr(device_mod, "_DEVICE_UUID_CACHE", {})
+        mp.setattr(device_mod, "_DEVICE_SHARED_MEMORY_CACHE", {})
+        mp.setattr(device_mod, "_DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE", {})
+        mp.setattr(
+            torch.cuda, "get_device_properties", lambda _d=None: no_l2_sm121_props
+        )
+        assert device_mod.detect_device("cuda:0").l2_cache_size is None
+        assert _device_l2_cache_bytes("cuda:0") == (24 << 20)
+        assert fp8_prefill_fused_scratch_shapes(
+            max_q_rows=2048, num_heads=4, topk=2048, device="cuda:0", available_sms=48
+        ) == (48, 16, 4096)
+
+    assert _device_l2_cache_bytes("cpu") is None
+    assert _device_l2_cache_bytes(None) is None
+
+    # End-to-end spawned CompilePool worker agreement on real L2_cache_size tiers.
+    ctx = multiprocessing.get_context("spawn")
+    for cc, sms, l2_mib, rows, exp_shape in (
+        ((12, 0), 84, 64, 2048, (84, 16, 4096)),
+        ((12, 0), 110, 96, 2048, (64, 32, 4096)),
+        ((12, 1), 48, 24, 2048, (48, 16, 4096)),
+    ):
+        queue = ctx.Queue()
+        proc = ctx.Process(
+            target=_probe_offline_worker_l2,
+            args=(queue, cc, sms, l2_mib << 20, rows),
+        )
+        proc.start()
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+        got_l2, got_shape = queue.get(timeout=5)
+        assert got_l2 == (l2_mib << 20)
+        assert got_shape == exp_shape
+
+
+@pytest.mark.parametrize("q_tile", [16, 32, 48])
+@pytest.mark.parametrize(
+    "case",
+    [
+        dict(name="ragged_multi_trim", m=101, h=4, ctx=8192, topk=512),
+        dict(name="all_equal_ties", m=53, h=4, ctx=4096, topk=512, all_equal=True),
+        dict(
+            name="signed_bf16_physical",
+            m=67,
+            h=4,
+            ctx=4096,
+            topk=512,
+            signed_weights=True,
+            w_dtype=torch.bfloat16,
+            physical=True,
+        ),
+        dict(
+            name="active_width_ctx_lt_topk",
+            m=50,
+            h=4,
+            ctx=2048,
+            topk=2048,
+            active_width=300,
+            causal_offset=0,
+        ),
+    ],
+    ids=lambda c: c["name"],
+)
+def test_fp8_prefill_fused_multi_q_tile_exact_reference_parity(
+    q_tile: int, case
+) -> None:
+    require_b12x()
+    m = case["m"]
+    h = case["h"]
+    ctx = case["ctx"]
+    topk = case["topk"]
+    w_dtype = case.get("w_dtype", torch.float32)
+    signed_weights = case.get("signed_weights", False)
+    all_equal = case.get("all_equal", False)
+    physical = case.get("physical", False)
+    active_width = case.get("active_width", None)
+    causal_offset = case.get("causal_offset", None)
+
+    q_fp8, weights, k_cache, page_table, seqlens = _make_fp8_case(
+        m=m,
+        h=h,
+        ctx=ctx,
+        w_dtype=w_dtype,
+        signed_weights=signed_weights,
+        all_equal=all_equal,
+        causal_offset=causal_offset,
+        seed=100 + q_tile,
+    )
+    device = q_fp8.device
+    out_idx = torch.full((m, topk), -999, device=device, dtype=torch.int32)
+    out_scores = torch.full((m, topk), float("nan"), device=device, dtype=torch.float32)
+    carry_shape = fp8_prefill_fused_scratch_shapes(
+        max_q_rows=m, num_heads=h, topk=topk, device=device, q_tile=q_tile
+    )
+    assert carry_shape[1] == q_tile
+    carry = torch.empty(carry_shape, device=device, dtype=torch.int64)
+    carry.view(torch.uint8).fill_(0xFF)
+    aw_t = (
+        torch.tensor([active_width], device=device, dtype=torch.int32)
+        if active_width is not None
+        else None
+    )
+    run_fp8_prefill_fused(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=k_cache,
+        real_page_table=page_table,
+        seqlens=seqlens,
+        carry_pairs=carry,
+        out_indices=out_idx,
+        out_scores=out_scores,
+        active_width=aw_t,
+        q_tile=q_tile,
+        output_physical_slots=physical,
+    )
+    torch.cuda.synchronize()
+
+    eff_ctx = min(ctx, active_width) if active_width is not None else ctx
+    eff_seqlens = seqlens.clamp(max=eff_ctx)
+    ref_logits = paged_decode_logits_reference(
+        q_fp8=q_fp8,
+        weights=weights.to(torch.float32),
+        index_k_cache=k_cache,
+        real_page_table=page_table[:1].contiguous(),
+        query_row_to_batch=torch.zeros(m, device=device, dtype=torch.int32),
+        seqlens_per_query=eff_seqlens,
+        page_size=64,
+    )
+    ref_k = min(topk, ref_logits.shape[1])
+    ref_vals, _ = torch.topk(ref_logits, k=ref_k, dim=1, largest=True, sorted=True)
+
+    phys_to_log: dict[int, int] = {}
+    if physical:
+        pt0 = page_table[0]
+        for p_i in range(pt0.shape[0]):
+            pid = int(pt0[p_i].item())
+            if pid >= 0:
+                for off in range(64):
+                    phys_to_log[pid * 64 + off] = p_i * 64 + off
+
+    for r in range(m):
+        n_valid = int((ref_vals[r] > -1e30).sum().item())
+        got_i = out_idx[r]
+        assert (got_i[n_valid:] == -1).all()
+        assert torch.isneginf(out_scores[r, n_valid:]).all()
+        got_valid_i = got_i[:n_valid]
+        assert (got_valid_i >= 0).all()
+        assert got_valid_i.unique().numel() == n_valid
+        if physical:
+            got_log = torch.tensor(
+                [phys_to_log[int(x.item())] for x in got_valid_i],
+                device=device,
+                dtype=torch.long,
+            )
+        else:
+            got_log = got_valid_i.long()
+        got_ref_scores = ref_logits[r, got_log]
+        assert (got_ref_scores > -1e30).all()
+        got_sorted, _ = torch.sort(got_ref_scores, descending=True)
+        exp_sorted = ref_vals[r, :n_valid]
+        if n_valid > 0:
+            assert (got_sorted - exp_sorted).abs().max().item() <= 1e-3
+            assert (out_scores[r, :n_valid] - got_ref_scores).abs().max().item() <= 1e-3
+
+
+@pytest.mark.parametrize("m", [2048, 4096])
+def test_fp8_prefill_fused_large_q_wave_shapes_match_packed(m: int) -> None:
+    device = require_b12x()
+    h, topk, page_size, ctx = 4, 2048, 64, 16384
+    num_pages = ctx // page_size
+    q_fp8, weights, k_cache, page_table, seqlens = _make_fp8_case(
+        m=m, h=h, ctx=ctx, page_size=page_size, seed=321 + m
+    )
+    out_packed = torch.empty(m, topk, device=device, dtype=torch.int32)
+    out_fused = torch.empty(m, topk, device=device, dtype=torch.int32)
+
+    packed_plan = plan_indexer_paged_scratch(
+        B12XIndexerPagedScratchCaps(
+            device=device,
+            max_q_rows=m,
+            max_page_table_width=num_pages,
+            topk=topk,
+            mode="prefill",
+            page_size=page_size,
+            num_q_heads=h,
+            route="packed_contiguous",
+            shared_page_table=True,
+        )
+    )
+    fused_plan = plan_indexer_paged_scratch(
+        B12XIndexerPagedScratchCaps(
+            device=device,
+            max_q_rows=m,
+            max_page_table_width=num_pages,
+            topk=topk,
+            mode="prefill",
+            page_size=page_size,
+            num_q_heads=h,
+            route="prefill_fused",
+            shared_page_table=True,
+        )
+    )
+    packed_buf = [
+        torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        for spec in packed_plan.scratch_specs()
+    ]
+    fused_buf = [
+        torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        for spec in fused_plan.scratch_specs()
+    ]
+    fused_buf[0].fill_(0xFF)
+    packed_binding = packed_plan.bind(
+        scratch=packed_buf,
+        real_page_table=page_table,
+        cache_seqlens_int32=seqlens,
+        expected_num_q_heads=h,
+        shared_page_table=True,
+    )
+    fused_binding = fused_plan.bind(
+        scratch=fused_buf,
+        real_page_table=page_table,
+        cache_seqlens_int32=seqlens,
+        expected_num_q_heads=h,
+        shared_page_table=True,
+    )
+    index_topk_fp8(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=k_cache,
+        binding=packed_binding,
+        out_indices=out_packed,
+    )
+    index_topk_fp8(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=k_cache,
+        binding=fused_binding,
+        out_indices=out_fused,
+    )
+    torch.cuda.synchronize()
+
+    for r in (0, 15, 16, 31, 32, 47, 48, m // 2, m - 17, m - 1):
+        s_packed = set(out_packed[r].tolist())
+        s_fused = set(out_fused[r].tolist())
+        assert len(s_fused) == topk
+        assert -1 not in s_fused
+        assert len(s_packed & s_fused) / topk >= 0.999
+
+
+def test_fp8_prefill_fused_autotune_races_without_env_and_cudagraph_replays(
+    monkeypatch, tmp_path
+) -> None:
+    device = require_b12x()
+    monkeypatch.delenv("B12X_FUSED_FP8_PREFILL", raising=False)
+    m, h, topk, page_size = 512, 4, 2048, 64
+    max_pages = 512  # 32k context
+    q_fp8, weights, k_cache, page_table, seqlens = _make_fp8_case(
+        m=m, h=h, ctx=max_pages * page_size, page_size=page_size, seed=888
+    )
+    active_width = torch.tensor(
+        [max_pages * page_size], device=device, dtype=torch.int32
+    )
+    out_idx = torch.empty(m, topk, device=device, dtype=torch.int32)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=h,
+        max_q_rows=m,
+        max_page_table_width=max_pages,
+        topk=topk,
+        mode="prefill",
+        page_size=page_size,
+        cache_format="fp8",
+        route="auto",
+    )
+    inv = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
+        active_width=active_width,
+        output_indices=out_idx,
+        output_scores=None,
+    )
+    plan = dsa_indexer.plan(caps, invocation=inv)
+
+    def _call(state):
+        (spec,) = state.layout.scratch_specs()
+        scratch_t = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        runtime = state.bind(
+            scratch=scratch_t,
+            real_page_table=page_table,
+            cache_seqlens_int32=seqlens,
+            active_width=active_width,
+            expected_num_q_heads=h,
+            shared_page_table=True,
+            output_physical_slots=False,
+        )
+        return PreparedCall(
+            run=lambda: state.run(
+                runtime,
+                q_fp8=q_fp8,
+                query_weights=weights,
+                index_k_cache=k_cache,
+                output_indices=out_idx,
+                output_scores=None,
+            ),
+            produce=lambda: None,
+            owners=(state, scratch_t, runtime),
+        )
+
+    with PreparationSession(
+        device=device,
+        autotune=True,
+        cache_dir=tmp_path,
+        compile_workers=1,
+        rounds=3,
+        samples=2,
+    ) as session:
+        result = session.prepare(
+            [
+                plan.request(
+                    name="fp8_prefill_auto_race",
+                    prepare_call=_call,
+                    benchmark_call=_call,
+                )
+            ]
+        )
+
+    sel = result.selections["fp8_prefill_auto_race"]
+    assert result.benchmarked_candidates == 2
+    assert sel.config.fp8_route in ("auto", "packed_contiguous", "prefill_fused")
+
+    (spec,) = plan.scratch_specs()
+    scratch_buf = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+    public_binding = dsa_indexer.bind(
+        plan,
+        scratch=scratch_buf,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
+        active_width=active_width,
+        output_indices=out_idx,
+        output_scores=None,
+    )
+    with kernel_resolution_guard("frozen"):
+        dsa_indexer.run(public_binding)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with kernel_resolution_guard("frozen"), torch.cuda.graph(graph):
+        dsa_indexer.run(public_binding)
+    torch.cuda.synchronize()
+
+    out_idx.fill_(-999)
+    scratch_buf.fill_(0xFF)
+    with kernel_resolution_guard("frozen"):
+        graph.replay()
+    torch.cuda.synchronize()
+
+    sample_rows = [0, 31, 255, 511]
+    ref = paged_decode_logits_reference(
+        q_fp8=q_fp8[sample_rows],
+        weights=weights[sample_rows],
+        index_k_cache=k_cache,
+        real_page_table=page_table[:1].contiguous(),
+        query_row_to_batch=torch.zeros(
+            len(sample_rows), device=device, dtype=torch.int32
+        ),
+        seqlens_per_query=seqlens[sample_rows],
+        page_size=page_size,
+    )
+    ref_v, _ = torch.topk(ref, k=topk, dim=1, largest=True, sorted=True)
+    for i, r in enumerate(sample_rows):
+        got = out_idx[r]
+        assert got.unique().numel() == topk
+        got_s, _ = torch.sort(ref[i, got.long()], descending=True)
+        assert (got_s - ref_v[i]).abs().max().item() <= 1e-3
+
+
+def test_fp8_prefill_fused_mixed_seqlens_in_single_q_tile48_cta() -> None:
+    """Verify mixed seqlens (0, <topk, ==topk, ==topk+1, >trim_trigger) in one q_tile=48 CTA."""
+    device = require_b12x()
+    m, h, ctx, topk, q_tile = 48, 4, 8192, 512, 48
+    q_fp8, weights, k_cache, page_table, _ = _make_fp8_case(m=m, h=h, ctx=ctx, seed=555)
+    # 12 distinct boundary lengths repeated across all 48 queries in a single CTA:
+    # covers 0, tiny, <topk, ==topk, ==topk+1, ==trim_trigger(1280), >trim_trigger, full ctx.
+    pattern = [0, 1, 17, 511, 512, 513, 1024, 1280, 1281, 1536, 4096, 8192]
+    seqlens = torch.tensor(pattern * 4, device=device, dtype=torch.int32)
+    out_idx = torch.full((m, topk), -999, device=device, dtype=torch.int32)
+    out_scores = torch.full((m, topk), float("nan"), device=device, dtype=torch.float32)
+    carry_shape = fp8_prefill_fused_scratch_shapes(
+        max_q_rows=m, num_heads=h, topk=topk, device=device, q_tile=q_tile
+    )
+    carry = torch.empty(carry_shape, device=device, dtype=torch.int64)
+    carry.view(torch.uint8).fill_(0xFF)
+
+    run_fp8_prefill_fused(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=k_cache,
+        real_page_table=page_table,
+        seqlens=seqlens,
+        carry_pairs=carry,
+        out_indices=out_idx,
+        out_scores=out_scores,
+        q_tile=q_tile,
+    )
+    torch.cuda.synchronize()
+
+    ref_logits = paged_decode_logits_reference(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=k_cache,
+        real_page_table=page_table[:1].contiguous(),
+        query_row_to_batch=torch.zeros(m, device=device, dtype=torch.int32),
+        seqlens_per_query=seqlens,
+        page_size=64,
+    )
+    ref_vals, _ = torch.topk(ref_logits, k=topk, dim=1, largest=True, sorted=True)
+
+    for r in range(m):
+        n_valid = min(int(seqlens[r].item()), topk)
+        got_i = out_idx[r]
+        assert (got_i[n_valid:] == -1).all()
+        assert torch.isneginf(out_scores[r, n_valid:]).all()
+        if n_valid > 0:
+            got_valid_i = got_i[:n_valid]
+            assert (got_valid_i >= 0).all()
+            assert (got_valid_i < int(seqlens[r].item())).all()
+            assert got_valid_i.unique().numel() == n_valid
+            got_ref_scores = ref_logits[r, got_valid_i.long()]
+            got_sorted, _ = torch.sort(got_ref_scores, descending=True)
+            assert (got_sorted - ref_vals[r, :n_valid]).abs().max().item() <= 1e-3
+            assert (out_scores[r, :n_valid] - got_ref_scores).abs().max().item() <= 1e-3
+
+
+@pytest.mark.parametrize("q_tile", [16, 48])
+def test_fp8_prefill_fused_exact_byte_boundary_early_exit(q_tile: int) -> None:
+    """Exercise rem_k == cnt0 exact top-byte early exit (pivot = prefix - 1, ties_to_take = 0)."""
+    device = require_b12x()
+    m, h, d, page_size, topk = q_tile, 4, 128, 64, 512
+    ctx = 4096
+    num_pages = ctx // page_size
+    row_bytes = page_size * (d + 4)
+
+    # Construct deterministic scores where exactly topk tokens have score == 16.0
+    # (single high top-byte bin b0) and all remaining ctx - topk tokens have
+    # score == 0.25 (strictly lower top-byte bin), forcing Round 0 rem_k == cnt0.
+    q_f32 = torch.zeros((m, h, d), device=device, dtype=torch.float32)
+    q_f32[..., 0] = 1.0
+    q_fp8 = q_f32.to(torch.float8_e4m3fn)
+    weights = torch.full((m, h), 1.0 / h, device=device, dtype=torch.float32)
+
+    k_cache = torch.zeros((num_pages, row_bytes), device=device, dtype=torch.uint8)
+    k_fp8 = torch.zeros(
+        (num_pages, page_size, d), device=device, dtype=torch.float8_e4m3fn
+    )
+    k_fp8[..., 0] = torch.tensor(1.0, dtype=torch.float8_e4m3fn, device=device)
+    k_scales = torch.full(
+        (num_pages, page_size), 0.25, device=device, dtype=torch.float32
+    )
+    # Place exactly `topk` high-score tokens scattered across non-contiguous pages
+    # (both before and after the first trim boundary at 1536 tokens).
+    high_pages = [0, 3, 11, 19, 27, 35, 47, 63]
+    assert len(high_pages) * page_size == topk
+    for p in high_pages:
+        k_scales[p].fill_(16.0)
+    k_cache[:, : page_size * d].copy_(
+        k_fp8.view(torch.uint8).reshape(num_pages, page_size * d)
+    )
+    k_cache[:, page_size * d :].copy_(
+        k_scales.view(torch.uint8).reshape(num_pages, page_size * 4)
+    )
+
+    pt0 = torch.arange(num_pages, device=device, dtype=torch.int32)
+    page_table = pt0.unsqueeze(0).expand(m, num_pages)
+    seqlens = torch.full((m,), ctx, device=device, dtype=torch.int32)
+    out_idx = torch.full((m, topk), -999, device=device, dtype=torch.int32)
+    out_scores = torch.full((m, topk), float("nan"), device=device, dtype=torch.float32)
+    carry_shape = fp8_prefill_fused_scratch_shapes(
+        max_q_rows=m, num_heads=h, topk=topk, device=device, q_tile=q_tile
+    )
+    carry = torch.empty(carry_shape, device=device, dtype=torch.int64)
+    carry.view(torch.uint8).fill_(0xFF)
+
+    run_fp8_prefill_fused(
+        q_fp8=q_fp8,
+        weights=weights,
+        index_k_cache=k_cache,
+        real_page_table=page_table,
+        seqlens=seqlens,
+        carry_pairs=carry,
+        out_indices=out_idx,
+        out_scores=out_scores,
+        q_tile=q_tile,
+    )
+    torch.cuda.synchronize()
+
+    expected_set = {p * page_size + off for p in high_pages for off in range(page_size)}
+    for r in range(m):
+        got_set = set(out_idx[r].tolist())
+        assert got_set == expected_set
+        assert (out_scores[r] - 16.0).abs().max().item() <= 1e-4
+
+
+def test_fp8_prefill_fused_compile_pool_m2048_q_tile_parity_and_cudagraph(
+    tmp_path,
+) -> None:
+    """Verify CompilePool worker and live parent agree on q_tile at m=2048 and replay cleanly."""
+    from b12x._lib.utils.device import effective_cooperative_sms
+    from b12x.attention.dsa_indexer.fp8_prefill_fused import _device_l2_cache_bytes
+
+    device = require_b12x()
+    m, h, topk, page_size = 2048, 4, 2048, 64
+    max_pages = 128  # 8192 tokens -> exercises multi-trim + CompilePool q_tile=32 on 110-SM SM120
+    q_fp8, weights, k_cache, page_table, seqlens = _make_fp8_case(
+        m=m, h=h, ctx=max_pages * page_size, page_size=page_size, seed=2048
+    )
+    active_width = torch.tensor(
+        [max_pages * page_size], device=device, dtype=torch.int32
+    )
+    out_idx = torch.empty(m, topk, device=device, dtype=torch.int32)
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=h,
+        max_q_rows=m,
+        max_page_table_width=max_pages,
+        topk=topk,
+        mode="prefill",
+        page_size=page_size,
+        cache_format="fp8",
+        route="prefill_fused",
+    )
+    inv = dsa_indexer.invocation_from_tensors(
+        caps,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
+        active_width=active_width,
+        output_indices=out_idx,
+        output_scores=None,
+    )
+    plan = dsa_indexer.plan(caps, invocation=inv)
+    observed_q_tiles: list[int] = []
+
+    def _call(state):
+        observed_q_tiles.append(int(state.layout.layout.prefill_fused_q_tile))
+        (spec,) = state.layout.scratch_specs()
+        scratch_t = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        runtime = state.bind(
+            scratch=scratch_t,
+            real_page_table=page_table,
+            cache_seqlens_int32=seqlens,
+            active_width=active_width,
+            expected_num_q_heads=h,
+            shared_page_table=True,
+            output_physical_slots=False,
+        )
+        return PreparedCall(
+            run=lambda: state.run(
+                runtime,
+                q_fp8=q_fp8,
+                query_weights=weights,
+                index_k_cache=k_cache,
+                output_indices=out_idx,
+                output_scores=None,
+            ),
+            produce=lambda: None,
+            owners=(state, scratch_t, runtime),
+        )
+
+    with PreparationSession(
+        device=device,
+        autotune=False,
+        cache_dir=tmp_path,
+        compile_workers=1,
+    ) as session:
+        session.prepare(
+            [
+                plan.request(
+                    name="fp8_prefill_m2048_pool",
+                    prepare_call=_call,
+                )
+            ]
+        )
+
+    cc = tuple(int(v) for v in torch.cuda.get_device_capability(device))
+    sms = effective_cooperative_sms(device, 0)
+    l2_bytes = _device_l2_cache_bytes(device)
+    expected_qt = (
+        fp8_prefill_fused_q_tile(
+            h, max_q_rows=m, num_sms=sms, topk=topk, l2_cache_bytes=l2_bytes
+        )
+        if l2_bytes is not None
+        else 16
+    )
+    if (
+        cc == (12, 0)
+        and 64 <= sms < 128
+        and l2_bytes is not None
+        and (3 * l2_bytes) // 4 >= (64 << 20)
+    ):
+        assert expected_qt == 32
+    assert observed_q_tiles and all(qt == expected_qt for qt in observed_q_tiles)
+
+    (spec,) = plan.scratch_specs()
+    scratch_buf = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+    public_binding = dsa_indexer.bind(
+        plan,
+        scratch=scratch_buf,
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=k_cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
+        active_width=active_width,
+        output_indices=out_idx,
+        output_scores=None,
+    )
+    with kernel_resolution_guard("frozen"):
+        dsa_indexer.run(public_binding)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with kernel_resolution_guard("frozen"), torch.cuda.graph(graph):
+        dsa_indexer.run(public_binding)
+    torch.cuda.synchronize()
+
+    out_idx.fill_(-999)
+    scratch_buf.fill_(0xFF)
+    with kernel_resolution_guard("frozen"):
+        graph.replay()
+    torch.cuda.synchronize()
+
+    sample_rows = [0, 31, 32, 1023, 2047]
+    ref = paged_decode_logits_reference(
+        q_fp8=q_fp8[sample_rows],
+        weights=weights[sample_rows],
+        index_k_cache=k_cache,
+        real_page_table=page_table[:1].contiguous(),
+        query_row_to_batch=torch.zeros(
+            len(sample_rows), device=device, dtype=torch.int32
+        ),
+        seqlens_per_query=seqlens[sample_rows],
+        page_size=page_size,
+    )
+    ref_v, _ = torch.topk(ref, k=topk, dim=1, largest=True, sorted=True)
+    for i, r in enumerate(sample_rows):
+        got = out_idx[r]
+        assert got.unique().numel() == topk
+        got_s, _ = torch.sort(ref[i, got.long()], descending=True)
+        assert (got_s - ref_v[i]).abs().max().item() <= 1e-3

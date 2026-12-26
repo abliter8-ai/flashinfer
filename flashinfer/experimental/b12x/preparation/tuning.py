@@ -12,6 +12,8 @@ import re
 import textwrap
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
@@ -22,6 +24,27 @@ from ._efficiency import AutotuneEffort
 
 QueryT = TypeVar("QueryT")
 ConfigT = TypeVar("ConfigT")
+
+_SCORING_PHYSICAL_SM_COUNT: ContextVar[int | None] = ContextVar(
+    "b12x_scoring_physical_sm_count", default=None
+)
+
+
+def scoring_physical_sm_count() -> int | None:
+    """Return the physical SM count active during ``candidate_score_us`` evaluation."""
+    return _SCORING_PHYSICAL_SM_COUNT.get()
+
+
+@contextmanager
+def _scoring_physical_sm_count_scope(physical_sm_count: int | None):
+    if physical_sm_count is None:
+        yield
+        return
+    token = _SCORING_PHYSICAL_SM_COUNT.set(int(physical_sm_count))
+    try:
+        yield
+    finally:
+        _SCORING_PHYSICAL_SM_COUNT.reset(token)
 
 
 class ParameterBinding(str, Enum):
@@ -283,6 +306,7 @@ _CONTRACT_CALLABLE_FIELDS = (
     "equivalence_key",
     "collective_signature",
     "collective_bucket",
+    "candidate_score_us",
 )
 
 
@@ -525,6 +549,9 @@ class TuningContract(Generic[QueryT, ConfigT]):
     ) = None
     collective_signature: Callable[[QueryT], Mapping[str, object]] | None = None
     collective_bucket: Callable[[QueryT], CollectiveBucket | None] | None = None
+    candidate_score_us: (
+        Callable[[QueryT, DeviceIdentity | None, ConfigT, float], float] | None
+    ) = None
     _source_fingerprint: str | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -561,6 +588,12 @@ class TuningContract(Generic[QueryT, ConfigT]):
             raise ValueError("contracts require at least an implementation knob")
         if self.parameters is None and any(knob.values is None for knob in self.knobs):
             raise ValueError("dynamic axes require a parameter-space provider")
+        if self.candidate_score_us is not None and (
+            self.collective_signature is not None or self.collective_bucket is not None
+        ):
+            raise ValueError(
+                "candidate_score_us is not supported on collective tuning contracts"
+            )
 
     def parameter_space(self, query, device) -> ParameterSpace:
         values = {} if self.parameters is None else self.parameters(query, device)

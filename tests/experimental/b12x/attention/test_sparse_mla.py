@@ -74,7 +74,7 @@ def _run_public_decode(q_all, kv_cache, selected, cache_seqlens, active, *, widt
         state.prime(runtime, kv_cache=kv_cache)
         return PreparedCall(run=lambda: state.run(runtime, kv_cache=kv_cache))
 
-    session = PreparationSession(device=q_all.device)
+    session = PreparationSession(device=q_all.device, autotune=False)
     result = session.prepare(
         (
             declaration.request(

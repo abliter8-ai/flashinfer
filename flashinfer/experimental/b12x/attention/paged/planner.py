@@ -24,7 +24,41 @@ from ._controls import DECODE_GRAPH_CHUNK_POLICY_CONTROLS, paged_control
 
 import torch
 
+from b12x._lib.utils import device as _device_utils
+from b12x._lib.utils.device import clamp_sm_count, get_active_sm_count
+
 from ._tuning import GqaConfig
+
+_DEFAULT_GET_ACTIVE_SM_COUNT = get_active_sm_count
+_TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
+
+
+def _resolve_active_sm_count(
+    device: torch.device | int | str | None,
+    *,
+    module_getter=None,
+) -> int:
+    if module_getter is not None and module_getter is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(module_getter(device))
+    if get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(get_active_sm_count(device))
+    if _device_utils.get_active_sm_count is not _DEFAULT_GET_ACTIVE_SM_COUNT:
+        return int(_device_utils.get_active_sm_count(device))
+    if torch.cuda.get_device_properties is not _TORCH_GET_DEVICE_PROPERTIES:
+        target = (
+            torch.cuda.current_device()
+            if device is None and torch.cuda.is_available()
+            else device
+        )
+        return int(
+            clamp_sm_count(
+                target,
+                int(torch.cuda.get_device_properties(target).multi_processor_count),
+                query_green_ctx=False,
+            )
+        )
+    return int(get_active_sm_count(device))
+
 
 _FP8_KV_DTYPE = torch.float8_e4m3fn
 
@@ -115,11 +149,24 @@ def _align_up(x: int, y: int) -> int:
     return _ceil_div(x, y) * y
 
 
+def _decide_extend_fp8_pv_repack(
+    *,
+    active_ctas: int,
+    resident_ctas_per_sm: int,
+    num_sms: int,
+) -> bool:
+    resident_wave_capacity = max(int(num_sms), 1) * max(int(resident_ctas_per_sm), 1)
+    return int(active_ctas) <= (
+        _FP8_PV_REPACK_MAX_RESIDENT_WAVES * resident_wave_capacity
+    )
+
+
 def use_paged_extend_fp8_pv_repack(
     plan: "PagedPlan",
     *,
     resident_ctas_per_sm: int,
     num_sms: int | None = None,
+    override: bool | None = None,
 ) -> bool:
     """Select CTA-wide FP8 V widening for low-wave dense extend grids."""
 
@@ -135,15 +182,16 @@ def use_paged_extend_fp8_pv_repack(
         or bool(plan.msa_block_sparse)
     ):
         return False
-    resident_ctas_per_sm = max(int(resident_ctas_per_sm), 1)
+    if override is not None:
+        return bool(override)
     if num_sms is None:
-        num_sms = int(
-            torch.cuda.get_device_properties(plan.device).multi_processor_count
-        )
-    num_sms = max(int(num_sms), 1)
+        num_sms = _resolve_active_sm_count(plan.device)
     active_ctas = int(plan.num_qo_tiles) * int(plan.num_kv_heads)
-    resident_wave_capacity = num_sms * resident_ctas_per_sm
-    return active_ctas <= (_FP8_PV_REPACK_MAX_RESIDENT_WAVES * resident_wave_capacity)
+    return _decide_extend_fp8_pv_repack(
+        active_ctas=active_ctas,
+        resident_ctas_per_sm=resident_ctas_per_sm,
+        num_sms=num_sms,
+    )
 
 
 def _msa_decode_chunk_tokens(policy_batch: int) -> int:
@@ -248,7 +296,7 @@ def _graph_max_batch_size_if_split(
         raise ValueError("graph_ctas_per_sm must be positive")
     if num_kv_heads <= 0:
         raise ValueError("num_kv_heads must be positive")
-    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    num_sms = max(_resolve_active_sm_count(device), 1)
     return max((num_sms * blocks_per_sm) // num_kv_heads, 1)
 
 
@@ -296,7 +344,7 @@ def _laguna_page128_one_wave_chunk_budget(
         and _is_sm12x_capability(tuple(torch.cuda.get_device_capability(device)))
     ):
         return None
-    # One work item launches one CTA per KV head.  Use the physical SM count,
+    # One work item launches one CTA per KV head.  Use the active SM count,
     # not a model-specific constant, so the fixed graph ends exactly at one
     # machine wave on every SM120/SM121 SKU.  Residency remains a separate capacity
     # limit; this policy deliberately targets one of the two resident waves.
@@ -358,7 +406,7 @@ def _h256_gqa8_decode_chunk_budget(
         return None
     # Preserve the measured chunks-per-SM knees while the device LUT adapts to
     # every live length captured by the same graph.
-    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    num_sms = max(_resolve_active_sm_count(device), 1)
     reference_sm_count = 48
     max_pages = int(max_effective_kv_pages)
     if 224 <= max_pages <= 288:
@@ -412,7 +460,7 @@ def _h256_one_wave_decode_chunk_budget(
     ):
         return None
 
-    num_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    num_sms = max(_resolve_active_sm_count(device), 1)
     ctas_per_request_chunk = (
         int(batch) * int(num_kv_heads) * int(query_tiles_per_request)
     )
@@ -862,6 +910,84 @@ def _paged_determine_cta_tile_q(
     del max_effective_kv_pages
     del mode, kv_dtype
     return cta_tile_q
+
+
+def _extend_cta_tile_q(
+    *,
+    total_q: int,
+    batch: int,
+    gqa_group_size: int,
+    head_dim_qk: int,
+    kv_dtype: torch.dtype,
+    page_size: int,
+    max_effective_kv_pages: int,
+    enable_cuda_graph: bool,
+) -> int:
+    batch_i = max(int(batch), 1)
+    total_q_i = max(int(total_q), batch_i)
+    if enable_cuda_graph:
+        packed_qo_len = (total_q_i - batch_i + 1) * int(gqa_group_size)
+    else:
+        packed_qo_len = (total_q_i * int(gqa_group_size)) // batch_i
+    return _paged_determine_cta_tile_q(
+        mode="extend",
+        kv_dtype=kv_dtype,
+        packed_qo_len=packed_qo_len,
+        head_dim=int(head_dim_qk),
+        page_size=int(page_size),
+        max_effective_kv_pages=max(int(max_effective_kv_pages), 1),
+    )
+
+
+def _extend_num_qo_tiles(
+    *,
+    total_q: int,
+    batch: int,
+    gqa_group_size: int,
+    cta_tile_q: int,
+    enable_cuda_graph: bool,
+) -> int:
+    batch_i = max(int(batch), 1)
+    total_q_i = max(int(total_q), batch_i)
+    if enable_cuda_graph:
+        return _ceil_div(total_q_i * int(gqa_group_size), int(cta_tile_q)) + batch_i - 1
+    base, remainder = divmod(total_q_i, batch_i)
+    return remainder * _ceil_div((base + 1) * int(gqa_group_size), int(cta_tile_q)) + (
+        batch_i - remainder
+    ) * _ceil_div(base * int(gqa_group_size), int(cta_tile_q))
+
+
+def _extend_unsplit_kv_chunk_size(
+    *,
+    cache_tokens: int,
+    total_q: int,
+    batch: int,
+    page_size: int,
+    window_left: int,
+    enable_cuda_graph: bool,
+) -> int:
+    page_size_i = max(int(page_size), 1)
+    kv_pages = max(_ceil_div(int(cache_tokens), page_size_i), 1)
+    if int(window_left) < 0:
+        return kv_pages * page_size_i
+    batch_i = max(int(batch), 1)
+    total_q_i = max(int(total_q), batch_i)
+    max_q_len = (
+        total_q_i - batch_i + 1 if enable_cuda_graph else _ceil_div(total_q_i, batch_i)
+    )
+    start_page = _window_start_page(
+        cache_len=int(cache_tokens),
+        q_len=max_q_len,
+        window_left=int(window_left),
+        page_size=page_size_i,
+    )
+    effective_pages = max(kv_pages - start_page, 1)
+    if enable_cuda_graph:
+        max_graph_window_pages = max(
+            1, _ceil_div(int(window_left) + page_size_i, page_size_i)
+        )
+        effective_pages = max(effective_pages, min(kv_pages, max_graph_window_pages))
+    return effective_pages * page_size_i
 
 
 def chunk_pages_for_family(
@@ -1597,13 +1723,15 @@ def plan_extend_graph_capacity(
             ),
         )
     max_qo_len = max_q_len * gqa_group_size
-    cta_tile_q = _paged_determine_cta_tile_q(
-        mode="extend",
+    cta_tile_q = _extend_cta_tile_q(
+        total_q=total_q_capacity,
+        batch=batch,
+        gqa_group_size=gqa_group_size,
+        head_dim_qk=head_dim_qk,
         kv_dtype=kv_dtype,
-        packed_qo_len=max_qo_len,
-        head_dim=head_dim_qk,
         page_size=page_size,
         max_effective_kv_pages=max_effective_kv_pages,
+        enable_cuda_graph=True,
     )
     if max_qo_len > 64 and _is_laguna_fp8_gqa6_full_prefill_graph(
         device=device,
@@ -1619,8 +1747,12 @@ def plan_extend_graph_capacity(
     ):
         cta_tile_q = 64
 
-    total_num_qo_tiles = (
-        _ceil_div(total_q_capacity * gqa_group_size, cta_tile_q) + batch - 1
+    total_num_qo_tiles = _extend_num_qo_tiles(
+        total_q=total_q_capacity,
+        batch=batch,
+        gqa_group_size=gqa_group_size,
+        cta_tile_q=cta_tile_q,
+        enable_cuda_graph=True,
     )
     resolved_graph_ctas_per_sm = _resolve_graph_ctas_per_sm(
         mode="extend",

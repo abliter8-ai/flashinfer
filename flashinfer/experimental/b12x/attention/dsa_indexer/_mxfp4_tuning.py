@@ -238,18 +238,26 @@ def configuration_values(query, device, *, sms: int | None = None):
         max_ctas = min(8, max(4 if rows <= 512 else 2, (2 * sms) // rows))
         carry4 = min(carry4, max_ctas)
         carry8 = min(carry8, max_ctas)
-    return tuple(
-        sorted(
-            {
-                1,
-                max(1, min(tiles, sms // rows)),
-                max(1, min(tiles, (2 * sms) // rows)),
-                carry4,
-                carry8,
-                default_ctas(rows, width, sms),
-            }
-        )
+    base_ctas = default_ctas(rows, width, sms)
+    values = {
+        1,
+        max(1, min(tiles, sms // rows)),
+        max(1, min(tiles, (2 * sms) // rows)),
+        carry4,
+        carry8,
+        base_ctas,
+    }
+    tuning_width = query_tuning_width(query)
+    hier_ctas = _sm121_streaming_hierarchical_ctas(
+        query,
+        device,
+        width=tuning_width,
+        sms=sms,
+        base_ctas=default_ctas(rows, tuning_width, sms),
     )
+    if hier_ctas is not None:
+        values.add(hier_ctas)
+    return tuple(sorted(values))
 
 
 def _is_explicit_request_page_table(query) -> bool:
@@ -269,6 +277,49 @@ def _is_explicit_request_page_table(query) -> bool:
     ):
         return False
     return pt_rows != int(query.max_q_rows)
+
+
+def _is_single_row_page_table(query) -> bool:
+    operands = getattr(query, "operands", None) or {}
+    page_table = operands.get("page_table")
+    if page_table is None:
+        return False
+    shape = page_table.get("shape")
+    if not shape:
+        return False
+    strides = page_table.get("strides")
+    return int(shape[0]) == 1 or (
+        strides is not None and len(strides) > 0 and int(strides[0]) == 0
+    )
+
+
+def _sm121_streaming_hierarchical_ctas(
+    query, device, *, width: int, sms: int, base_ctas: int
+) -> int | None:
+    """Cap CTAs/row for SM121 streaming HierarchicalFusedMXFP4 to bound merge cost.
+
+    On SM121 (<=64 SMs), ``rows == 1`` and single-row page-table ``rows < 16``
+    queries stay on the streaming ``HierarchicalFusedMXFP4`` path rather than
+    direct multi-query Layer-20. Over-splitting into 16..48 CTAs per row adds
+    serial 2048-block hierarchical merge overhead that dominates scan savings.
+    """
+    if (
+        not is_sm121_device(device)
+        or not (0 < sms <= 64)
+        or not getattr(query, "candidate_topk_blocks", 0)
+        or width < 8192
+    ):
+        return None
+    rows = max(int(query.max_q_rows), 1)
+    if rows > 1 and not (
+        rows < 16
+        and _is_single_row_page_table(query)
+        and not _is_explicit_request_page_table(query)
+    ):
+        return None
+    cap = 8 if width <= 32768 else 16
+    capped = min(base_ctas, cap)
+    return capped if capped < base_ctas else None
 
 
 def _sm121_default_fused_config(
@@ -367,6 +418,12 @@ def default_fused_config(query, device, *, ctas_per_row=None, sms: int | None = 
         else ctas_per_row
     )
     if getattr(query, "candidate_topk_blocks", 0):
+        if ctas_per_row is None:
+            hier_ctas = _sm121_streaming_hierarchical_ctas(
+                query, device, width=width, sms=sms, base_ctas=ctas
+            )
+            if hier_ctas is not None:
+                ctas = hier_ctas
         return FusedMXFP4Config(ctas_per_row=ctas)
     serial = query.max_q_rows * ctas > sms
     operands = query.operands

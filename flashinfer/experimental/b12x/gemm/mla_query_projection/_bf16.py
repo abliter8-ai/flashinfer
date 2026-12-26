@@ -64,7 +64,7 @@ def _mla_query_projection_bf16_kernel(
             weight_ptr + head * w_stride_h + ks[:, None] * w_stride_k + cols[None, :]
         )
         q_tile = tl.load(q_ptrs, mask=row_mask[:, None], other=0.0)
-        w_tile = tl.load(w_ptrs)
+        w_tile = tl.load(w_ptrs, eviction_policy="evict_first")
         acc += tl.dot(q_tile, w_tile, out_dtype=tl.float32)
 
     # Preserve the established BMM contract: project to BF16 before an

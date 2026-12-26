@@ -65,6 +65,8 @@ _PREFILL_VALID_TILES = tuple(
 )
 _CUDA_MAX_GRID_Y = 65535
 _PREFILL_DEFAULT_TILE_N = 64
+_BF16_PREFILL_L2_SIZE_BYTES = 96 << 20
+_BF16_PREFILL_SM121_L2_SIZE_BYTES = 24 << 20
 
 
 def _prefill_tile_fits_grid_y(
@@ -81,6 +83,8 @@ class GemvConfig:
     block_threads: int = 128
     split_k: int = 1
     prefill_tile: tuple[int, int, int, int, int] | None = None
+    prefill_evict_b: bool | None = None
+    tc_gemv_dsmem: bool | None = None
 
     def __post_init__(self):
         if self.prefill_tile is not None and not isinstance(self.prefill_tile, tuple):
@@ -228,6 +232,91 @@ def _device_compute_capability(device) -> tuple[int, int] | None:
     ):
         return (cap[0], cap[1])
     return None
+
+
+def _tc_dsmem_env_disabled() -> bool:
+    """Return True when DSMEM cluster split-K is explicitly disabled via env kill switch."""
+    import os
+    from b12x._lib.utils.pdl import parse_pdl_env
+
+    specific = parse_pdl_env(os.environ.get("B12X_TC_GEMV_DSMEM_SPLIT"))
+    if specific is not None:
+        return not specific
+    global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
+    if global_override is not None:
+        return not global_override
+    return False
+
+
+def bf16_prefill_l2_size_bytes(device=None) -> int:
+    """Return the L2 cache byte size used for automatic BF16 prefill weight eviction.
+
+    SM121 (GB10, 24 MiB L2) uses 24 MiB; SM120, SM103, other architectures, and
+    unspecified devices keep the 96 MiB L2 size.
+    """
+    if device is None:
+        return _BF16_PREFILL_L2_SIZE_BYTES
+    cap = _device_compute_capability(device)
+    if cap is not None:
+        return (
+            _BF16_PREFILL_SM121_L2_SIZE_BYTES
+            if cap == (12, 1)
+            else _BF16_PREFILL_L2_SIZE_BYTES
+        )
+    ordinal: int | None = None
+    if type(device) is int and device >= 0:
+        ordinal = device
+    elif getattr(device, "type", None) == "cuda":
+        idx = getattr(device, "index", None)
+        if type(idx) is int and idx >= 0:
+            ordinal = idx
+    if ordinal is None:
+        return _BF16_PREFILL_L2_SIZE_BYTES
+    from b12x._lib.compiler import _device_arch_key
+
+    arch_key = _device_arch_key(ordinal)
+    if arch_key is not None and arch_key[1] == (12, 1):
+        return _BF16_PREFILL_SM121_L2_SIZE_BYTES
+    return _BF16_PREFILL_L2_SIZE_BYTES
+
+
+def bf16_prefill_default_evict_b(
+    out_features: int,
+    in_features: int,
+    *,
+    prefill_tile: tuple[int, int, int, int, int] | None = None,
+    device=None,
+) -> bool:
+    """Resolve automatic ``evict_b`` policy for ``Bf16PrefillKernel``.
+
+    Default-tile launches (``prefill_tile is None``) preserve the 4 MiB
+    threshold. Explicit tiles use ``l2_bytes // 2`` (12 MiB) on <= 24 MiB L2
+    devices (SM121) and preserve 32 MiB on larger L2 devices (SM120, SM103) and
+    unspecified devices.
+    """
+    weight_bytes = int(out_features) * int(in_features) * 2
+    if prefill_tile is None:
+        return weight_bytes >= (4 << 20)
+    l2_bytes = bf16_prefill_l2_size_bytes(device)
+    evict_thresh = (l2_bytes // 2) if l2_bytes <= (24 << 20) else (32 << 20)
+    return weight_bytes >= evict_thresh
+
+
+def _tc_dsmem_default_race_eligible(
+    query: GemvQuery,
+    split_k: int,
+    sm121: bool,
+    sm_count: int | None,
+) -> bool:
+    from b12x._lib.utils.dsmem import SM120_DSMEM_AUTO_CLUSTER_SIZES
+
+    return (
+        sm121
+        and sm_count is not None
+        and sm_count >= split_k
+        and split_k in SM120_DSMEM_AUTO_CLUSTER_SIZES
+        and (split_k != 4 or query.max_rows <= 8)
+    )
 
 
 def _preferred_split(tc_splits: tuple[int, ...], *preferred: int) -> int:
@@ -514,6 +603,31 @@ def default_config(query, device):
     ):
         tc_splits = _tc_split_k_candidates(query, device)
         return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4, 2, 1))
+    # On high-SM SM120 GPUs (>=128 SMs), wide BF16 projections whose weights
+    # exceed the 128 MiB L2 threshold remain bandwidth-bound in SIMT at M=1..2
+    # while losing SIMT efficiency at higher decode batch sizes:
+    # - For N >= 64640 at M=4..8, single-launch TC-GEMV (split_k=1) saturates
+    #   DRAM with flat single-tile latency across M=4..8 and outperforms both
+    #   SIMT and cuBLAS in cold-L2 measurements.
+    # - For M=8 across qualifying wide outputs (N >= 8192) when not routed to
+    #   TC-GEMV, cuBLAS outperforms SIMT across all measured vocab shapes.
+    # TUNING.choices remains unchanged.
+    if (
+        _device_compute_capability(device) == (12, 0)
+        and sm_count is not None
+        and sm_count >= 128
+        and query.out_features >= 8192
+        and query.in_features >= 1024
+        and weight_bytes > (128 << 20)
+    ):
+        if (
+            4 <= query.max_rows <= 8
+            and query.out_features >= 64640
+            and _tc_eligible(query)
+        ):
+            return GemvConfig(backend="tc", split_k=1)
+        if query.max_rows == 8 and _torch_eligible(query):
+            return GemvConfig(backend="torch")
     if (
         _torch_eligible(query)
         and query.max_rows > 8
@@ -592,14 +706,17 @@ def _tc_split_k_candidates(query, device=None):
     sm_count = _device_sm_count(device)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
-    # Allow up to 4*SM CTAs (min 128) on <=64-SM GPUs so narrow-N routers
-    # (e.g., N=384, K=5120 on 48-SM GB10 -> 192 CTAs = 4 CTAs/SM at sk=8) can
-    # race higher occupancy while N=512 sk=8 (256 CTAs) stays pruned.
-    max_ctas = 1024 if sm_count is None or sm_count > 64 else max(128, 4 * sm_count)
+    # Allow up to 4*SM CTAs (floor 64 for small green-context partitions) on
+    # <=64-SM GPUs so 40/44/48-SM SM121 variants and green contexts scale
+    # split-K occupancy cleanly without oversubscribing SMs.
+    max_ctas = 1024 if sm_count is None or sm_count > 64 else max(64, 4 * sm_count)
     cands = []
-    if n_blocks >= 32:
+    min_single_wave_blocks = min(32, sm_count) if sm_count is not None else 32
+    if n_blocks >= min_single_wave_blocks:
         cands.append(1)
-    min_ctas = 16 if n_blocks < 8 else 32
+    min_ctas = (
+        16 if n_blocks < 8 else (min(32, sm_count) if sm_count is not None else 32)
+    )
     if n_blocks <= 256:
         for sk in TC_SPLIT_K_VALUES:
             if sk == 1:
@@ -631,12 +748,17 @@ def _validate_query(query, device):
 
 
 def validate_config(query, config, device):
+    from b12x._lib.utils.dsmem import SM120_DSMEM_CLUSTER_SIZES
     from ._tensor_core import TC_SMALL_K, TC_SPLIT_K_VALUES, tc_chunk_k
 
     if not isinstance(config, GemvConfig):
         raise TypeError("projection config must be GemvConfig")
     if config.backend != "prefill" and config.prefill_tile is not None:
         raise ValueError("prefill_tile only configures prefill projection")
+    if config.backend != "prefill" and config.prefill_evict_b is not None:
+        raise ValueError("prefill_evict_b only configures prefill projection")
+    if config.backend != "tc" and config.tc_gemv_dsmem is not None:
+        raise ValueError("tc_gemv_dsmem only configures tensor-core projection")
     if config.backend in ("simt", "mixed_vector"):
         if config.backend == "mixed_vector" and not (
             query.source_dtype == "bfloat16" and query.weight_dtype == "float32"
@@ -666,9 +788,13 @@ def validate_config(query, config, device):
     if config.backend == "tc":
         if not _tc_eligible(query):
             raise ValueError("projection backend 'tc' is ineligible for this query")
+        if config.tc_gemv_dsmem is not None and type(config.tc_gemv_dsmem) is not bool:
+            raise ValueError("tc_gemv_dsmem must be a boolean or None")
         if query.in_features == TC_SMALL_K:
             if type(config.split_k) is not int or config.split_k != 1:
                 raise ValueError("invalid split_k for small-K16 tensor-core projection")
+            if config.tc_gemv_dsmem is not None:
+                raise ValueError("tc_gemv_dsmem requires split_k in (2, 4, 8)")
             return
         chunks = query.in_features // tc_chunk_k(query.in_features)
         if (
@@ -677,6 +803,11 @@ def validate_config(query, config, device):
             or chunks % config.split_k != 0
         ):
             raise ValueError("invalid split_k for tensor-core projection")
+        if (
+            config.tc_gemv_dsmem is not None
+            and config.split_k not in SM120_DSMEM_CLUSTER_SIZES
+        ):
+            raise ValueError("tc_gemv_dsmem requires split_k in (2, 4, 8)")
         return
     if config.split_k != 1:
         raise ValueError("split_k only configures tensor-core projection")
@@ -685,6 +816,11 @@ def validate_config(query, config, device):
     if config.backend == "torch" and _torch_eligible(query):
         return
     if config.backend == "prefill" and _prefill_eligible(query):
+        if (
+            config.prefill_evict_b is not None
+            and type(config.prefill_evict_b) is not bool
+        ):
+            raise ValueError("prefill_evict_b must be a boolean or None")
         if config.prefill_tile is not None and (
             config.prefill_tile not in _PREFILL_VALID_TILES
             or query.in_features % config.prefill_tile[2] != 0
@@ -701,6 +837,8 @@ def validate_config(query, config, device):
 
 
 def _parameters(query, device):
+    from b12x._lib.utils.dsmem import SM120_DSMEM_CLUSTER_SIZES
+
     backends = ["simt"]
     if query.source_dtype == "bfloat16" and query.weight_dtype == "float32":
         backends.append("mixed_vector")
@@ -711,7 +849,9 @@ def _parameters(query, device):
         backends.append("tc")
         tc_splits = _tc_split_k_candidates(query, device)
     sm_count = _device_sm_count(device)
-    sm121 = _device_compute_capability(device) == (12, 1)
+    cap = _device_compute_capability(device)
+    sm121 = cap == (12, 1)
+    sm120_plus = cap is not None and cap[0] >= 12
     prefill_large = (
         query.max_rows >= 17
         and query.out_features >= (1024 if sm121 else 8192)
@@ -732,16 +872,39 @@ def _parameters(query, device):
     if _torch_eligible(query):
         backends.append("torch")
     split_values = tuple(dict.fromkeys((1, *tc_splits)))
+    dsmem_env_disabled = _tc_dsmem_env_disabled()
+    dsmem_splits_present = (
+        sm120_plus
+        and sm_count is not None
+        and any(sk in SM120_DSMEM_CLUSTER_SIZES and sm_count >= sk for sk in tc_splits)
+    )
+    if not dsmem_splits_present:
+        tc_dsmem_values = (None,)
+    elif dsmem_env_disabled:
+        tc_dsmem_values = (None, False)
+    else:
+        tc_dsmem_values = (None, False, True)
 
     def eligible(choice):
         if choice["backend"] in ("simt", "mixed_vector"):
             return choice["split_k"] == 1
         if choice["backend"] == "tc":
-            return (
+            if not (
                 choice["rows_per_tile"] == 8
                 and choice["block_threads"] == 128
                 and choice["split_k"] in tc_splits
-            )
+            ):
+                return False
+            if choice["tc_gemv_dsmem"] is not None:
+                if choice["tc_gemv_dsmem"] is True and dsmem_env_disabled:
+                    return False
+                return (
+                    sm120_plus
+                    and sm_count is not None
+                    and choice["split_k"] in SM120_DSMEM_CLUSTER_SIZES
+                    and sm_count >= choice["split_k"]
+                )
+            return True
         return (
             choice["rows_per_tile"] == 8
             and choice["block_threads"] == 128
@@ -750,6 +913,11 @@ def _parameters(query, device):
 
     n_blocks = (query.out_features + 15) // 16
     weight_bytes = _weight_bytes(query)
+    l2_bytes = bf16_prefill_l2_size_bytes(device)
+    in_prefill_evict_band = (l2_bytes // 4) <= weight_bytes <= (2 * l2_bytes)
+    prefill_evict_values = (
+        (None, False, True) if (prefill_large and in_prefill_evict_band) else (None,)
+    )
     min_dram_ctas = (
         96
         if (
@@ -796,6 +964,8 @@ def _parameters(query, device):
             "backend": tuple(backends),
             "split_k": split_values,
             "prefill_tile": prefill_tiles or (None,),
+            "prefill_evict_b": prefill_evict_values,
+            "tc_gemv_dsmem": tc_dsmem_values,
         },
         predicates=(eligible,),
         efficiency_predicates=(
@@ -816,6 +986,27 @@ def _parameters(query, device):
                                 if query.in_features % 128 == 0
                                 else choice["prefill_tile"] is None
                             )
+                        )
+                        and (
+                            choice["prefill_evict_b"] is None
+                            if not (sm121 and in_prefill_evict_band)
+                            else choice["prefill_evict_b"]
+                            != bf16_prefill_default_evict_b(
+                                query.out_features,
+                                query.in_features,
+                                prefill_tile=choice["prefill_tile"],
+                                device=device,
+                            )
+                        )
+                    )
+                )
+                and (
+                    choice["backend"] != "tc"
+                    or choice["tc_gemv_dsmem"] is None
+                    or (
+                        choice["tc_gemv_dsmem"] is False
+                        and _tc_dsmem_default_race_eligible(
+                            query, choice["split_k"], sm121, sm_count
                         )
                     )
                 )
@@ -868,7 +1059,7 @@ def _parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.bf16_gemv",
     query_schema_version=24,
-    config_schema_version=25,
+    config_schema_version=26,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
     encode_query=asdict,
@@ -894,8 +1085,20 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "prefill"}),
         ),
+        Knob(
+            name="prefill_evict_b",
+            values=(None,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "prefill"}),
+        ),
+        Knob(
+            name="tc_gemv_dsmem",
+            values=(None,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "tc"}),
+        ),
     ),
-    candidate_contract_version=38,
+    candidate_contract_version=39,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

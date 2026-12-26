@@ -228,7 +228,7 @@ def test_non_sm121_defaults_are_unchanged(
 
 
 def test_autotuner_knobs_reach_sm121_and_legacy_configs_across_efforts() -> None:
-    assert TUNING.candidate_contract_version == 2
+    assert TUNING.candidate_contract_version == 3
     for window_left in (-1, 1023):
         for hq, hkv, t in ((24, 8, 4096), (24, 4, 2048), (12, 2, 4096), (12, 4, 256)):
             for effort in ("off", "default", "audit"):
@@ -265,7 +265,8 @@ def test_autotuner_knobs_reach_sm121_and_legacy_configs_across_efforts() -> None
                         )
                         assert ungrouped_q64 in cands
                         if effort == "default":
-                            assert len(cands) <= 6
+                            assert len(cands) <= (8 if window_left >= 0 else 16)
+                            assert {c.num_stages for c in cands} == {2, 3, 4}
                         if effort == "audit":
                             assert any(c.num_stages == 4 for c in cands)
                             q_default = _query(
@@ -327,7 +328,7 @@ def test_parameter_space_propagates_effort_admission_levels_and_small_t_cap() ->
     assert sum(1 for lv in levels if lv == "default") == len(default_entries)
     assert legal_by_effort["default"] < legal_by_effort["audit"]
 
-    # Small-T (max_total_q=32 < 64) must stay compact (<= 6 configs) under DEFAULT effort.
+    # Small-T (max_total_q=32 < 64) stays compact while racing stages and split ladder under DEFAULT effort.
     q_small = _query(
         num_q_heads=6,
         num_kv_heads=2,
@@ -338,7 +339,9 @@ def test_parameter_space_propagates_effort_admission_levels_and_small_t_cap() ->
     )
     small_cands = _iter_configs(q_small, GB10)
     assert TUNING.default_config(q_small, GB10) in small_cands
-    assert len(small_cands) <= 6
+    assert len(small_cands) <= 12
+    assert {c.num_stages for c in small_cands} == {2, 3, 4}
+    assert {c.max_splits for c in small_cands if c.split_kv} >= {12, 24, 32}
 
 
 @pytest.mark.parametrize(
@@ -905,7 +908,7 @@ def test_sm121_relative_prefill_contract_fuzz_sweep_and_defensive_device() -> No
                         default_cands = _iter_configs(q_default, dev)
                         assert default_cfg in default_cands
                         assert _base_default_config(q_default) in default_cands
-                        assert len(default_cands) <= 6
+                        assert len(default_cands) <= (8 if wleft >= 0 else 16)
                         for cand in default_cands:
                             TUNING.validate_config(q_default, cand, dev)
 

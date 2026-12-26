@@ -357,7 +357,9 @@ def plan_pooled_selection(
         pool_size=pool_size,
         pool_topk=pool_topk,
     )
-    payload = TUNING.encode_query(query)
+    payload = query.to_dict()
+    payload.pop("autotune_effort", None)
+
     def _materialize(_selection, detected) -> _PooledSelectionState:
         program = compile_pooled_selection(payload, detected.ordinal)
         load_programs(program)

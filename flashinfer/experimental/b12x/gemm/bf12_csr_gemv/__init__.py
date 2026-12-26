@@ -8,7 +8,7 @@ The packed weight layout ``[N // 16, K // 128, 3072]`` is shared across all
 batch sizes ``M``.
 
 Execution supports ``M == 0`` (no-op), ``M = 1..128`` in a single CuTe-DSL
-launch with fused warp-0 FP32 CSR outlier accumulation, and ``M > 128`` by
+launch with warp-distributed FP32 CSR outlier accumulation, and ``M > 128`` by
 tiling rows in chunks of 128 without steady-state GPU allocations.  Outputs may
 be ``torch.bfloat16`` or ``torch.float32``.  Both a direct :func:`bf12_csr_gemv`
 entry point and the :class:`Plan` / ``PreparationSession`` lifecycle

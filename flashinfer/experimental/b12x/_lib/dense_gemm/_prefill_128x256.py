@@ -11,7 +11,8 @@ Design summary (strictly isolated from decode kernels):
     * TMA-first back-to-back TMA-A + TMA-B across K=128 pairs with 2-arrival
       mbarrier + K=128 pair SF register reuse (-50% global SF loads).
     * Hoisted ``tma_store_pipeline.producer_tail()`` outside persistent loop.
-    * ``L2::evict_first`` cache policy on C TMA stores when ``c_bytes >= 64 MiB``.
+    * ``L2::evict_first`` cache policy on C TMA stores when ``c_bytes >= evict_c_threshold_bytes``
+      (``(2 * l2_cache_bytes) // 3``: 64 MiB on 96 MiB SM120, 16 MiB on 24 MiB SM121).
     * Non-pow2 zero-phantom L2 strip swizzling (25->5, 20->5, 7->7, 6->6) with
       ``swizzle=1`` preserved in the candidate race set.
     * 288-thread ``atom_shape=(2,4,1)`` (1-slot B + register-neutral half-A
@@ -84,14 +85,41 @@ from b12x._lib.intrinsics.sync import (
     spin_wait_global_ge_i32,
     st_global_release_i32,
 )
-from b12x._lib.utils.device import require_min_compute_sms
+from b12x._lib.utils.device import capture_kernel_sm_scope
+from b12x._lib.utils.l2 import (
+    DEFAULT_L2_CACHE_BYTES,
+    l2_working_set_threshold_bytes,
+    resolve_l2_cache_bytes,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.scale_layout import (
     sm120_make_smem_layout_sfa,
     sm120_make_smem_layout_sfb,
 )
 
-_EVICT_C_THRESHOLD_BYTES = 64 * 1024 * 1024  # 64 MiB
+_EVICT_C_THRESHOLD_BYTES = l2_working_set_threshold_bytes(
+    DEFAULT_L2_CACHE_BYTES
+)  # 64 MiB on 96 MiB L2
+
+
+def evict_c_threshold_bytes(
+    device: object | None = None,
+    *,
+    l2_cache_bytes: Optional[int] = None,
+    compute_capability: Optional[tuple[int, int]] = None,
+) -> int:
+    """Return the ``L2::evict_first`` C-store threshold ``(2 * l2) // 3`` in bytes.
+
+    Equals 64 MiB on 96 MiB SM120, 16 MiB on 24 MiB SM121 (GB10), and 32 MiB on
+    48 MiB SM120 SKUs.
+    """
+    resolved_l2 = resolve_l2_cache_bytes(
+        device,
+        compute_capability=compute_capability,
+        l2_cache_size=l2_cache_bytes,
+    )
+    return l2_working_set_threshold_bytes(resolved_l2)
+
 
 # 288-thread Hybrid DP + Tail-Wave / 2-Wave Stream-K constants (transient workspace only).
 STREAMK_SLOT_FLOATS = 128 * 256  # 32,768 FP32 elements per Stream-K tile
@@ -223,27 +251,24 @@ def split_streamk_workspace(
     return sk_partials, sk_locks, max_sk_slots
 
 
-def require_streamk_min_compute_sms(
+def streamk_launch_sm_scope(
     sm_count: int,
     *,
     device: torch.device | int | str | None = None,
     stream: object | None = None,
+    available_sms: int | None = None,
     owner: str = "Prefill128x256Mxfp8Kernel (Stream-K)",
-) -> int:
-    """Enforce active SM co-residency and record ``min_compute_sms`` for Stream-K launches.
-
-    Prefill128x256 Stream-K launches ``sm_count`` 1-CTA/SM blocks non-cooperatively
-    and uses turn-ordered ``spin_wait_global_ge_i32`` reductions across CTAs;
-    all ``sm_count`` blocks must be simultaneously resident to prevent deadlock.
-    """
-    required_sms = int(sm_count)
-    require_min_compute_sms(
-        required_sms,
+):
+    """Context manager guarding a reducible cooperative Stream-K launch and attributing its node."""
+    return capture_kernel_sm_scope(
+        int(sm_count),
         device=device,
         stream=stream,
+        available_sms=available_sms,
         owner=owner,
+        cooperative_grid_policy="clamp_largest_axis",
+        min_compute_sms=1,
     )
-    return required_sms
 
 
 @dsl_user_op
@@ -336,6 +361,7 @@ class Prefill128x256Mxfp8Kernel:
         quantize_c: bool = False,
         quantize_c_write_scale_rows: bool = True,
         b_pingpong: bool = True,
+        l2_cache_bytes: Optional[int] = None,
     ):
         if sf_vec_size != 32:
             raise ValueError(
@@ -362,6 +388,11 @@ class Prefill128x256Mxfp8Kernel:
         self.use_pdl = bool(self.use_streamk and resolved_pdl)
         self.quantize_c = bool(quantize_c)
         self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
+        self.evict_c_threshold_bytes = (
+            _EVICT_C_THRESHOLD_BYTES
+            if self.quantize_c
+            else evict_c_threshold_bytes(l2_cache_bytes=l2_cache_bytes)
+        )
         # Certified SM120 defaults:
         # - runtime-opaque 241 k_len + unified SK-guarded CFG for v15_241_DP
         # - 187-tile tail cap + 2-wave Stream-K
@@ -669,14 +700,7 @@ class Prefill128x256Mxfp8Kernel:
             grid_x = total_tiles
         if grid_x < Int32(1):
             grid_x = Int32(1)
-        if cutlass.const_expr(self.use_streamk):
-            if sk_tiles > Int32(0):
-                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
-                    grid=[1, 1, 1],
-                    block=[256, 1, 1],
-                    stream=stream,
-                )
-        self.kernel_v15(
+        kernel_args = (
             tma_atom_a,
             tma_tensor_a,
             tma_atom_b,
@@ -703,13 +727,38 @@ class Prefill128x256Mxfp8Kernel:
             self.sfb_smem_layout_staged,
             self.epi_smem_layout_staged,
             alpha,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[self.threads_per_cta, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=self.use_pdl,
         )
+        if cutlass.const_expr(self.use_streamk):
+            if sk_tiles > Int32(0):
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
+                    grid=[1, 1, 1],
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
+                self.kernel_v15(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    cooperative=True,
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.kernel_v15(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+        else:
+            self.kernel_v15(*kernel_args).launch(
+                grid=[grid_x, 1, 1],
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     # -----------------------------------------------------------------------
     # Shared device helpers (consumer K-loop, producer K-loop, epilogues)
@@ -2198,7 +2247,7 @@ class Prefill128x256Mxfp8Kernel:
             * Int64(2)
         )
         c_store_policy = Int64(create_l2_evict_normal_policy())
-        if c_bytes >= Int64(_EVICT_C_THRESHOLD_BYTES):
+        if c_bytes >= Int64(self.evict_c_threshold_bytes):
             c_store_policy = Int64(create_l2_evict_first_policy())
 
         gC_mnl_slice = gC_mnl[(None, None, tile_m, tile_n, tile_l)]
@@ -3686,14 +3735,7 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
         if grid_x < Int32(1):
             grid_x = Int32(1)
 
-        if cutlass.const_expr(self.use_streamk):
-            if sk_tiles > Int32(0):
-                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
-                    grid=[1, 1, 1],
-                    block=[256, 1, 1],
-                    stream=stream,
-                )
-        self.kernel_swiglu(
+        kernel_args = (
             tma_atom_a,
             tma_tensor_a,
             tma_atom_b128,
@@ -3718,13 +3760,38 @@ class Prefill128x256SwiGLUQuantKernel(Prefill128x256Mxfp8Kernel):
             self.sfb_smem_layout_staged,
             self.epi_smem_layout_staged,
             alpha,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[self.threads_per_cta, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=self.use_pdl,
         )
+        if cutlass.const_expr(self.use_streamk):
+            if sk_tiles > Int32(0):
+                _zero_streamk_locks_kernel(sk_locks, sk_tiles, self.use_pdl).launch(
+                    grid=[1, 1, 1],
+                    block=[256, 1, 1],
+                    stream=stream,
+                )
+                self.kernel_swiglu(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    cooperative=True,
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.kernel_swiglu(*kernel_args).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=[1, 1, 1],
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+        else:
+            self.kernel_swiglu(*kernel_args).launch(
+                grid=[grid_x, 1, 1],
+                block=[self.threads_per_cta, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.kernel
     def kernel_swiglu(

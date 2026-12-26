@@ -548,6 +548,7 @@ def test_a16_small_m_mxfp8_wide_tile_remains_eligible():
         dense_config=None,
         a16_backend="auto",
         tc_gemv_dsmem=None,
+        tc_gemv_evict_ck128=None,
         fuse_swiglu=False,
         prefill_variant=None,
     )
@@ -581,6 +582,7 @@ def test_iq2_transposed_tiles_are_raced_without_split_k():
         dense_config=None,
         a16_backend="auto",
         tc_gemv_dsmem=None,
+        tc_gemv_evict_ck128=None,
         fuse_swiglu=False,
         prefill_variant=None,
     )
@@ -627,6 +629,7 @@ def test_nvfp4_a16_races_k256_tiles():
             dense_config=None,
             a16_backend="auto",
             tc_gemv_dsmem=None,
+            tc_gemv_evict_ck128=None,
             fuse_swiglu=False,
             prefill_variant=None,
         )

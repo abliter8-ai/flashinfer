@@ -347,7 +347,11 @@ class TuningCacheRequirement:
 
 @dataclass(frozen=True)
 class TuningRequirement:
-    """One rank's winner from its tuning shard."""
+    """One rank's winner from its tuning shard.
+
+    ``latency_us`` carries the scored ranking metric when the contract
+    configures ``candidate_score_us``, and the raw measured latency otherwise.
+    """
 
     key: str
     ranks: tuple[int, ...]
@@ -545,6 +549,10 @@ class _Prepared:
     collective_tuning: _CollectiveCalibrationRecord | None = None
     variants: Mapping[int, Plan] | None = None
     scratch: tuple[ScratchBufferSpec, ...] | None = None
+    cache_candidate_program_identity: str | None = None
+    cache_coverage: FrozenMapping | None = None
+    cache_programs: frozenset = frozenset()
+    cache_dependency_configs: tuple[tuple[str, FrozenMapping, FrozenMapping], ...] = ()
     users: list = field(default_factory=list)
     closed: bool = False
 

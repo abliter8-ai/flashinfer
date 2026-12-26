@@ -314,8 +314,14 @@ def _backend(query: GdnQuery) -> str:
 
 def _tuning_parameters(query: GdnQuery, device):
     del device
-    # Production dispatch is fixed by the equal-head KDA / grouped-head GDN recipe.
-    return {"backend": (_backend(query),)}
+    # Production backend dispatch is fixed by the KDA vs scalar-GDN recipe.
+    # Equal-head KDA supports both 16-row and 32-row value tiles (CuTe
+    # speculative recovery and Triton decode) across all devices; scalar GDN
+    # requires recurrent_block_v=32.
+    return {
+        "backend": (_backend(query),),
+        "recurrent_block_v": (16, 32) if query.is_kda else (32,),
+    }
 
 
 # The state slot count sizes the caller's pool; it does not change which

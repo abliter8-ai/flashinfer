@@ -627,3 +627,131 @@ def test_extreme_decay_prefix_endpoint_and_overflow_order():
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+@pytest.mark.parametrize(
+    "warps,elements,rows,d,n",
+    [
+        (32, 8, 128, 64, 128),
+        (32, 32, 64, 64, 128),
+        (16, 8, 32, 64, 128),
+        (16, 8, 16, 64, 128),
+        (16, 1, 64, 64, 128),
+        (16, 2, 64, 64, 128),
+        (32, 32, 32, 128, 128),
+        (16, 64, 64, 128, 128),
+    ],
+)
+def test_expanded_tuning_configs_fp32_parity_and_cudagraph(warps, elements, rows, d, n):
+    from b12x._lib.utils.device import limit_active_sm_count
+
+    args, out = inputs((7, 129, 0, 257), dim=d, dstate=n)
+    init_state = args[7].clone()
+    expected, states = reference(args, out)
+    cfg = mamba_ssd.MambaConfig(warps, elements, rows)
+    with prepared(args, out, cfg) as (plan, workspace):
+        args[7].copy_(init_state)
+        out.fill_(float("nan"))
+        mamba_ssd.run(*args, out=out, plan=plan, workspace=workspace)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        args[7].copy_(init_state)
+        out.fill_(float("nan"))
+        with torch.cuda.graph(graph):
+            mamba_ssd.run(*args, out=out, plan=plan, workspace=workspace)
+        torch.cuda.synchronize()
+
+        args[7].copy_(init_state)
+        args[7][args[10][[0, 1, 3]]] = float("nan")
+        out.fill_(float("nan"))
+        workspace.fill_(0xA5)
+        with limit_active_sm_count(40, device=out.device):
+            graph.replay()
+        torch.cuda.synchronize()
+
+        assert torch.isfinite(out).all()
+        assert torch.isfinite(args[7]).all()
+        assert_numerics(out, expected)
+        assert_numerics(args[7], states)
+
+
+def test_preparation_session_efforts_zero_owner_leak_and_frozen_graph():
+    from b12x._lib.utils.device import limit_active_sm_count
+    from b12x.preparation import autotune_effort
+
+    args, out = inputs((128, 129), heads=16, groups=4, dim=64, dstate=128)
+    init_state = args[7].clone()
+    expected, states = reference(args, out)
+
+    for effort, do_autotune, override in (
+        ("off", True, None),
+        ("default", True, None),
+        ("audit", False, mamba_ssd.MambaConfig(16, 1, 16)),
+    ):
+        with autotune_effort(effort):
+            query = mamba_ssd.query_from_call(*args, out=out)
+            assert query.autotune_effort == effort
+            plan = mamba_ssd.plan(query, device=out.device, override=override)
+        workspace = torch.empty(
+            plan.memory_requirements().scratch_nbytes,
+            dtype=torch.uint8,
+            device=out.device,
+        )
+        req_name = f"mamba_{effort}"
+
+        def make_prepare_call():
+            def prepare_call(state):
+                return PreparedCall(
+                    run=lambda: state.run(*args, out=out, workspace=workspace),
+                    produce=lambda: args[7].copy_(init_state),
+                    restore=lambda: args[7].copy_(init_state),
+                )
+
+            return prepare_call
+
+        with (
+            autotune_effort(effort),
+            PreparationSession(
+                device=out.device,
+                autotune=do_autotune,
+                compile_workers=1,
+            ) as session,
+        ):
+            call_fn = make_prepare_call()
+            session.prepare(
+                (
+                    plan.request(
+                        name=req_name,
+                        prepare_call=call_fn,
+                        benchmark_call=call_fn,
+                    ),
+                )
+            )
+            assert plan._prepared is not None and plan._prepared.owners == ()
+            session.freeze()
+
+            args[7].copy_(init_state)
+            out.fill_(float("nan"))
+            mamba_ssd.run(*args, out=out, plan=plan, workspace=workspace)
+            torch.cuda.synchronize()
+
+            graph = torch.cuda.CUDAGraph()
+            args[7].copy_(init_state)
+            out.fill_(float("nan"))
+            with torch.cuda.graph(graph):
+                mamba_ssd.run(*args, out=out, plan=plan, workspace=workspace)
+            torch.cuda.synchronize()
+
+            args[7].copy_(init_state)
+            args[7][args[10]] = float("nan")
+            out.fill_(float("nan"))
+            workspace.fill_(0x5A)
+            with limit_active_sm_count(40, device=out.device):
+                graph.replay()
+            torch.cuda.synchronize()
+
+            assert torch.isfinite(out).all()
+            assert torch.isfinite(args[7]).all()
+            assert_numerics(out, expected)
+            assert_numerics(args[7], states)

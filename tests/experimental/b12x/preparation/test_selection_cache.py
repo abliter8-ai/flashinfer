@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 import importlib
 import json
+import os
 
 import pytest
 import torch
@@ -513,3 +514,148 @@ def test_changed_losing_candidate_retunes_and_reuses_unchanged_programs(
     built.clear()
     assert prepare() == ("tuned", 3)
     assert built == []
+
+
+def test_selection_cache_overwrite_policy_and_peer_flush_isolation(
+    cache_device, tmp_path
+):
+    identity = cache_identity({"model": "shared-sku"}, 0)
+    rank0 = SelectionCache(tmp_path, identity)
+    rank2 = SelectionCache(tmp_path, identity)
+
+    # Rank 2 writes key "shared" with overwrite=False while absent on disk.
+    rank2.save(
+        "shared",
+        assignment={"width": 4},
+        config={"width": 4},
+        coverage={"measured_count": 3},
+        programs=(),
+        overwrite=False,
+    )
+    # Rank 0 flushes an unrelated key; its in-memory lookup table must not absorb
+    # Rank 2's concurrent mid-session write for "shared".
+    rank0.save(
+        "other",
+        assignment={"width": 2},
+        config={"width": 2},
+        coverage={"measured_count": 3},
+        programs=(),
+        overwrite=True,
+    )
+    assert rank0.get("shared") is None
+
+    # Rank 0 writes authoritative winner for "shared" (overwrite=True), replacing Rank 2.
+    rank0.save(
+        "shared",
+        assignment={"width": 1},
+        config={"width": 1},
+        coverage={"measured_count": 3},
+        programs=(),
+        overwrite=True,
+    )
+    # Rank 2 attempting another overwrite=False flush must not clobber Rank 0's record.
+    rank2.save(
+        "shared",
+        assignment={"width": 4},
+        config={"width": 4},
+        coverage={"measured_count": 3},
+        programs=(),
+        overwrite=False,
+    )
+    reloaded = SelectionCache(tmp_path, identity)
+    assert reloaded.get("shared")["assignment"]["width"] == 1
+    assert reloaded.get("other")["assignment"]["width"] == 2
+
+    # Saving an identical record skips rewriting the file (mtime/inode unchanged).
+    before_stat = reloaded.path.stat()
+    reloaded.save(
+        "shared",
+        assignment={"width": 1},
+        config={"width": 1},
+        coverage={"measured_count": 3},
+        programs=(),
+        overwrite=True,
+    )
+    after_stat = reloaded.path.stat()
+    assert (after_stat.st_ino, after_stat.st_mtime_ns) == (
+        before_stat.st_ino,
+        before_stat.st_mtime_ns,
+    )
+
+    # Tuple-valued collective coverage normalizes to JSON-compatible lists so
+    # re-saving an identical record still skips rewriting and retains _content_sha256.
+    reloaded.save(
+        "collective",
+        assignment={"width": 2},
+        config={"width": 2},
+        coverage={"bucket_choices": ({"a": 1},)},
+        programs=(),
+        overwrite=True,
+    )
+    tuple_before_stat = reloaded.path.stat()
+    assert reloaded._content_sha256 is not None
+    reloaded.save(
+        "collective",
+        assignment={"width": 2},
+        config={"width": 2},
+        coverage={"bucket_choices": ({"a": 1},)},
+        programs=(),
+        overwrite=True,
+    )
+    tuple_after_stat = reloaded.path.stat()
+    assert (tuple_after_stat.st_ino, tuple_after_stat.st_mtime_ns) == (
+        tuple_before_stat.st_ino,
+        tuple_before_stat.st_mtime_ns,
+    )
+    assert reloaded._content_sha256 is not None
+
+
+def test_selection_cache_flush_exception_restore_preserves_overwrite_precedence(
+    cache_device, tmp_path, monkeypatch
+):
+    identity = cache_identity({"model": "flush-restore"}, 0)
+    seed = SelectionCache(tmp_path, identity)
+    seed.save(
+        "shared",
+        assignment={"width": 9},
+        config={"width": 9},
+        coverage={"measured_count": 1},
+        programs=(),
+        overwrite=True,
+    )
+
+    cache = SelectionCache(tmp_path, identity)
+    cache.deferred = True
+    cache.save(
+        "shared",
+        assignment={"width": 1},
+        config={"width": 1},
+        coverage={"measured_count": 1},
+        programs=(),
+        overwrite=True,
+    )
+
+    def _failing_replace(_src, _dst):
+        # Queue a follow-up overwrite=False write during the failing flush so
+        # exception restore must preserve the prior overwrite=True precedence.
+        cache.save(
+            "shared",
+            assignment={"width": 2},
+            config={"width": 2},
+            coverage={"measured_count": 1},
+            programs=(),
+            overwrite=False,
+        )
+        raise OSError("simulated replace failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", _failing_replace)
+        with pytest.raises(OSError, match="simulated replace failure"):
+            cache.flush()
+
+    assert cache._pending["shared"][1] is True
+    assert cache._pending["shared"][0]["assignment"]["width"] == 2
+
+    cache.flush()
+    reloaded = SelectionCache(tmp_path, identity)
+    assert reloaded.get("shared")["assignment"]["width"] == 2

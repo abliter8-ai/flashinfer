@@ -16,6 +16,8 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import (
     compile_only_launches_enabled,
@@ -29,7 +31,7 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 
 _GROUPED_CACHE: dict[tuple, object] = {}
@@ -144,6 +146,117 @@ def build_request_query_groups(
     )
 
 
+@dsl_user_op
+def _ld_global_cs_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Coherent 32-bit streaming global load (ld.global.cs.u32)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_bf16_to_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Coherent 16-bit streaming BF16 load widened to FP32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 b; ld.global.cs.b16 b, [$1]; cvt.f32.bf16 $0, b; }",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_e4m3_to_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    """Coherent 8-bit streaming E4M3FN load widened to FP32 via hardware cvt."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{\n"
+            "  .reg .u32 r;\n"
+            "  .reg .b16 p, h0, h1;\n"
+            "  .reg .b32 h2;\n"
+            "  ld.global.cs.u8 r, [$1];\n"
+            "  cvt.u16.u32 p, r;\n"
+            "  cvt.rn.f16x2.e4m3x2 h2, p;\n"
+            "  mov.b32 {h0, h1}, h2;\n"
+            "  cvt.f32.f16 $0, h0;\n"
+            "}",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_u16(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Coherent 16-bit streaming global load zero-extended to u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.u16 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _cvt_e4m3x2_to_bf16x2(raw_u16: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Convert two packed E4M3FN bytes in the low 16 bits to packed BF16x2."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(raw_u16).ir_value(loc=loc, ip=ip)],
+            "{\n"
+            "  .reg .b16 p, h0, h1, b0, b1;\n"
+            "  .reg .b32 h2;\n"
+            "  .reg .f32 f0, f1;\n"
+            "  cvt.u16.u32 p, $1;\n"
+            "  cvt.rn.f16x2.e4m3x2 h2, p;\n"
+            "  mov.b32 {h0, h1}, h2;\n"
+            "  cvt.f32.f16 f0, h0;\n"
+            "  cvt.f32.f16 f1, h1;\n"
+            "  cvt.rn.bf16.f32 b0, f0;\n"
+            "  cvt.rn.bf16.f32 b1, f1;\n"
+            "  mov.b32 $0, {b0, b1};\n"
+            "}",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 class _GroupedRepresentativeScoreKernel:
     """Multi-query compressed-key scorer sharing key reads across a request group."""
 
@@ -208,6 +321,18 @@ class _GroupedRepresentativeScoreKernel:
                     0xFFFF0000
                 )
                 value = (lo | hi).to(Uint32)
+        return value
+
+    @cute.jit
+    def load_cache_pair_raw(self, pointer, offset, cache_aligned):
+        value = Uint32(0)
+        if cache_aligned:
+            if cutlass.const_expr(self.fp8):
+                value = _ld_global_cs_u16((pointer + offset).toint().to(Int64))
+            else:
+                value = _ld_global_cs_u32((pointer + offset).toint().to(Int64))
+        else:
+            value = self.load_pair(pointer, offset)
         return value
 
     @cute.jit
@@ -289,16 +414,42 @@ class _GroupedRepresentativeScoreKernel:
             d2s = [Float32(0.0) for _ in range(self.mma_slots)]
             d3s = [Float32(0.0) for _ in range(self.mma_slots)]
 
+            elem_bytes = Int64(1) if cutlass.const_expr(self.fp8) else Int64(2)
+            align_mask = Int64(1) if cutlass.const_expr(self.fp8) else Int64(3)
+            cache_aligned = (
+                (
+                    Int64(cache.toint())
+                    | (page_stride * elem_bytes)
+                    | (token_stride * elem_bytes)
+                )
+                & align_mask
+            ) == Int64(0)
             for tile in cutlass.range_constexpr(self.dim // 16):
                 mma_column = (Int32(tile * 16) + matrix_pair * Int32(2)).to(Int64)
                 # Load the 16 compressed representative keys ONCE across all W queries.
                 a0, a1, a2, a3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                 if valid_page[0] != Int32(0):
-                    a0 = self.load_pair(cache, base[0] + mma_column)
-                    a2 = self.load_pair(cache, base[0] + mma_column + Int64(8))
+                    a0 = self.load_cache_pair_raw(
+                        cache, base[0] + mma_column, cache_aligned
+                    )
+                    a2 = self.load_cache_pair_raw(
+                        cache, base[0] + mma_column + Int64(8), cache_aligned
+                    )
                 if valid_page[1] != Int32(0):
-                    a1 = self.load_pair(cache, base[1] + mma_column)
-                    a3 = self.load_pair(cache, base[1] + mma_column + Int64(8))
+                    a1 = self.load_cache_pair_raw(
+                        cache, base[1] + mma_column, cache_aligned
+                    )
+                    a3 = self.load_cache_pair_raw(
+                        cache, base[1] + mma_column + Int64(8), cache_aligned
+                    )
+                if cutlass.const_expr(self.fp8):
+                    if cache_aligned:
+                        if valid_page[0] != Int32(0):
+                            a0 = _cvt_e4m3x2_to_bf16x2(a0)
+                            a2 = _cvt_e4m3x2_to_bf16x2(a2)
+                        if valid_page[1] != Int32(0):
+                            a1 = _cvt_e4m3x2_to_bf16x2(a1)
+                            a3 = _cvt_e4m3x2_to_bf16x2(a3)
 
                 if cutlass.const_expr(self.pair_pack):
                     for slot in cutlass.range_constexpr(self.mma_slots):
@@ -690,7 +841,18 @@ class _GroupedRepresentativeScoreKernel:
                                 dim_i = lane + Int32(part * 32)
                                 val = Float32(0.0)
                                 if dim_i < Int32(self.dim):
-                                    val = cache[key_base + dim_i.to(Int64)].to(Float32)
+                                    if cutlass.const_expr(self.fp8):
+                                        val = _ld_global_cs_e4m3_to_f32(
+                                            (cache + (key_base + dim_i.to(Int64)))
+                                            .toint()
+                                            .to(Int64)
+                                        )
+                                    else:
+                                        val = _ld_global_cs_bf16_to_f32(
+                                            (cache + (key_base + dim_i.to(Int64)))
+                                            .toint()
+                                            .to(Int64)
+                                        )
                                 key[part] = val
                     for w in cutlass.range_constexpr(self.max_group_queries):
                         if Int32(w) < row_count:
@@ -943,11 +1105,7 @@ def compile_score_representatives_grouped(
     device_index = prepared_query.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    workers = (
-        2 * torch.cuda.get_device_properties(device_index).multi_processor_count
-        if bounded
-        else 0
-    )
+    workers = 2 * get_active_sm_count(device_index) if bounded else 0
     geometry = (
         int(caps.index_heads),
         int(caps.index_head_dim),
@@ -989,7 +1147,7 @@ def compile_score_representatives_grouped(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "attention.qsa.representative_score_grouped",
-                    3,
+                    4,
                     compile_key,
                 ),
             )

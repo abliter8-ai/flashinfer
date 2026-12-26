@@ -180,8 +180,11 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
         max_active_clusters: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        """Extend the 16-argument parent launch ABI with scale_component and per-expert rate tables."""
+        """Launch persistent direct small-M FC2 at 2 CTAs per active cluster."""
 
+        sm_budget = max_active_clusters
+        if sm_budget < Int32(1):
+            sm_budget = Int32(1)
         self.kernel(
             intermediate_u32,
             down_rp,
@@ -201,7 +204,7 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             intermediate_tiles,
             packed_output_tiles,
         ).launch(
-            grid=(1, 1, 564),
+            grid=(1, 1, sm_budget * Int32(2)),
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=2,
             preferred_smem_carveout=100,

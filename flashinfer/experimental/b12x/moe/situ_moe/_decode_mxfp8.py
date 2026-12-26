@@ -5,8 +5,10 @@
 
 Targets Inkling 2 Mini MXFP8 expert layers (L20-23, block-32 UE8M0 E4M3) for
 decode batch sizes (M <= 16):
-  - Coalesced 256B/128B ``ld.global.nc.v4.u32``
-    weight streaming with register reuse across up to 4 routed tokens per active expert.
+  - Coalesced 256B/128B ``ld.global.nc.L2::cache_hint.v4.u32`` weight streaming
+    with register reuse across up to ``token_chunk`` routed tokens per active expert
+    (``L2::evict_first`` when ``count <= token_chunk``; ``L2::evict_normal`` when
+    multiple chunk passes re-read the expert weights).
   - Vectorized 16B ``ld_shared_v4_u32`` activation staging/reads combining 4x
     ``e4m3x4_dot_f32`` per ``_scale_dot_ue8m0`` and warp-hoisted 32-bit/16-bit
     global UE8M0 weight-scale loads (4x-8x fewer global scale loads).
@@ -20,14 +22,11 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32, const_expr
+from cutlass import Float32, Int32, Int64, Uint32, Uint64, const_expr
 
 from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
-    ld_global_nc_u16_zext_u32,
-    ld_global_nc_u32,
-    ld_global_nc_v4_u32,
     ld_global_u8,
     ld_global_v4_u32,
     ld_shared_v4_u32,
@@ -36,7 +35,12 @@ from b12x._lib.intrinsics.memory import (
 )
 
 from ._math import (
+    create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     e4m3x4_dot_f32,
+    ld_global_nc_l2evict_u16_zext_u32,
+    ld_global_nc_l2evict_u32,
+    ld_global_nc_l2evict_v4_u32,
     shfl_idx_f32,
     shfl_idx_u32,
     shfl_xor_f32,
@@ -107,6 +111,7 @@ def _accum_mxfp8_v4_chunk(
     token_chunk: cutlass.Constexpr,
     chunk_n: Int32,
     acc: cute.Tensor,
+    l2_policy: Uint64,
 ):
     byte_off = c * Int32(16)
     blk = c >> Int32(1)
@@ -115,7 +120,9 @@ def _accum_mxfp8_v4_chunk(
     w2 = Uint32(0)
     w3 = Uint32(0)
     if active:
-        w0, w1, w2, w3 = ld_global_nc_v4_u32(w_row_ptr + Int64(byte_off))
+        w0, w1, w2, w3 = ld_global_nc_l2evict_v4_u32(
+            w_row_ptr + Int64(byte_off), l2_policy
+        )
     for ci in cutlass.range_constexpr(token_chunk):
         if Int32(ci) < chunk_n:
             dot16 = Float32(0.0)
@@ -253,6 +260,7 @@ class SituDecodeFC1MXFP8Kernel:
         tile = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
+        l2_evict_first = create_l2_evict_first_policy()
 
         if const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -261,6 +269,14 @@ class SituDecodeFC1MXFP8Kernel:
         count = mActiveCounts[slot]
 
         if expert >= Int32(0) and count > Int32(0):
+            l2_policy = l2_evict_first
+            if const_expr(self.max_tokens > self.token_chunk):
+                l2_evict_normal = create_l2_evict_normal_policy()
+                l2_policy = (
+                    l2_evict_first
+                    if count <= Int32(self.token_chunk)
+                    else l2_evict_normal
+                )
             smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(self._get_shared_storage_cls())
             act_base = shared_ptr_to_u32(storage.payload.data_ptr())
@@ -307,8 +323,9 @@ class SituDecodeFC1MXFP8Kernel:
                     # 1 u32 load per 8 lanes (4 blocks = 128B) instead of 8x 1-byte loads.
                     s_word = Uint32(0)
                     if (lane16 & Int32(7)) == Int32(0):
-                        s_word = ld_global_nc_u32(
-                            s_row_ptr + Int64(ki * 8) + Int64(lane16 >> Int32(1))
+                        s_word = ld_global_nc_l2evict_u32(
+                            s_row_ptr + Int64(ki * 8) + Int64(lane16 >> Int32(1)),
+                            l2_policy,
                         )
                     s_word = shfl_idx_u32(s_word, src_lane8)
                     _accum_mxfp8_v4_chunk(
@@ -323,13 +340,14 @@ class SituDecodeFC1MXFP8Kernel:
                         self.token_chunk,
                         chunk_n,
                         acc,
+                        l2_policy,
                     )
 
                 if const_expr(self.has_v4_tail):
                     s_word_tail = Uint32(0)
                     if lane16 == Int32(0):
-                        s_word_tail = ld_global_nc_u32(
-                            s_row_ptr + Int64(self.k_v4_full * 8)
+                        s_word_tail = ld_global_nc_l2evict_u32(
+                            s_row_ptr + Int64(self.k_v4_full * 8), l2_policy
                         )
                     s_word_tail = shfl_idx_u32(s_word_tail, src_lane8)
                     _accum_mxfp8_v4_chunk(
@@ -344,6 +362,7 @@ class SituDecodeFC1MXFP8Kernel:
                         self.token_chunk,
                         chunk_n,
                         acc,
+                        l2_policy,
                     )
 
                 if const_expr(self.release_dependents):
@@ -478,12 +497,21 @@ class SituDecodeFC2MXFP8Kernel:
         tile = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
+        l2_evict_first = create_l2_evict_first_policy()
 
         # Route metadata and weight/scale addresses were ready before quant_fc2.
         expert = mActiveExperts[slot]
         count = mActiveCounts[slot]
 
         if expert >= Int32(0) and count > Int32(0):
+            l2_policy = l2_evict_first
+            if const_expr(self.max_tokens > self.token_chunk):
+                l2_evict_normal = create_l2_evict_normal_policy()
+                l2_policy = (
+                    l2_evict_first
+                    if count <= Int32(self.token_chunk)
+                    else l2_evict_normal
+                )
             smem = cutlass.memory.SmemAllocator()
             storage = smem.allocate(self._get_shared_storage_cls())
             act_base = shared_ptr_to_u32(storage.payload.data_ptr())
@@ -534,13 +562,16 @@ class SituDecodeFC2MXFP8Kernel:
                     sw_b = Uint32(0)
                     if const_expr(self.k_blocks % 4 == 0):
                         if lane8 == Int32(0):
-                            s_word = ld_global_nc_u32(s_row_ptr + Int64(ki * 4))
+                            s_word = ld_global_nc_l2evict_u32(
+                                s_row_ptr + Int64(ki * 4), l2_policy
+                            )
                         s_word = shfl_idx_u32(s_word, src_lane8)
                         sw_b = (s_word >> byte_shift8) & Uint32(0xFF)
                     else:
                         if (lane8 & Int32(3)) == Int32(0):
-                            s_word = ld_global_nc_u16_zext_u32(
-                                s_row_ptr + Int64(ki * 4) + Int64(lane8 >> Int32(1))
+                            s_word = ld_global_nc_l2evict_u16_zext_u32(
+                                s_row_ptr + Int64(ki * 4) + Int64(lane8 >> Int32(1)),
+                                l2_policy,
                             )
                         s_word = shfl_idx_u32(s_word, src_lane4)
                         sw_b = (s_word >> byte_shift4) & Uint32(0xFF)
@@ -556,13 +587,14 @@ class SituDecodeFC2MXFP8Kernel:
                         self.token_chunk,
                         chunk_n,
                         acc,
+                        l2_policy,
                     )
 
                 if const_expr(self.has_v4_tail):
                     s_word_tail = Uint32(0)
                     if lane8 == Int32(0):
-                        s_word_tail = ld_global_nc_u16_zext_u32(
-                            s_row_ptr + Int64(self.k_v4_full * 4)
+                        s_word_tail = ld_global_nc_l2evict_u16_zext_u32(
+                            s_row_ptr + Int64(self.k_v4_full * 4), l2_policy
                         )
                     s_word_tail = shfl_idx_u32(s_word_tail, src_lane4)
                     _accum_mxfp8_v4_chunk(
@@ -577,6 +609,7 @@ class SituDecodeFC2MXFP8Kernel:
                         self.token_chunk,
                         chunk_n,
                         acc,
+                        l2_policy,
                     )
 
                 if const_expr(self.release_dependents):

@@ -43,6 +43,7 @@ _FUNCTIONS = {
     "DenseGemmConfig": ("._tuning", "DenseGemmConfig"),
     "bmm": ("._bmm.api", "bmm"),
     "BmmQuery": ("._bmm._tuning", "BmmQuery"),
+    "BmmConfig": ("._bmm._tuning", "BmmConfig"),
     "plan_bmm": ("._bmm.api", "plan"),
     "can_implement_bmm": ("._bmm.api", "can_implement_bmm"),
     "is_bmm_supported": ("._bmm.api", "is_bmm_supported"),

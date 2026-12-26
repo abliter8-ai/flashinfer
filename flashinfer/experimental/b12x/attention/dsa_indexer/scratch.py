@@ -24,6 +24,12 @@ from b12x._lib.utils.device import (
     validate_active_sm_count,
     validate_reserve_sms,
 )
+from b12x.attention._shared.fused_indexer_scratch import (
+    _FORCE_LAST_CTA,
+    default_fused_ctas_per_group,
+    fused_indexer_scratch_capacity,
+    resolve_fused_merge_threshold,
+)
 from b12x.attention.dsa_indexer._impl import (
     IndexerContiguousMetadata,
     IndexerPagedDecodeMetadata,
@@ -31,7 +37,7 @@ from b12x.attention.dsa_indexer._impl import (
 from b12x.attention.dsa_indexer.msa_reference import (
     MSA_BLOCK_TOKENS,
 )
-from ._tuning import FUSED_MERGE_AUTO, FUSED_MERGE_CHOICES
+from ._tuning import FUSED_MERGE_AUTO, FUSED_MERGE_CHOICES, FUSED_MERGE_COOPERATIVE
 
 _PAGED_INDEX_SUPERTILE_K_ENV = "B12X_PAGED_INDEX_SUPERTILE_K"
 _PAGED_INDEX_SUPERTILE_K_DEFAULT = 32768
@@ -262,6 +268,8 @@ class B12XIndexerPagedScratchCaps:
     num_idx_heads: int = 1
     # Cross-CTA merge arm of the fused route (see DsaIndexerConfig.fused_merge).
     fused_merge: str = FUSED_MERGE_AUTO
+    # Explicit CTA-per-group override for paged_fused (None uses planner default).
+    fused_ctas_per_group: int | None = None
     reserve_sms: int = 0
     active_sm_count: int = 0
     output_physical_slots: bool = False
@@ -275,6 +283,13 @@ class B12XIndexerPagedScratchCaps:
             raise ValueError(
                 f"unsupported fused_merge {self.fused_merge!r}; expected one of "
                 f"{FUSED_MERGE_CHOICES}"
+            )
+        if self.fused_ctas_per_group is not None and (
+            type(self.fused_ctas_per_group) is not int or self.fused_ctas_per_group <= 0
+        ):
+            raise ValueError(
+                "fused_ctas_per_group must be None or a positive integer, "
+                f"got {self.fused_ctas_per_group!r}"
             )
         validate_reserve_sms(self.reserve_sms)
         validate_active_sm_count(self.active_sm_count)
@@ -960,7 +975,8 @@ def _resolve_indexer_paged_route(
     supertile_tokens: int,
     compute_capability: tuple[int, int] | None = None,
 ) -> tuple[str, int | None]:
-    route = str(caps.route)
+    explicit_route = str(caps.route)
+    route = explicit_route
     prefill_block_k: int | None = None
     if compute_capability is None:
         device = torch.device(caps.device)
@@ -1050,10 +1066,19 @@ def _resolve_indexer_paged_route(
                 f"prefill_block_k={prefill_block_k}"
             )
     elif route == INDEXER_PAGED_ROUTE_FUSED:
+        if (
+            explicit_route == INDEXER_PAGED_ROUTE_FUSED
+            and compute_capability is not None
+            and compute_capability not in {(12, 0), (12, 1)}
+        ):
+            raise ValueError(
+                "fused paged indexer route requires an SM120 or SM121 device, "
+                f"got compute_capability={compute_capability}"
+            )
         if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             raise ValueError("fused paged indexer route is decode-only")
         from b12x.attention.dsa_indexer.fused_indexer import (
-            resolve_fused_indexer_path,
+            supports_fused_indexer,
         )
         from b12x.attention.dsa_indexer.kernel import (
             _num_q_head_tiles,
@@ -1062,12 +1087,12 @@ def _resolve_indexer_paged_route(
         width = int(caps.max_page_table_width) * int(caps.page_size)
         if not (
             os.getenv("B12X_FUSED_INDEXER", "1") != "0"
-            and resolve_fused_indexer_path(
+            and str(caps.score_mode) == "dsa"
+            and int(caps.page_size) == 64
+            and supports_fused_indexer(
                 topk=int(caps.topk),
                 num_rows=int(caps.max_q_rows),
                 width=int(width),
-                num_heads=int(caps.num_q_heads),
-                compute_capability=compute_capability,
             )
             and _num_q_head_tiles(int(caps.num_q_heads)) in (1, 2, 4)
         ):
@@ -1077,6 +1102,14 @@ def _resolve_indexer_paged_route(
                 f"width={width}, num_q_heads={int(caps.num_q_heads)}"
             )
     elif route == INDEXER_PAGED_ROUTE_PREFILL_FUSED:
+        if compute_capability is not None and compute_capability not in {
+            (12, 0),
+            (12, 1),
+        }:
+            raise ValueError(
+                "prefill_fused paged indexer route requires an SM120 or SM121 device, "
+                f"got compute_capability={compute_capability}"
+            )
         from b12x.attention.dsa_indexer.fp8_prefill_fused import (
             supports_fp8_prefill_fused,
         )
@@ -1163,6 +1196,11 @@ def _indexer_paged_scratch_layout(
     grouped_split_counts_elements = 0
     grouped_meta_words = 0
     if route == INDEXER_PAGED_ROUTE_GROUPED:
+        if caps.fused_ctas_per_group is not None:
+            raise ValueError(
+                f"fused_ctas_per_group requires route={INDEXER_PAGED_ROUTE_FUSED!r}, "
+                f"got {route!r}"
+            )
         from b12x.attention.dsa_indexer.fp8_grouped_decode import (
             fp8_grouped_decode_carry_slots,
             fp8_grouped_decode_num_ctas,
@@ -1209,29 +1247,76 @@ def _indexer_paged_scratch_layout(
             * _PAGED_INDEX_TILE_BLOCK_Q
             * _PAGED_INDEX_TILE_BLOCK_K,
         )
+        if caps.fused_ctas_per_group is not None and route != INDEXER_PAGED_ROUTE_FUSED:
+            raise ValueError(
+                f"fused_ctas_per_group requires route={INDEXER_PAGED_ROUTE_FUSED!r}, "
+                f"got {route!r}"
+            )
         if route == INDEXER_PAGED_ROUTE_FUSED:
-            from b12x.attention.dsa_indexer.fused_indexer import (
-                fused_indexer_scratch_capacity,
-                resolve_fused_merge_threshold,
+            if caps.fused_ctas_per_group is not None:
+                if compute_capability is not None and compute_capability not in {
+                    (12, 0),
+                    (12, 1),
+                }:
+                    raise ValueError(
+                        "fused_ctas_per_group requires an SM120 or SM121 device, "
+                        f"got compute_capability={compute_capability}"
+                    )
+                fused_ctas_per_group = int(caps.fused_ctas_per_group)
+                if fused_ctas_per_group > int(caps.max_page_table_width):
+                    raise ValueError(
+                        f"fused_ctas_per_group ({fused_ctas_per_group}) exceeds "
+                        f"max_page_table_width ({int(caps.max_page_table_width)})"
+                    )
+            else:
+                fused_ctas_per_group = default_fused_ctas_per_group(
+                    num_rows=max_q_rows,
+                    max_pages=int(caps.max_page_table_width),
+                    num_sms=int(num_sms),
+                )
+            if (
+                max_q_rows * fused_ctas_per_group > _MAX_KERNEL_TENSOR_ELEMENTS
+                or fused_ctas_per_group * int(caps.topk) > _MAX_KERNEL_TENSOR_ELEMENTS
+                or (
+                    fused_ctas_per_group > 1
+                    and max_q_rows * fused_ctas_per_group * int(caps.topk)
+                    > _MAX_KERNEL_TENSOR_ELEMENTS
+                )
+            ):
+                raise ValueError(
+                    "fused_ctas_per_group exceeds CUDA launch or pack bounds: "
+                    f"rows={max_q_rows}, ctas_per_group={fused_ctas_per_group}, "
+                    f"topk={int(caps.topk)}"
+                )
+            oversubscribed = (
+                device.type == "cuda"
+                and fused_ctas_per_group > 1
+                and max_q_rows * fused_ctas_per_group > int(num_sms)
             )
-
-            fused_ctas_per_group = max(
-                1,
-                min(
-                    int(caps.max_page_table_width),
-                    int(num_sms) // max(1, max_q_rows),
-                ),
+            if oversubscribed and caps.fused_merge == FUSED_MERGE_COOPERATIVE:
+                raise ValueError(
+                    "cooperative fused merge exceeds active SM resident capacity: "
+                    f"rows={max_q_rows}, ctas_per_group={fused_ctas_per_group}, "
+                    f"effective_sms={int(num_sms)}"
+                )
+            fused_merge_threshold = (
+                _FORCE_LAST_CTA
+                if oversubscribed
+                else resolve_fused_merge_threshold(
+                    caps.fused_merge,
+                    ctas_per_group=fused_ctas_per_group,
+                    num_heads=int(caps.num_q_heads),
+                    topk=int(caps.topk),
+                )
             )
-            fused_merge_threshold = resolve_fused_merge_threshold(
-                caps.fused_merge,
-                ctas_per_group=fused_ctas_per_group,
-                num_heads=int(caps.num_q_heads),
-                topk=int(caps.topk),
+            pack_sms = max(
+                int(num_sms),
+                max_q_rows * fused_ctas_per_group if fused_ctas_per_group > 1 else 0,
             )
             fused_pack_elements, fused_state_words = fused_indexer_scratch_capacity(
                 max_q_rows,
                 int(caps.topk),
-                int(num_sms),
+                pack_sms,
             )
         gather_k_rows = (
             int(supertile_tokens)
@@ -2800,12 +2885,17 @@ def plan_indexer_scratch(
     caps: B12XIndexerScratchCaps,
     *,
     fused_merge: str = FUSED_MERGE_AUTO,
+    fused_ctas_per_group: int | None = None,
 ) -> B12XIndexerScratchPlan:
     """Build a private layout after preparation selected its immutable config."""
     if not isinstance(caps, B12XIndexerScratchCaps):
         raise TypeError("caps must be B12XIndexerScratchCaps")
     if fused_merge not in FUSED_MERGE_CHOICES:
         raise ValueError(f"unsupported fused_merge {fused_merge!r}")
+    if fused_ctas_per_group is not None and (
+        caps.cache_format != "fp8" or caps.source_layout != INDEXER_SOURCE_LAYOUT_PAGED
+    ):
+        raise ValueError("fused_ctas_per_group requires paged FP8 indexer scratch")
     if caps.cache_format == "mxfp4":
         from dataclasses import replace
 
@@ -2864,6 +2954,7 @@ def plan_indexer_scratch(
                 score_mode=caps.score_mode,
                 num_idx_heads=caps.num_idx_heads,
                 fused_merge=fused_merge,
+                fused_ctas_per_group=fused_ctas_per_group,
                 reserve_sms=caps.reserve_sms,
                 active_sm_count=caps.active_sm_count,
                 output_physical_slots=caps.output_physical_slots,

@@ -211,6 +211,20 @@ def sm120_dsmem_split_eligible(num_splits: int) -> bool:
     return int(num_splits) in SM120_DSMEM_CLUSTER_SIZES
 
 
+def sm120_dsmem_env_disabled(
+    env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
+) -> bool:
+    """Return True when DSMEM cluster split-K is explicitly disabled via env kill switch."""
+    if env_var is not None:
+        specific = parse_pdl_env(os.environ.get(env_var))
+        if specific is not None:
+            return not specific
+    global_override = parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
+    if global_override is not None:
+        return not global_override
+    return False
+
+
 def sm120_dsmem_cluster_feasible(
     device: int | torch.device | str | None = None,
     *,
@@ -230,6 +244,27 @@ def sm120_dsmem_cluster_feasible(
     if get_active_sm_count(ordinal, stream=stream) < int(num_splits):
         return False
     return True
+
+
+def validate_explicit_dsmem_cluster(
+    device: int | torch.device | str | None,
+    *,
+    num_splits: int,
+    stream: object | None = None,
+    feasible_fn=None,
+) -> None:
+    """Validate explicit ``use_dsmem=True`` split count and live cluster feasibility."""
+    if not sm120_dsmem_split_eligible(num_splits):
+        raise ValueError(
+            f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {num_splits}"
+        )
+    check = sm120_dsmem_cluster_feasible if feasible_fn is None else feasible_fn
+    if not planning() and not check(device, num_splits=num_splits, stream=stream):
+        from b12x.preparation.types import CandidateResourceIneligibleError
+
+        raise CandidateResourceIneligibleError(
+            f"DSMEM cluster split-K (split_k={num_splits}) is not supported on device {device} / active stream context"
+        )
 
 
 def sm120_dsmem_split_enabled(
@@ -330,16 +365,43 @@ def estimate_dsmem_ctas_per_sm(
     threads_per_block: int,
     smem_bytes: int,
     estimated_regs_per_thread: int,
+    smem_per_sm: int | None = None,
+    regs_per_sm: int | None = None,
 ) -> int:
     """Estimate resident CTAs/SM bounded by per-SM shared memory and register file."""
-    smem_per_sm, regs_per_sm = device_sm_limits(device)
-    max_by_smem = smem_per_sm // max(int(smem_bytes), 1)
+    if smem_per_sm is None or regs_per_sm is None:
+        dev_smem, dev_regs = device_sm_limits(device)
+        if smem_per_sm is None:
+            smem_per_sm = dev_smem
+        if regs_per_sm is None:
+            regs_per_sm = dev_regs
+    max_by_smem = int(smem_per_sm) // max(int(smem_bytes), 1)
     warps_per_cta = max(1, (int(threads_per_block) + 31) // 32)
     # NVIDIA SM register file allocates in 256-register granules per warp.
     regs_per_warp = ((max(1, int(estimated_regs_per_thread)) * 32 + 255) // 256) * 256
     regs_per_cta = warps_per_cta * regs_per_warp
-    max_by_regs = regs_per_sm // max(regs_per_cta, 1)
+    max_by_regs = int(regs_per_sm) // max(regs_per_cta, 1)
     return max(0, min(max_by_smem, max_by_regs))
+
+
+def dsmem_auto_requires_single_wave(
+    compute_capability: tuple[int, int] | None,
+    *,
+    active_sm_count: int = 0,
+    physical_sm_count: int | None = None,
+) -> bool:
+    """Return whether automatic DSMEM cluster split-K enforces a single-wave cap.
+
+    SM120 enforces the single-wave cluster cap unconditionally. Full-device
+    SM121 (GB10, 48 SMs) allows multi-wave automatic DSMEM, whereas partitioned
+    SM121 green contexts (``active_sm_count < physical_sm_count``) re-enable
+    the single-wave cap.
+    """
+    if compute_capability != (12, 1):
+        return True
+    if type(physical_sm_count) is int and physical_sm_count > 0:
+        return int(active_sm_count) < physical_sm_count
+    return False
 
 
 def sm120_dsmem_auto_requires_single_wave(
@@ -367,7 +429,105 @@ def sm120_dsmem_auto_requires_single_wave(
         total_sms = int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
     except Exception:
         return True
-    return total_sms <= 0 or active_sms < total_sms
+    if total_sms <= 0:
+        return True
+    return dsmem_auto_requires_single_wave(
+        (12, 1),
+        active_sm_count=active_sms,
+        physical_sm_count=total_sms,
+    )
+
+
+def sm120_dsmem_auto_policy(
+    *,
+    compute_capability: tuple[int, int] | None,
+    active_sm_count: int,
+    physical_sm_count: int | None = None,
+    n_blocks: int,
+    split_k: int,
+    warps: int,
+    max_rows: int,
+    n_tiles: int = 1,
+    estimated_regs_per_thread: int = 64,
+    max_rows_for_split4: int | None = None,
+    env_var: str | None = "B12X_TC_GEMV_DSMEM_SPLIT",
+    default: bool = False,
+    env_override: bool | None = None,
+    global_env_override: bool | None = None,
+    smem_per_sm: int = _DEFAULT_SMEM_PER_SM_BYTES,
+    regs_per_sm: int = _DEFAULT_REGS_PER_SM,
+) -> bool:
+    """Device-free occupancy and single-wave predicate for automatic SM12x DSMEM split-K."""
+    split_k = int(split_k)
+    n_blocks = int(n_blocks)
+    warps = int(warps)
+    max_rows = int(max_rows)
+    n_tiles = int(n_tiles)
+    if n_blocks <= 0 or warps <= 0 or max_rows <= 0 or n_tiles <= 0:
+        return False
+    if split_k not in SM120_DSMEM_AUTO_CLUSTER_SIZES:
+        return False
+    if n_tiles > 1:
+        return False
+    if (
+        split_k == 4
+        and max_rows_for_split4 is not None
+        and max_rows > int(max_rows_for_split4)
+    ):
+        return False
+    if compute_capability is None or len(compute_capability) != 2:
+        return False
+    major, minor = int(compute_capability[0]), int(compute_capability[1])
+    sm = major * 10 + minor
+    if sm < 120:
+        return False
+    active_sms = int(active_sm_count)
+    if active_sms < split_k:
+        return False
+    specific = (
+        env_override
+        if env_override is not None
+        else (parse_pdl_env(os.environ.get(env_var)) if env_var is not None else None)
+    )
+    if specific is not None:
+        if not specific:
+            return False
+    else:
+        global_ov = (
+            global_env_override
+            if global_env_override is not None
+            else parse_pdl_env(os.environ.get("B12X_SM120_DSMEM_SPLIT"))
+        )
+        if global_ov is not None:
+            if not global_ov:
+                return False
+        elif sm in (120, 121):
+            if not ((split_k in SM120_DSMEM_AUTO_CLUSTER_SIZES) or bool(default)):
+                return False
+        elif not (bool(default) and sm >= 120):
+            return False
+    # Conservative upper bound shared across all four TC-GEMV families; actual
+    # per-kernel SharedStorage bytes are validated in validate_launcher_dsmem_cluster.
+    smem_bytes = dsmem_partials_smem_bytes(warps, max_rows, n_tiles)
+    ctas_per_sm = estimate_dsmem_ctas_per_sm(
+        None,
+        threads_per_block=warps * 32,
+        smem_bytes=smem_bytes,
+        estimated_regs_per_thread=estimated_regs_per_thread,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
+    )
+    if ctas_per_sm < 1:
+        return False
+    if not dsmem_auto_requires_single_wave(
+        (major, minor),
+        active_sm_count=active_sms,
+        physical_sm_count=physical_sm_count,
+    ):
+        return True
+    effective_ctas_per_sm = min(ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM)
+    max_clusters_per_wave = (active_sms // split_k) * effective_ctas_per_sm
+    return n_blocks <= max_clusters_per_wave
 
 
 def sm120_dsmem_auto_enabled(
@@ -427,23 +587,39 @@ def sm120_dsmem_auto_enabled(
         stream=stream,
     ):
         return False
-    # Conservative upper bound shared across all four TC-GEMV families; actual
-    # per-kernel SharedStorage bytes are validated in validate_launcher_dsmem_cluster.
-    smem_bytes = dsmem_partials_smem_bytes(warps, max_rows, n_tiles)
-    ctas_per_sm = estimate_dsmem_ctas_per_sm(
-        device,
-        threads_per_block=warps * 32,
-        smem_bytes=smem_bytes,
-        estimated_regs_per_thread=estimated_regs_per_thread,
-    )
-    if ctas_per_sm < 1:
+    ordinal = _cuda_device_ordinal(device)
+    if ordinal is None:
         return False
-    if not sm120_dsmem_auto_requires_single_wave(device, stream=stream):
-        return True
-    active_sms = get_active_sm_count(device, stream=stream)
-    effective_ctas_per_sm = min(ctas_per_sm, SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM)
-    max_clusters_per_wave = (active_sms // split_k) * effective_ctas_per_sm
-    return n_blocks <= max_clusters_per_wave
+    sm = get_sm_version(ordinal)
+    cc = (sm // 10, sm % 10) if sm > 0 else None
+    active_sms = get_active_sm_count(ordinal, stream=stream)
+    physical_sms: int | None = None
+    if sm == 121:
+        try:
+            total_sms = int(
+                torch.cuda.get_device_properties(ordinal).multi_processor_count
+            )
+        except Exception:
+            total_sms = 0
+        physical_sms = total_sms if total_sms > 0 else active_sms + 1
+    smem_per_sm, regs_per_sm = device_sm_limits(ordinal)
+    return sm120_dsmem_auto_policy(
+        compute_capability=cc,
+        active_sm_count=active_sms,
+        physical_sm_count=physical_sms,
+        n_blocks=n_blocks,
+        split_k=split_k,
+        warps=warps,
+        max_rows=max_rows,
+        n_tiles=n_tiles,
+        estimated_regs_per_thread=estimated_regs_per_thread,
+        max_rows_for_split4=max_rows_for_split4,
+        env_var=env_var,
+        default=default,
+        env_override=True,
+        smem_per_sm=smem_per_sm,
+        regs_per_sm=regs_per_sm,
+    )
 
 
 def _resolve_cu_function(raw_program: Any):
@@ -633,16 +809,20 @@ __all__ = [
     "SM120_DSMEM_MAX_CLUSTER_CTAS_PER_SM",
     "device_cluster_launch_supported",
     "device_sm_limits",
+    "dsmem_auto_requires_single_wave",
     "dsmem_partials_smem_bytes",
     "estimate_dsmem_ctas_per_sm",
     "get_active_sm_count",
     "query_cluster_occupancy",
     "sm120_dsmem_auto_enabled",
+    "sm120_dsmem_auto_policy",
     "sm120_dsmem_auto_requires_single_wave",
     "sm120_dsmem_cluster_feasible",
     "sm120_dsmem_context_key",
+    "sm120_dsmem_env_disabled",
     "sm120_dsmem_occupancy_ok",
     "sm120_dsmem_split_eligible",
     "sm120_dsmem_split_enabled",
+    "validate_explicit_dsmem_cluster",
     "validate_launcher_dsmem_cluster",
 ]

@@ -2096,3 +2096,255 @@ def test_dynamic_route_plan_payloads_packed_m32_full_route_plan_parity(monkeypat
     payloads_mono = _preparation._dynamic_route_plan_payloads(plan, caps)
     assert payloads_mono
     assert all(p["full_route_plan"] is False for p in payloads_mono)
+
+
+def test_sm120_small_expert_w4a8_expanded_csf_default_and_sm121_invariance():
+    """SM120 keeps expanded CSF scales by default for high-occupancy w4a8_mx M64/M128 prefill when E <= 128 and expanded scales <= 48 MiB."""
+    from dataclasses import replace
+
+    from b12x.moe.fused_moe._tuning import (
+        _SM120_SMALL_EXPERT_EXPANDED_CSF_MAX_SCALE_BYTES,
+        _w4a8_mx_expanded_scale_bytes,
+    )
+
+    sm121 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="NVIDIA GB10",
+    )
+    sm103 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(10, 3),
+        sm_count=148,
+        product_name="NVIDIA B300",
+    )
+
+    # Non-compact BF16 (intermediate % 128 == 0, dynamic_tile_m=64 at r/E=48..64)
+    # and compact-N64 prequantized MXFP8 (intermediate % 128 == 64,
+    # dynamic_tile_m=128 at r/E=48): SM120 suppresses default inline CSF for
+    # E <= 128 whose expanded UE8M0 scale footprint fits within 48 MiB when
+    # dynamic_tile_m in {64, 128} and routed_rows > 32 * num_experts, keeps
+    # csf_inline_scales=True reachable in TUNING.choices, preserves inline CSF
+    # for decode / low-occupancy (<= 32 rows/expert), for E >= 129, and for
+    # E <= 128 shapes exceeding 48 MiB, and leaves SM121, SM103, and
+    # device=None defaults invariant.
+    for hidden_size, intermediate_size, top_k, prequant, expected_tile_m in (
+        (2048, 512, 8, False, 64),
+        (5120, 576, 6, True, 128),
+    ):
+        for num_experts in (64, 128):
+            # High-occupancy prefill: routed_rows = 48 * num_experts > 32 * num_experts.
+            high_tokens = (48 * num_experts) // top_k
+            q = _make_w4a8_query(
+                num_tokens=high_tokens,
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                csf_inline_scales=True,
+                prequantized_input=prequant,
+            )
+            assert (
+                _w4a8_mx_expanded_scale_bytes(q)
+                <= _SM120_SMALL_EXPERT_EXPANDED_CSF_MAX_SCALE_BYTES
+            )
+            cfg_sm120 = TUNING.default_config(q, _SM120)
+            validate_moe_decode_config(q, cfg_sm120, _SM120)
+            assert cfg_sm120.backend == "dynamic"
+            assert cfg_sm120.dynamic_tile_m == expected_tile_m
+            assert cfg_sm120.csf_inline_scales is False
+
+            choices_sm120 = [c for _, c in TUNING.choices(q, _SM120)]
+            assert cfg_sm120 in choices_sm120
+            assert any(c.csf_inline_scales is True for c in choices_sm120)
+
+            cfg_sm121 = TUNING.default_config(q, sm121)
+            validate_moe_decode_config(q, cfg_sm121, sm121)
+            if prequant or cfg_sm121.dynamic_tile_m == 128:
+                # Compact N64 prefill and SM121 W4A8 M128 prefill retain inline CSF.
+                assert cfg_sm121.csf_inline_scales is True
+            else:
+                # Non-compact SM121 M64 dynamic keeps expanded CSF scales.
+                assert cfg_sm121.csf_inline_scales is False
+
+            for non_sm120 in (sm103, None):
+                cfg_other = TUNING.default_config(q, non_sm120)
+                validate_moe_decode_config(q, cfg_other, non_sm120)
+                assert cfg_other.csf_inline_scales is False
+
+            # Boundary at <= 32 routed rows/expert (and decode M=16): inline CSF is preserved on SM120.
+            for low_tokens in (16, (32 * num_experts) // top_k):
+                q_low = _make_w4a8_query(
+                    num_tokens=low_tokens,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    csf_inline_scales=True,
+                    prequantized_input=prequant,
+                )
+                cfg_low = TUNING.default_config(q_low, _SM120)
+                validate_moe_decode_config(q_low, cfg_low, _SM120)
+                assert cfg_low.csf_inline_scales is True
+
+        # Expert tables above the 128-expert L2 threshold retain inline CSF in M64/M128 prefill.
+        for num_experts, large_tokens in ((129, (48 * 129) // top_k), (384, 2560)):
+            q_large = _make_w4a8_query(
+                num_tokens=large_tokens,
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                csf_inline_scales=True,
+                prequantized_input=prequant,
+            )
+            cfg_sm120_large = TUNING.default_config(q_large, _SM120)
+            validate_moe_decode_config(q_large, cfg_sm120_large, _SM120)
+            assert cfg_sm120_large.dynamic_tile_m in {64, 128}
+            assert cfg_sm120_large.csf_inline_scales is True
+
+    # Compact-N64 BF16 micro (M=1, 4, 16) and dynamic M16 (M=128) keep inline CSF on SM120.
+    for low_tokens in (1, 4, 16, 128):
+        q_compact_bf16 = _make_w4a8_query(
+            num_tokens=low_tokens,
+            num_experts=128,
+            top_k=6,
+            hidden_size=5120,
+            intermediate_size=576,
+            csf_inline_scales=True,
+            prequantized_input=False,
+        )
+        cfg_compact_bf16 = TUNING.default_config(q_compact_bf16, _SM120)
+        validate_moe_decode_config(q_compact_bf16, cfg_compact_bf16, _SM120)
+        assert cfg_compact_bf16.csf_inline_scales is True
+
+    # Non-compact BF16 M64 boundary (45 MiB <= 48 MiB): E=128, top_k=3, H=5120,
+    # inter=768 at M=1536 (r/E=36) and M=2048 (r/E=48) switches to expanded CSF
+    # while M=1024 (r/E=24, dynamic_tile_m=32) stays inline.
+    for m_tok, exp_inline in ((1024, True), (1536, False), (2048, False)):
+        q_768 = _make_w4a8_query(
+            num_tokens=m_tok,
+            num_experts=128,
+            top_k=3,
+            hidden_size=5120,
+            intermediate_size=768,
+            csf_inline_scales=True,
+            prequantized_input=False,
+        )
+        assert _w4a8_mx_expanded_scale_bytes(q_768) == 45 * 1024 * 1024
+        cfg_768 = TUNING.default_config(q_768, _SM120)
+        validate_moe_decode_config(q_768, cfg_768, _SM120)
+        assert cfg_768.csf_inline_scales is exp_inline
+
+    # Additional small-expert shapes within 48 MiB stay on expanded CSF:
+    # Qwen-style (E=128, H=4096, I=768 -> 36 MiB) and wide-I E=64 (E=64, H=5120, I=1536 -> 45 MiB).
+    for num_experts, top_k, hidden_size, intermediate_size, expected_mib in (
+        (128, 8, 4096, 768, 36),
+        (64, 6, 5120, 1536, 45),
+    ):
+        q_small = _make_w4a8_query(
+            num_tokens=(48 * num_experts) // top_k,
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            csf_inline_scales=True,
+            prequantized_input=False,
+        )
+        assert _w4a8_mx_expanded_scale_bytes(q_small) == expected_mib * 1024 * 1024
+        cfg_small = TUNING.default_config(q_small, _SM120)
+        validate_moe_decode_config(q_small, cfg_small, _SM120)
+        assert cfg_small.dynamic_tile_m in {64, 128}
+        assert cfg_small.csf_inline_scales is False
+
+    # Wide-hidden E <= 128 shapes exceeding 48 MiB keep inline CSF on SM120:
+    # MiniMax-M3 (E=128, top_k=4, H=6144, I=768 -> 54 MiB) across M=1024..2048,
+    # plus wider shapes (E=128, H=5120, I=1024 -> 60 MiB; E=128, H=7168, I=2048 -> 168 MiB).
+    for m_tok, expected_tile in ((1024, 32), (1280, 64), (1536, 64), (2048, 64)):
+        q_minimax = _make_w4a8_query(
+            num_tokens=m_tok,
+            num_experts=128,
+            top_k=4,
+            hidden_size=6144,
+            intermediate_size=768,
+            csf_inline_scales=True,
+            prequantized_input=False,
+        )
+        assert _w4a8_mx_expanded_scale_bytes(q_minimax) == 54 * 1024 * 1024
+        cfg_minimax = TUNING.default_config(q_minimax, _SM120)
+        validate_moe_decode_config(q_minimax, cfg_minimax, _SM120)
+        assert cfg_minimax.backend == "dynamic"
+        assert cfg_minimax.dynamic_tile_m == expected_tile
+        assert cfg_minimax.csf_inline_scales is True
+
+    for hidden_size, intermediate_size, expected_mib in (
+        (5120, 1024, 60),
+        (7168, 2048, 168),
+    ):
+        q_wide = _make_w4a8_query(
+            num_tokens=1536,
+            num_experts=128,
+            top_k=4,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            csf_inline_scales=True,
+            prequantized_input=False,
+        )
+        assert _w4a8_mx_expanded_scale_bytes(q_wide) == expected_mib * 1024 * 1024
+        cfg_wide = TUNING.default_config(q_wide, _SM120)
+        validate_moe_decode_config(q_wide, cfg_wide, _SM120)
+        assert cfg_wide.dynamic_tile_m == 64
+        assert cfg_wide.csf_inline_scales is True
+
+    # Ungated relu2 uses intermediate_size FC1 rows instead of 2 * intermediate_size:
+    # E=128, H=6144, I=768 ungated is 36 MiB (2/3 of 54 MiB).
+    q_ungated = replace(
+        _make_w4a8_query(
+            num_tokens=1536,
+            num_experts=128,
+            top_k=4,
+            hidden_size=6144,
+            intermediate_size=768,
+            csf_inline_scales=True,
+            prequantized_input=False,
+        ),
+        activation="relu2",
+    )
+    assert _w4a8_mx_expanded_scale_bytes(q_ungated) == 36 * 1024 * 1024
+
+    # SM121 non-compact M16/M32 inline CSF default remains unchanged for E in {64, 128}.
+    for num_experts in (64, 128):
+        q_sm121 = _make_w4a8_query(
+            num_tokens=16,
+            num_experts=num_experts,
+            top_k=8,
+            hidden_size=2048,
+            intermediate_size=512,
+            csf_inline_scales=True,
+            prequantized_input=False,
+        )
+        cfg_sm121 = TUNING.default_config(q_sm121, sm121)
+        validate_moe_decode_config(q_sm121, cfg_sm121, sm121)
+        assert cfg_sm121.csf_inline_scales is True
+
+    # NVFP4 queries at E in {64, 128} are unaffected by the SM120 w4a8_mx guard.
+    for num_experts in (64, 128):
+        q_nvfp4 = replace(
+            _make_w4a8_query(
+                num_tokens=16,
+                num_experts=num_experts,
+                top_k=8,
+                hidden_size=2048,
+                intermediate_size=512,
+                csf_inline_scales=True,
+                prequantized_input=False,
+            ),
+            quant_mode="nvfp4",
+            quant_modes=("nvfp4",),
+            source_format="nvfp4",
+            csf_inline_scales_versioned=True,
+        )
+        cfg_nvfp4_sm120 = TUNING.default_config(q_nvfp4, _SM120)
+        validate_moe_decode_config(q_nvfp4, cfg_nvfp4_sm120, _SM120)
+        assert cfg_nvfp4_sm120.csf_inline_scales is True

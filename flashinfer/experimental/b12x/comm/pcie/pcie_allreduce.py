@@ -45,6 +45,7 @@ from .pcie_oneshot import (
     SUPPORTED_WORLD_SIZES as ONESHOT_WORLD_SIZES,
     TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_BYTES,
     PCIeOneshotAllReducePool,
+    _normalize_include_tagged_storage,
     _tp2_plain_remote_push_enabled,
     _broadcast_gather_object,
     _run_collective_preallocation_setup,
@@ -98,7 +99,12 @@ def _algorithm_override() -> str:
     return choice
 
 
-def recommended_max_bytes(world_size: int, *, default: int = DEFAULT_MAX_SIZE) -> int:
+def recommended_max_bytes(
+    world_size: int,
+    *,
+    default: int = DEFAULT_MAX_SIZE,
+    include_tagged_storage: Optional[bool] = None,
+) -> int:
     """Return the default dispatch capacity for the selected topology.
 
     Enabled TP2 graph peer-push needs at least 512 KiB. Callers must still use
@@ -108,9 +114,13 @@ def recommended_max_bytes(world_size: int, *, default: int = DEFAULT_MAX_SIZE) -
     caller policy, and larger native collectives remain supported.
     """
 
+    tagged_storage = _normalize_include_tagged_storage(include_tagged_storage)
     if world_size in ISLAND_RS_WORLD_SIZES and _algorithm_override() == "island_rs":
         return max(default, ISLAND_RS_MAX_BYTES)
-    if world_size == 2 and _tp2_plain_remote_push_enabled():
+    tp2_tagged = (
+        _tp2_plain_remote_push_enabled() if tagged_storage is None else tagged_storage
+    )
+    if world_size == 2 and tp2_tagged:
         return max(default, TP2_PLAIN_REMOTE_PUSH_AUTO_MAX_BYTES)
     if world_size in (9, 10):
         return min(default, PARTIAL_ISLAND_MAX_BYTES)
@@ -194,6 +204,7 @@ class PCIeAllReduce:
         algorithm_override: Optional[str] = None,
         hierarchical_deferred_consumption: Optional[bool] = None,
         hierarchical_threads: Optional[int] = None,
+        include_tagged_storage: Optional[bool] = None,
     ) -> "PCIeAllReduce":
         world_size = dist.get_world_size(group=exchange_group)
         algorithm = _algorithm_for_world_size(world_size)
@@ -221,6 +232,7 @@ class PCIeAllReduce:
                     ipc=ipc,
                     single_channel=single_channel,
                     max_concurrent_channels=max_concurrent_channels,
+                    include_tagged_storage=include_tagged_storage,
                 )
             except DirectMappingUnavailable:
                 if not qualify_direct:
@@ -233,6 +245,7 @@ class PCIeAllReduce:
                 algorithm = "oneshot"
         island_rs = None
         if algorithm == "hierarchical":
+            _normalize_include_tagged_storage(include_tagged_storage)
             if int(max_concurrent_channels) != 1:
                 raise ValueError(
                     "hierarchical all-reduce supports exactly one concurrent channel"
@@ -378,6 +391,7 @@ class PCIeAllReduce:
         algorithm_override: Optional[str] = None,
         hierarchical_deferred_consumption: Optional[bool] = None,
         hierarchical_threads: Optional[int] = None,
+        include_tagged_storage: Optional[bool] = None,
     ) -> "PCIeAllReduce":
         return cls.from_exchange_group(
             exchange_group=process_group,
@@ -393,6 +407,14 @@ class PCIeAllReduce:
             algorithm_override=algorithm_override,
             hierarchical_deferred_consumption=hierarchical_deferred_consumption,
             hierarchical_threads=hierarchical_threads,
+            include_tagged_storage=include_tagged_storage,
+        )
+
+    @property
+    def include_tagged_storage(self) -> bool:
+        """Whether the active oneshot runtime reserves tagged peer-push shards."""
+        return self.algorithm == "oneshot" and bool(
+            getattr(self._runtime, "include_tagged_storage", False)
         )
 
     @property

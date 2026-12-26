@@ -478,3 +478,27 @@ def test_w4a16_a4_prefill_csf_and_block_m():
         ).default.csf_inline_scales
         is True
     )
+    # Hybrid/env-enabled SiTU A4 prefill (a4_prefill=None, w4a16_a4_prefill_enabled=True)
+    # must retain inline CSF above 16 routed rows/expert (up to 128) on SM120, while
+    # SiTU with swiglu_limit falls back to standard W4A16 limits.
+    q_opt_situ = replace(
+        q,
+        num_tokens=2048,
+        routed_rows=2048 * 10,
+        activation="situ",
+        a4_prefill=None,
+        controls=opt_controls,
+    )
+    assert (
+        TUNING.configure(
+            q_opt_situ, device=DEVICE, search=False
+        ).default.csf_inline_scales
+        is True
+    )
+    q_opt_situ_limited = replace(q_opt_situ, swiglu_limit=7.0)
+    assert (
+        TUNING.configure(
+            q_opt_situ_limited, device=DEVICE, search=False
+        ).default.csf_inline_scales
+        is False
+    )

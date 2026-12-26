@@ -80,6 +80,7 @@ from b12x._lib.intrinsics.packed import (
     mxfp8_pair_to_bf16x2_sm120,
     nvfp4_pair_to_bf16x2_sm120,
 )
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -7266,7 +7267,7 @@ def run_h24_decode(
 
     topk = int(swa_indices.shape[1])
     extra_topk = int(indexed_indices.shape[1]) if has_extra else 0
-    sm_count = int(torch.cuda.get_device_properties(q.device).multi_processor_count)
+    sm_count = int(get_active_sm_count(q.device))
 
     cw_i = CAND_WINDOW if cand_window is None else int(cand_window)
     if num_splits is None:

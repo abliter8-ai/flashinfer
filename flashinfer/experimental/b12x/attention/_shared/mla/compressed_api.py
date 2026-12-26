@@ -33,7 +33,17 @@ from .prefill import (
 )
 
 
-def _supports_sm121_single_pass_decode(
+def _resolve_compute_capability(
+    compute_capability: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    if compute_capability is not None:
+        return compute_capability
+    if not torch.cuda.is_available():
+        return None
+    return tuple(torch.cuda.get_device_capability())
+
+
+def _supports_single_pass_decode(
     *,
     rows: int,
     heads: int,
@@ -46,13 +56,11 @@ def _supports_sm121_single_pass_decode(
     indexed_cache_present: bool | None = None,
     q_angles_present: bool = False,
 ) -> bool:
-    """Return whether an SM121 decode query can legally run single-pass MG prefill."""
+    """Return whether an SM120+ decode query can legally run single-pass MG prefill."""
 
-    if compute_capability is None:
-        if not torch.cuda.is_available():
-            return False
-        compute_capability = tuple(torch.cuda.get_device_capability())
-    if compute_capability != (12, 1):
+    compute_capability = _resolve_compute_capability(compute_capability)
+    # Compressed sparse MLA and its MG prefill kernels require SM120+ warp-MMA.
+    if compute_capability is None or compute_capability < (12, 0):
         return False
     rows_i = int(rows)
     heads_i = int(heads)
@@ -108,7 +116,10 @@ def _should_use_sm121_single_pass_decode(
       ``heads == 32, rows >= 16, chunks <= 10`` regime.
     """
 
-    if not _supports_sm121_single_pass_decode(
+    compute_capability = _resolve_compute_capability(compute_capability)
+    if compute_capability != (12, 1):
+        return False
+    if not _supports_single_pass_decode(
         rows=rows,
         heads=heads,
         swa_width=swa_width,

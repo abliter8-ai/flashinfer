@@ -43,6 +43,7 @@ from b12x._lib.intrinsics.atomics import (
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_f16x2
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ldmatrix_m8n8x2_b16,
     ldmatrix_m8n8x4_b16,
@@ -129,7 +130,9 @@ def _load_gu_rot4(
     if packed_rot != Int32(0):
         stride = tr_isz + (tr_isz >> Int32(3)) + Int32(8)
         row_base = expert_idx * stride
-        gain = Float32(trellis_rotations[row_base + tr_isz + (tr_isz >> Int32(3)) + tr_slot])
+        gain = Float32(
+            trellis_rotations[row_base + tr_isz + (tr_isz >> Int32(3)) + tr_slot]
+        )
         neg_gain = -gain
         bits = Int32(
             trellis_rotations_u16[
@@ -248,9 +251,8 @@ def _apply_intermediate_hadamard_and_store_f16(
     o0, o1, o2, o3 = _w4a8_had128_quad(o0, o1, o2, o3, lane)
 
     words_per_row = intermediate_tiles * Int32(64)
-    dst_word = (
-        dst_row * Int64(words_per_row)
-        + Int64(output_tile * Int32(64) + lane * Int32(2))
+    dst_word = dst_row * Int64(words_per_row) + Int64(
+        output_tile * Int32(64) + lane * Int32(2)
     )
     intermediate_u32[dst_word] = pack_f32x2_to_f16x2(o0, o1)
     intermediate_u32[dst_word + Int64(1)] = pack_f32x2_to_f16x2(o2, o3)
@@ -287,7 +289,9 @@ class Exl3W2A16DecodeFC1Kernel16W:
         fast_math: bool = True,
     ):
         if trellis_bits != 2:
-            raise ValueError(f"Exl3W2A16DecodeFC1Kernel16W requires bits=2, got {trellis_bits}")
+            raise ValueError(
+                f"Exl3W2A16DecodeFC1Kernel16W requires bits=2, got {trellis_bits}"
+            )
         if stages not in (2, 3):
             raise ValueError(f"stages must be 2 or 3, got {stages}")
         if activation not in ("silu", SITU):
@@ -312,7 +316,9 @@ class Exl3W2A16DecodeFC1Kernel16W:
         self.trellis_lut_offset = ((self.meta_smem_offset + 16 + 255) // 256) * 256
         self.total_smem_bytes = self.trellis_lut_offset + 65536
         if self.total_smem_bytes > 101376:
-            raise ValueError(f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B")
+            raise ValueError(
+                f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B"
+            )
         self.shared_words = (self.total_smem_bytes + 3) // 4
 
     @cute.jit
@@ -440,6 +446,7 @@ class Exl3W2A16DecodeFC1Kernel16W:
             tid,
             self.threads_per_cta,
         )
+        l2_policy = create_l2_evict_first_policy()
 
         tok_smem = smem_base + Int32(self.tok_smem_offset)
         route_smem = smem_base + Int32(self.route_smem_offset)
@@ -457,10 +464,18 @@ class Exl3W2A16DecodeFC1Kernel16W:
         ldm_row = lane & Int32(7)
         ldm_k8 = (lane >> Int32(3)) & Int32(1)
         wk_vec_base = warp_k * Int32(8)
-        a_off_k0 = (ldm_row << Int32(8)) + (((wk_vec_base + Int32(0) + ldm_k8) ^ ldm_row) << Int32(4))
-        a_off_k1 = (ldm_row << Int32(8)) + (((wk_vec_base + Int32(2) + ldm_k8) ^ ldm_row) << Int32(4))
-        a_off_k2 = (ldm_row << Int32(8)) + (((wk_vec_base + Int32(4) + ldm_k8) ^ ldm_row) << Int32(4))
-        a_off_k3 = (ldm_row << Int32(8)) + (((wk_vec_base + Int32(6) + ldm_k8) ^ ldm_row) << Int32(4))
+        a_off_k0 = (ldm_row << Int32(8)) + (
+            ((wk_vec_base + Int32(0) + ldm_k8) ^ ldm_row) << Int32(4)
+        )
+        a_off_k1 = (ldm_row << Int32(8)) + (
+            ((wk_vec_base + Int32(2) + ldm_k8) ^ ldm_row) << Int32(4)
+        )
+        a_off_k2 = (ldm_row << Int32(8)) + (
+            ((wk_vec_base + Int32(4) + ldm_k8) ^ ldm_row) << Int32(4)
+        )
+        a_off_k3 = (ldm_row << Int32(8)) + (
+            ((wk_vec_base + Int32(6) + ldm_k8) ^ ldm_row) << Int32(4)
+        )
 
         num_experts = Int32(sign_patterns.shape[0])
         num_m_tiles = (
@@ -539,18 +554,33 @@ class Exl3W2A16DecodeFC1Kernel16W:
                         g_slice_base = (
                             Int64(expert_idx) * tr_eu
                             + Int64(output_tile * Int32(8) + warp_n) * Int64(16)
-                            + Int64(k_start * Int32(8) + warp_k * Int32(4)) * tr_k16_stride
+                            + Int64(k_start * Int32(8) + warp_k * Int32(4))
+                            * tr_k16_stride
                         )
                         # Full K128-slice-ahead 4-reg B prefetch!
-                        rg0 = _load_trellis_k32_raw_u32(w13_u32, g_slice_base, tr_k16_stride, lane)
+                        rg0 = _load_trellis_k32_raw_u32(
+                            w13_u32, g_slice_base, tr_k16_stride, lane, l2_policy
+                        )
                         ru0 = _load_trellis_k32_raw_u32(
-                            w13_u32, g_slice_base + tr_w13_half, tr_k16_stride, lane
+                            w13_u32,
+                            g_slice_base + tr_w13_half,
+                            tr_k16_stride,
+                            lane,
+                            l2_policy,
                         )
                         rg1 = _load_trellis_k32_raw_u32(
-                            w13_u32, g_slice_base + tr_k32_step, tr_k16_stride, lane
+                            w13_u32,
+                            g_slice_base + tr_k32_step,
+                            tr_k16_stride,
+                            lane,
+                            l2_policy,
                         )
                         ru1 = _load_trellis_k32_raw_u32(
-                            w13_u32, g_slice_base + tr_w13_half + tr_k32_step, tr_k16_stride, lane
+                            w13_u32,
+                            g_slice_base + tr_w13_half + tr_k32_step,
+                            tr_k16_stride,
+                            lane,
+                            l2_policy,
                         )
 
                         g0 = Float32(0.0)
@@ -584,67 +614,121 @@ class Exl3W2A16DecodeFC1Kernel16W:
                             nxt_g0, nxt_u0, nxt_g1, nxt_u1 = rg0, ru0, rg1, ru1
                             next_b_base = g_slice_base + tr_k128_step
                             if step + Int32(1) < k_count:
-                                nxt_g0 = _load_trellis_k32_raw_u32(w13_u32, next_b_base, tr_k16_stride, lane)
+                                nxt_g0 = _load_trellis_k32_raw_u32(
+                                    w13_u32, next_b_base, tr_k16_stride, lane, l2_policy
+                                )
                                 nxt_u0 = _load_trellis_k32_raw_u32(
-                                    w13_u32, next_b_base + tr_w13_half, tr_k16_stride, lane
+                                    w13_u32,
+                                    next_b_base + tr_w13_half,
+                                    tr_k16_stride,
+                                    lane,
+                                    l2_policy,
                                 )
                                 nxt_g1 = _load_trellis_k32_raw_u32(
-                                    w13_u32, next_b_base + tr_k32_step, tr_k16_stride, lane
+                                    w13_u32,
+                                    next_b_base + tr_k32_step,
+                                    tr_k16_stride,
+                                    lane,
+                                    l2_policy,
                                 )
                                 nxt_u1 = _load_trellis_k32_raw_u32(
-                                    w13_u32, next_b_base + tr_w13_half + tr_k32_step, tr_k16_stride, lane
+                                    w13_u32,
+                                    next_b_base + tr_w13_half + tr_k32_step,
+                                    tr_k16_stride,
+                                    lane,
+                                    l2_policy,
                                 )
 
                             # k16 = 0
                             a0, a1 = ldmatrix_m8n8x2_b16(stage_base + a_off_k0)
-                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(rg0, ia, ib, s2, trellis_lut_addr)
-                            g0, g1, g2, g3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
+                                rg0, ia, ib, s2, trellis_lut_addr
                             )
-                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(ru0, ia, ib, s2, trellis_lut_addr)
-                            u0, u1, u2, u3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                            g0, g1, g2, g3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                                )
+                            )
+                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
+                                ru0, ia, ib, s2, trellis_lut_addr
+                            )
+                            u0, u1, u2, u3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                                )
                             )
 
                             # k16 = 1
                             a0, a1 = ldmatrix_m8n8x2_b16(stage_base + a_off_k1)
                             b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
-                                rg0, ia + Int32(16), ib + Int32(16), s2, trellis_lut_addr
+                                rg0,
+                                ia + Int32(16),
+                                ib + Int32(16),
+                                s2,
+                                trellis_lut_addr,
                             )
-                            g0, g1, g2, g3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                            g0, g1, g2, g3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                                )
                             )
                             b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
-                                ru0, ia + Int32(16), ib + Int32(16), s2, trellis_lut_addr
+                                ru0,
+                                ia + Int32(16),
+                                ib + Int32(16),
+                                s2,
+                                trellis_lut_addr,
                             )
-                            u0, u1, u2, u3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                            u0, u1, u2, u3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                                )
                             )
 
                             # k16 = 2
                             a0, a1 = ldmatrix_m8n8x2_b16(stage_base + a_off_k2)
-                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(rg1, ia, ib, s2, trellis_lut_addr)
-                            g0, g1, g2, g3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
+                                rg1, ia, ib, s2, trellis_lut_addr
                             )
-                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(ru1, ia, ib, s2, trellis_lut_addr)
-                            u0, u1, u2, u3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                            g0, g1, g2, g3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                                )
+                            )
+                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
+                                ru1, ia, ib, s2, trellis_lut_addr
+                            )
+                            u0, u1, u2, u3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                                )
                             )
 
                             # k16 = 3
                             a0, a1 = ldmatrix_m8n8x2_b16(stage_base + a_off_k3)
                             b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
-                                rg1, ia + Int32(16), ib + Int32(16), s2, trellis_lut_addr
+                                rg1,
+                                ia + Int32(16),
+                                ib + Int32(16),
+                                s2,
+                                trellis_lut_addr,
                             )
-                            g0, g1, g2, g3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                            g0, g1, g2, g3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    g0, g1, g2, g3, b0, b2, b1, b3, a0, a1
+                                )
                             )
                             b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
-                                ru1, ia + Int32(16), ib + Int32(16), s2, trellis_lut_addr
+                                ru1,
+                                ia + Int32(16),
+                                ib + Int32(16),
+                                s2,
+                                trellis_lut_addr,
                             )
-                            u0, u1, u2, u3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                            u0, u1, u2, u3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    u0, u1, u2, u3, b0, b2, b1, b3, a0, a1
+                                )
                             )
 
                             rg0, ru0, rg1, ru1 = nxt_g0, nxt_u0, nxt_g1, nxt_u1
@@ -684,45 +768,66 @@ class Exl3W2A16DecodeFC1Kernel16W:
                             col4 = (lane * Int32(4)) ^ row_swiz
                             r_off = (warp_idx * Int32(128) + col4) << Int32(2)
                             gs0, gs1, gs2, gs3 = ld_shared_v4_f32(gate_smem + r_off)
-                            a0, a1, a2, a3 = ld_shared_v4_f32(gate_smem + Int32(8 * 128 * 4) + r_off)
+                            a0, a1, a2, a3 = ld_shared_v4_f32(
+                                gate_smem + Int32(8 * 128 * 4) + r_off
+                            )
                             gs0 += a0
                             gs1 += a1
                             gs2 += a2
                             gs3 += a3
                             us0, us1, us2, us3 = ld_shared_v4_f32(up_smem + r_off)
-                            b0, b1, b2, b3 = ld_shared_v4_f32(up_smem + Int32(8 * 128 * 4) + r_off)
+                            b0, b1, b2, b3 = ld_shared_v4_f32(
+                                up_smem + Int32(8 * 128 * 4) + r_off
+                            )
                             us0 += b0
                             us1 += b1
                             us2 += b2
                             us3 += b3
 
-                            route_id = ld_shared_i32_relaxed(route_smem + (warp_idx << Int32(2)))
+                            route_id = ld_shared_i32_relaxed(
+                                route_smem + (warp_idx << Int32(2))
+                            )
                             if cutlass.const_expr(self.split_k_mode):
                                 isz = intermediate_tiles * Int32(128)
-                                base_g = (
-                                    Int64(route_id) * Int64(Int32(2) * isz)
-                                    + Int64(output_tile * Int32(128) + lane * Int32(4))
-                                )
+                                base_g = Int64(route_id) * Int64(
+                                    Int32(2) * isz
+                                ) + Int64(output_tile * Int32(128) + lane * Int32(4))
                                 base_u = base_g + Int64(isz)
                                 _red_add_global_v2_f32(
                                     get_ptr_as_int64(fc1_accum_f32, base_g), gs0, gs1
                                 )
                                 _red_add_global_v2_f32(
-                                    get_ptr_as_int64(fc1_accum_f32, base_g + Int64(2)), gs2, gs3
+                                    get_ptr_as_int64(fc1_accum_f32, base_g + Int64(2)),
+                                    gs2,
+                                    gs3,
                                 )
                                 _red_add_global_v2_f32(
                                     get_ptr_as_int64(fc1_accum_f32, base_u), us0, us1
                                 )
                                 _red_add_global_v2_f32(
-                                    get_ptr_as_int64(fc1_accum_f32, base_u + Int64(2)), us2, us3
+                                    get_ptr_as_int64(fc1_accum_f32, base_u + Int64(2)),
+                                    us2,
+                                    us3,
                                 )
                             else:
                                 row_base_g = gate_smem + (warp_idx * Int32(128 * 4))
                                 row_base_u = up_smem + (warp_idx * Int32(128 * 4))
-                                _st_shared_v2_f32(row_base_g + (col4 << Int32(2)), gs0, gs1)
-                                _st_shared_v2_f32(row_base_g + ((col4 + Int32(2)) << Int32(2)), gs2, gs3)
-                                _st_shared_v2_f32(row_base_u + (col4 << Int32(2)), us0, us1)
-                                _st_shared_v2_f32(row_base_u + ((col4 + Int32(2)) << Int32(2)), us2, us3)
+                                _st_shared_v2_f32(
+                                    row_base_g + (col4 << Int32(2)), gs0, gs1
+                                )
+                                _st_shared_v2_f32(
+                                    row_base_g + ((col4 + Int32(2)) << Int32(2)),
+                                    gs2,
+                                    gs3,
+                                )
+                                _st_shared_v2_f32(
+                                    row_base_u + (col4 << Int32(2)), us0, us1
+                                )
+                                _st_shared_v2_f32(
+                                    row_base_u + ((col4 + Int32(2)) << Int32(2)),
+                                    us2,
+                                    us3,
+                                )
                                 cute.arch.sync_warp()
                                 _apply_intermediate_hadamard_and_store_f16(
                                     row_base_g,
@@ -832,7 +937,9 @@ class Exl3ActHadF16Kernel:
                     else expert_idx * (Int32(3) * tr_isz) + Int32(2) * tr_isz + tr_col
                 )
 
-                fc1_row_base = Int64(route_id) * Int64(Int32(2) * tr_isz) + Int64(tr_slot * tr_isz)
+                fc1_row_base = Int64(route_id) * Int64(Int32(2) * tr_isz) + Int64(
+                    tr_slot * tr_isz
+                )
                 aa0 = Float32(0.0)
                 aa1 = Float32(0.0)
                 bb0 = Float32(0.0)
@@ -896,9 +1003,8 @@ class Exl3ActHadF16Kernel:
                 o0, o1, o2, o3 = _w4a8_had128_quad(o0, o1, o2, o3, lane)
 
                 words_per_row = intermediate_tiles * Int32(64)
-                dst_word = (
-                    Int64(route_id) * Int64(words_per_row)
-                    + Int64(output_tile * Int32(64) + lane * Int32(2))
+                dst_word = Int64(route_id) * Int64(words_per_row) + Int64(
+                    output_tile * Int32(64) + lane * Int32(2)
                 )
                 intermediate_u32[dst_word] = pack_f32x2_to_f16x2(o0, o1)
                 intermediate_u32[dst_word + Int64(1)] = pack_f32x2_to_f16x2(o2, o3)
@@ -929,7 +1035,9 @@ class Exl3W2A16DecodeFC2Kernel16W:
         use_bf16_scatter: bool = True,
     ):
         if trellis_bits != 2:
-            raise ValueError(f"Exl3W2A16DecodeFC2Kernel16W requires bits=2, got {trellis_bits}")
+            raise ValueError(
+                f"Exl3W2A16DecodeFC2Kernel16W requires bits=2, got {trellis_bits}"
+            )
         if stages not in (2, 3):
             raise ValueError(f"stages must be 2 or 3, got {stages}")
         if tile_n not in (256, 512):
@@ -953,7 +1061,9 @@ class Exl3W2A16DecodeFC2Kernel16W:
         self.trellis_lut_offset = ((self.meta_smem_offset + 16 + 255) // 256) * 256
         self.total_smem_bytes = self.trellis_lut_offset + 65536
         if self.total_smem_bytes > 101376:
-            raise ValueError(f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B")
+            raise ValueError(
+                f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B"
+            )
         self.shared_words = (self.total_smem_bytes + 3) // 4
 
     @cute.jit
@@ -1037,7 +1147,9 @@ class Exl3W2A16DecodeFC2Kernel16W:
         out0 = peer if is_odd != Int32(0) else v_even
         out1 = v_odd if is_odd != Int32(0) else peer
         if valid:
-            dst_ptr = get_ptr_as_int64(scatter_f32, Int64(tok) * Int64(scatter_n) + Int64(col_g))
+            dst_ptr = get_ptr_as_int64(
+                scatter_f32, Int64(tok) * Int64(scatter_n) + Int64(col_g)
+            )
             if cutlass.const_expr(self.use_bf16_scatter):
                 scatter_add_bf16x2(dst_ptr, out0 * wt, out1 * wt)
             else:
@@ -1085,6 +1197,7 @@ class Exl3W2A16DecodeFC2Kernel16W:
             tid,
             self.threads_per_cta,
         )
+        l2_policy = create_l2_evict_first_policy()
 
         tok_smem = smem_base + Int32(self.tok_smem_offset)
         route_smem = smem_base + Int32(self.route_smem_offset)
@@ -1136,7 +1249,11 @@ class Exl3W2A16DecodeFC2Kernel16W:
                     if tid < Int32(8):
                         st_shared_i32(tok_smem + (tid << Int32(2)), Int32(0))
                         st_shared_i32(route_smem + (tid << Int32(2)), m_tile)
-                        wt = topk_weights_flat[m_tile].to(Float32) if tid == Int32(0) else Float32(0.0)
+                        wt = (
+                            topk_weights_flat[m_tile].to(Float32)
+                            if tid == Int32(0)
+                            else Float32(0.0)
+                        )
                         st_shared_f32(wt_smem + (tid << Int32(2)), wt)
                     cute.arch.sync_threads()
                 else:
@@ -1166,26 +1283,41 @@ class Exl3W2A16DecodeFC2Kernel16W:
                         for s in cutlass.range_constexpr(self.stages):
                             if Int32(s) < intermediate_tiles:
                                 self._stage_a_slice(
-                                    intermediate_u32, smem_base, tid, Int32(s),
-                                    intermediate_tiles, Int32(s),
+                                    intermediate_u32,
+                                    smem_base,
+                                    tid,
+                                    Int32(s),
+                                    intermediate_tiles,
+                                    Int32(s),
                                 )
                         cute.arch.cp_async_commit_group()
                     else:
                         for s in cutlass.range_constexpr(self.stages - 1):
                             if Int32(s) < intermediate_tiles:
                                 self._stage_a_slice(
-                                    intermediate_u32, smem_base, tid, Int32(s),
-                                    intermediate_tiles, Int32(s),
+                                    intermediate_u32,
+                                    smem_base,
+                                    tid,
+                                    Int32(s),
+                                    intermediate_tiles,
+                                    Int32(s),
                                 )
                             cute.arch.cp_async_commit_group()
 
-                    w_k32_base = (
-                        Int64(expert_idx) * tr_eu
-                        + Int64(output_tile * Int32(n16_per_cta) + warp_n * Int32(n16_per_warp)) * Int64(16)
+                    w_k32_base = Int64(expert_idx) * tr_eu + Int64(
+                        output_tile * Int32(n16_per_cta) + warp_n * Int32(n16_per_warp)
+                    ) * Int64(16)
+                    raw_n0 = _load_trellis_k32_raw_u32(
+                        w2_u32, w_k32_base, tr_k16_stride, lane, l2_policy
                     )
-                    raw_n0 = _load_trellis_k32_raw_u32(w2_u32, w_k32_base, tr_k16_stride, lane)
                     raw_n1 = (
-                        _load_trellis_k32_raw_u32(w2_u32, w_k32_base + Int64(16), tr_k16_stride, lane)
+                        _load_trellis_k32_raw_u32(
+                            w2_u32,
+                            w_k32_base + Int64(16),
+                            tr_k16_stride,
+                            lane,
+                            l2_policy,
+                        )
                         if cutlass.const_expr(n16_per_warp == 2)
                         else Uint32(0)
                     )
@@ -1213,8 +1345,12 @@ class Exl3W2A16DecodeFC2Kernel16W:
                             next_a = k128_slice + Int32(self.stages - 1)
                             if next_a < intermediate_tiles:
                                 self._stage_a_slice(
-                                    intermediate_u32, smem_base, tid, next_a,
-                                    intermediate_tiles, next_a % Int32(self.stages),
+                                    intermediate_u32,
+                                    smem_base,
+                                    tid,
+                                    next_a,
+                                    intermediate_tiles,
+                                    next_a % Int32(self.stages),
                                 )
                             cute.arch.cp_async_commit_group()
                             cute.arch.cp_async_wait_group(self.stages - 1)
@@ -1226,41 +1362,63 @@ class Exl3W2A16DecodeFC2Kernel16W:
                             next_w_base = w_k32_base + tr_k32_step
                             if k32_global + Int32(1) < total_k32:
                                 nxt_n0 = _load_trellis_k32_raw_u32(
-                                    w2_u32, next_w_base, tr_k16_stride, lane
+                                    w2_u32, next_w_base, tr_k16_stride, lane, l2_policy
                                 )
                                 if cutlass.const_expr(n16_per_warp == 2):
                                     nxt_n1 = _load_trellis_k32_raw_u32(
-                                        w2_u32, next_w_base + Int64(16), tr_k16_stride, lane
+                                        w2_u32,
+                                        next_w_base + Int64(16),
+                                        tr_k16_stride,
+                                        lane,
+                                        l2_policy,
                                     )
 
                             a0, a1 = ldmatrix_m8n8x2_b16(stage_base + a_off[q32 * 2])
                             b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
                                 raw_n0, ia, ib, s2, trellis_lut_addr
                             )
-                            fa0, fa1, fa2, fa3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                fa0, fa1, fa2, fa3, b0, b2, b1, b3, a0, a1
+                            fa0, fa1, fa2, fa3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    fa0, fa1, fa2, fa3, b0, b2, b1, b3, a0, a1
+                                )
                             )
                             if cutlass.const_expr(n16_per_warp == 2):
                                 b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
                                     raw_n1, ia, ib, s2, trellis_lut_addr
                                 )
-                                fb0, fb1, fb2, fb3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                    fb0, fb1, fb2, fb3, b0, b2, b1, b3, a0, a1
+                                fb0, fb1, fb2, fb3 = (
+                                    f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                        fb0, fb1, fb2, fb3, b0, b2, b1, b3, a0, a1
+                                    )
                                 )
 
-                            a0, a1 = ldmatrix_m8n8x2_b16(stage_base + a_off[q32 * 2 + 1])
-                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
-                                raw_n0, ia + Int32(16), ib + Int32(16), s2, trellis_lut_addr
+                            a0, a1 = ldmatrix_m8n8x2_b16(
+                                stage_base + a_off[q32 * 2 + 1]
                             )
-                            fa0, fa1, fa2, fa3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                fa0, fa1, fa2, fa3, b0, b2, b1, b3, a0, a1
+                            b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
+                                raw_n0,
+                                ia + Int32(16),
+                                ib + Int32(16),
+                                s2,
+                                trellis_lut_addr,
+                            )
+                            fa0, fa1, fa2, fa3 = (
+                                f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                    fa0, fa1, fa2, fa3, b0, b2, b1, b3, a0, a1
+                                )
                             )
                             if cutlass.const_expr(n16_per_warp == 2):
                                 b0, b1, b2, b3 = _decode_trellis_k16_to_f16x4(
-                                    raw_n1, ia + Int32(16), ib + Int32(16), s2, trellis_lut_addr
+                                    raw_n1,
+                                    ia + Int32(16),
+                                    ib + Int32(16),
+                                    s2,
+                                    trellis_lut_addr,
                                 )
-                                fb0, fb1, fb2, fb3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                                    fb0, fb1, fb2, fb3, b0, b2, b1, b3, a0, a1
+                                fb0, fb1, fb2, fb3 = (
+                                    f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
+                                        fb0, fb1, fb2, fb3, b0, b2, b1, b3, a0, a1
+                                    )
                                 )
 
                             raw_n0 = nxt_n0
@@ -1268,7 +1426,10 @@ class Exl3W2A16DecodeFC2Kernel16W:
                             w_k32_base = next_w_base
                             k32_global += Int32(1)
 
-                        if not preload_all and k128_slice + Int32(self.stages) < intermediate_tiles:
+                        if (
+                            not preload_all
+                            and k128_slice + Int32(self.stages) < intermediate_tiles
+                        ):
                             cute.arch.sync_threads()
                         k128_slice += Int32(1)
 
@@ -1278,19 +1439,47 @@ class Exl3W2A16DecodeFC2Kernel16W:
                     valid = out_row < valid_rows
                     tok = ld_shared_i32_relaxed(tok_smem + (out_row << Int32(2)))
                     wt = ld_shared_f32(wt_smem + (out_row << Int32(2)))
-                    col_g0 = output_tile * Int32(self.tile_n) + warp_n * Int32(self.n_per_warp) + col_pair
+                    col_g0 = (
+                        output_tile * Int32(self.tile_n)
+                        + warp_n * Int32(self.n_per_warp)
+                        + col_pair
+                    )
                     self._scatter_pair_from_reg(
                         scatter_f32, scatter_n, tok, wt, col_g0, is_odd, fa0, fa1, valid
                     )
                     self._scatter_pair_from_reg(
-                        scatter_f32, scatter_n, tok, wt, col_g0 + Int32(8), is_odd, fa2, fa3, valid
+                        scatter_f32,
+                        scatter_n,
+                        tok,
+                        wt,
+                        col_g0 + Int32(8),
+                        is_odd,
+                        fa2,
+                        fa3,
+                        valid,
                     )
                     if cutlass.const_expr(n16_per_warp == 2):
                         self._scatter_pair_from_reg(
-                            scatter_f32, scatter_n, tok, wt, col_g0 + Int32(16), is_odd, fb0, fb1, valid
+                            scatter_f32,
+                            scatter_n,
+                            tok,
+                            wt,
+                            col_g0 + Int32(16),
+                            is_odd,
+                            fb0,
+                            fb1,
+                            valid,
                         )
                         self._scatter_pair_from_reg(
-                            scatter_f32, scatter_n, tok, wt, col_g0 + Int32(24), is_odd, fb2, fb3, valid
+                            scatter_f32,
+                            scatter_n,
+                            tok,
+                            wt,
+                            col_g0 + Int32(24),
+                            is_odd,
+                            fb2,
+                            fb3,
+                            valid,
                         )
                     cute.arch.sync_threads()
             task_slot += Int32(gdimx)
@@ -1324,7 +1513,9 @@ class Exl3W2A16PrefillFC1Kernel16W:
         fast_math: bool = True,
     ):
         if trellis_bits != 2:
-            raise ValueError(f"Exl3W2A16PrefillFC1Kernel16W requires bits=2, got {trellis_bits}")
+            raise ValueError(
+                f"Exl3W2A16PrefillFC1Kernel16W requires bits=2, got {trellis_bits}"
+            )
         if stages not in (2, 3):
             raise ValueError(f"stages must be 2 or 3, got {stages}")
         if activation not in ("silu", SITU):
@@ -1346,7 +1537,9 @@ class Exl3W2A16PrefillFC1Kernel16W:
         self.trellis_lut_offset = ((self.meta_smem_offset + 16 + 255) // 256) * 256
         self.total_smem_bytes = self.trellis_lut_offset + 65536
         if self.total_smem_bytes > 101376:
-            raise ValueError(f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B")
+            raise ValueError(
+                f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B"
+            )
         self.shared_words = (self.total_smem_bytes + 3) // 4
 
     @cute.jit
@@ -1466,7 +1659,12 @@ class Exl3W2A16PrefillFC1Kernel16W:
         for preload in cutlass.range_constexpr(self.stages - 1):
             if Int32(preload) < input_k64_tiles:
                 self._stage_a_slice(
-                    a_f16_u32, smem_base, tid, Int32(preload), input_k64_tiles, compute_m
+                    a_f16_u32,
+                    smem_base,
+                    tid,
+                    Int32(preload),
+                    input_k64_tiles,
+                    compute_m,
                 )
             cute.arch.cp_async_commit_group()
 
@@ -1493,7 +1691,9 @@ class Exl3W2A16PrefillFC1Kernel16W:
         ldm_row = lane & Int32(15)
         ldm_k8 = lane >> Int32(4)
         ldm_swiz = ldm_row & Int32(7)
-        a_off_k0 = (ldm_row << Int32(7)) + (((warp_k * Int32(4) + ldm_k8) ^ ldm_swiz) << Int32(4))
+        a_off_k0 = (ldm_row << Int32(7)) + (
+            ((warp_k * Int32(4) + ldm_k8) ^ ldm_swiz) << Int32(4)
+        )
         a_off_k1 = (ldm_row << Int32(7)) + (
             ((warp_k * Int32(4) + Int32(2) + ldm_k8) ^ ldm_swiz) << Int32(4)
         )
@@ -1516,7 +1716,9 @@ class Exl3W2A16PrefillFC1Kernel16W:
             nxt_u = raw_u
             next_b_base = g_slice_base + tr_k64_step
             if k64_slice + Int32(1) < input_k64_tiles:
-                nxt_g = _load_trellis_k32_raw_u32(w13_u32, next_b_base, tr_k16_stride, lane)
+                nxt_g = _load_trellis_k32_raw_u32(
+                    w13_u32, next_b_base, tr_k16_stride, lane
+                )
                 nxt_u = _load_trellis_k32_raw_u32(
                     w13_u32, next_b_base + tr_w13_half, tr_k16_stride, lane
                 )
@@ -1714,31 +1916,72 @@ class Exl3W2A16PrefillFC1Kernel16W:
                     if (tid & Int32(31)) == Int32(0):
                         st_shared_i32(meta_smem + ((tid >> Int32(5)) << Int32(2)), wsum)
                 cute.arch.sync_threads()
-                valid_rows = (
-                    ld_shared_i32_relaxed(meta_smem)
-                    + ld_shared_i32_relaxed(meta_smem + Int32(4))
+                valid_rows = ld_shared_i32_relaxed(meta_smem) + ld_shared_i32_relaxed(
+                    meta_smem + Int32(4)
                 )
                 if valid_rows > Int32(0):
                     if valid_rows <= Int32(16):
                         self._run_task(
-                            a_f16_u32, w13_u32, intermediate_u32, trellis_rotations,
-                            trellis_rotations_u16, sign_patterns, sign_table,
-                            smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
-                            valid_rows, input_k64_tiles, intermediate_tiles, packed_rot, 16,
+                            a_f16_u32,
+                            w13_u32,
+                            intermediate_u32,
+                            trellis_rotations,
+                            trellis_rotations_u16,
+                            sign_patterns,
+                            sign_table,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            m_tile,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            input_k64_tiles,
+                            intermediate_tiles,
+                            packed_rot,
+                            16,
                         )
                     elif valid_rows <= Int32(32):
                         self._run_task(
-                            a_f16_u32, w13_u32, intermediate_u32, trellis_rotations,
-                            trellis_rotations_u16, sign_patterns, sign_table,
-                            smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
-                            valid_rows, input_k64_tiles, intermediate_tiles, packed_rot, 32,
+                            a_f16_u32,
+                            w13_u32,
+                            intermediate_u32,
+                            trellis_rotations,
+                            trellis_rotations_u16,
+                            sign_patterns,
+                            sign_table,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            m_tile,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            input_k64_tiles,
+                            intermediate_tiles,
+                            packed_rot,
+                            32,
                         )
                     else:
                         self._run_task(
-                            a_f16_u32, w13_u32, intermediate_u32, trellis_rotations,
-                            trellis_rotations_u16, sign_patterns, sign_table,
-                            smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
-                            valid_rows, input_k64_tiles, intermediate_tiles, packed_rot, 64,
+                            a_f16_u32,
+                            w13_u32,
+                            intermediate_u32,
+                            trellis_rotations,
+                            trellis_rotations_u16,
+                            sign_patterns,
+                            sign_table,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            m_tile,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            input_k64_tiles,
+                            intermediate_tiles,
+                            packed_rot,
+                            64,
                         )
             task_slot += Int32(gdimx)
 
@@ -1760,7 +2003,9 @@ class Exl3W2A16PrefillFC2Kernel16W:
         stages: int = 4,
     ):
         if trellis_bits != 2:
-            raise ValueError(f"Exl3W2A16PrefillFC2Kernel16W requires bits=2, got {trellis_bits}")
+            raise ValueError(
+                f"Exl3W2A16PrefillFC2Kernel16W requires bits=2, got {trellis_bits}"
+            )
         if stages not in (2, 3, 4):
             raise ValueError(f"stages must be 2, 3, or 4, got {stages}")
         self.top_k = int(top_k)
@@ -1778,7 +2023,9 @@ class Exl3W2A16PrefillFC2Kernel16W:
         self.trellis_lut_offset = ((self.meta_smem_offset + 16 + 255) // 256) * 256
         self.total_smem_bytes = self.trellis_lut_offset + 65536
         if self.total_smem_bytes > 101376:
-            raise ValueError(f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B")
+            raise ValueError(
+                f"SMEM footprint {self.total_smem_bytes} exceeds 101,376 B"
+            )
         self.shared_words = (self.total_smem_bytes + 3) // 4
 
     @cute.jit
@@ -1839,9 +2086,8 @@ class Exl3W2A16PrefillFC2Kernel16W:
             row = tid >> Int32(3)
             vec = tid & Int32(7)
             phys_vec = vec ^ (row & Int32(7))
-            src_word = (
-                Int64(physical_row_base + row) * Int64(words_per_row)
-                + Int64(k64_slice * Int32(32) + (vec << Int32(2)))
+            src_word = Int64(physical_row_base + row) * Int64(words_per_row) + Int64(
+                k64_slice * Int32(32) + (vec << Int32(2))
             )
             cp_async4_shared_global(
                 stage_base + (row << Int32(7)) + (phys_vec << Int32(4)),
@@ -1892,16 +2138,30 @@ class Exl3W2A16PrefillFC2Kernel16W:
             for s in cutlass.range_constexpr(stages_eff):
                 if Int32(s) < intermediate_k64_tiles:
                     self._stage_a_slice(
-                        intermediate_u32, smem_base, tid, m_tile, Int32(s),
-                        intermediate_k64_tiles, stage_bytes_eff, stages_eff, compute_m,
+                        intermediate_u32,
+                        smem_base,
+                        tid,
+                        m_tile,
+                        Int32(s),
+                        intermediate_k64_tiles,
+                        stage_bytes_eff,
+                        stages_eff,
+                        compute_m,
                     )
             cute.arch.cp_async_commit_group()
         else:
             for s in cutlass.range_constexpr(stages_eff - 1):
                 if Int32(s) < intermediate_k64_tiles:
                     self._stage_a_slice(
-                        intermediate_u32, smem_base, tid, m_tile, Int32(s),
-                        intermediate_k64_tiles, stage_bytes_eff, stages_eff, compute_m,
+                        intermediate_u32,
+                        smem_base,
+                        tid,
+                        m_tile,
+                        Int32(s),
+                        intermediate_k64_tiles,
+                        stage_bytes_eff,
+                        stages_eff,
+                        compute_m,
                     )
                 cute.arch.cp_async_commit_group()
 
@@ -1927,7 +2187,9 @@ class Exl3W2A16PrefillFC2Kernel16W:
         ldm_row = lane & Int32(15)
         ldm_k8 = lane >> Int32(4)
         ldm_swiz = ldm_row & Int32(7)
-        a_off_k0 = (ldm_row << Int32(7)) + (((warp_k * Int32(4) + ldm_k8) ^ ldm_swiz) << Int32(4))
+        a_off_k0 = (ldm_row << Int32(7)) + (
+            ((warp_k * Int32(4) + ldm_k8) ^ ldm_swiz) << Int32(4)
+        )
         a_off_k1 = (ldm_row << Int32(7)) + (
             ((warp_k * Int32(4) + Int32(2) + ldm_k8) ^ ldm_swiz) << Int32(4)
         )
@@ -1941,8 +2203,15 @@ class Exl3W2A16PrefillFC2Kernel16W:
                 next_a = k64_slice + Int32(stages_eff - 1)
                 if next_a < intermediate_k64_tiles:
                     self._stage_a_slice(
-                        intermediate_u32, smem_base, tid, m_tile, next_a,
-                        intermediate_k64_tiles, stage_bytes_eff, stages_eff, compute_m,
+                        intermediate_u32,
+                        smem_base,
+                        tid,
+                        m_tile,
+                        next_a,
+                        intermediate_k64_tiles,
+                        stage_bytes_eff,
+                        stages_eff,
+                        compute_m,
                     )
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(stages_eff - 1)
@@ -1952,7 +2221,9 @@ class Exl3W2A16PrefillFC2Kernel16W:
             nxt_n1 = raw_n1
             next_b_base = w_slice_base + tr_k64_step
             if k64_slice + Int32(1) < intermediate_k64_tiles:
-                nxt_n0 = _load_trellis_k32_raw_u32(w2_u32, next_b_base, tr_k16_stride, lane)
+                nxt_n0 = _load_trellis_k32_raw_u32(
+                    w2_u32, next_b_base, tr_k16_stride, lane
+                )
                 nxt_n1 = _load_trellis_k32_raw_u32(
                     w2_u32, next_b_base + Int64(16), tr_k16_stride, lane
                 )
@@ -1999,7 +2270,10 @@ class Exl3W2A16PrefillFC2Kernel16W:
 
             raw_n0 = nxt_n0
             raw_n1 = nxt_n1
-            if not preload_all and k64_slice + Int32(stages_eff) < intermediate_k64_tiles:
+            if (
+                not preload_all
+                and k64_slice + Int32(stages_eff) < intermediate_k64_tiles
+            ):
                 cute.arch.sync_threads()
             k64_slice += Int32(1)
             w_slice_base = next_b_base
@@ -2145,28 +2419,57 @@ class Exl3W2A16PrefillFC2Kernel16W:
                     if (tid & Int32(31)) == Int32(0):
                         st_shared_i32(meta_smem + ((tid >> Int32(5)) << Int32(2)), wsum)
                 cute.arch.sync_threads()
-                valid_rows = (
-                    ld_shared_i32_relaxed(meta_smem)
-                    + ld_shared_i32_relaxed(meta_smem + Int32(4))
+                valid_rows = ld_shared_i32_relaxed(meta_smem) + ld_shared_i32_relaxed(
+                    meta_smem + Int32(4)
                 )
                 if valid_rows > Int32(0):
                     if valid_rows <= Int32(16):
                         self._run_task(
-                            intermediate_u32, w2_u32, scatter_output, smem_base, tid,
-                            warp_idx, m_tile, expert_idx, output_tile, valid_rows,
-                            intermediate_k64_tiles, output_n256_tiles, 16,
+                            intermediate_u32,
+                            w2_u32,
+                            scatter_output,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            m_tile,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            intermediate_k64_tiles,
+                            output_n256_tiles,
+                            16,
                         )
                     elif valid_rows <= Int32(32):
                         self._run_task(
-                            intermediate_u32, w2_u32, scatter_output, smem_base, tid,
-                            warp_idx, m_tile, expert_idx, output_tile, valid_rows,
-                            intermediate_k64_tiles, output_n256_tiles, 32,
+                            intermediate_u32,
+                            w2_u32,
+                            scatter_output,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            m_tile,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            intermediate_k64_tiles,
+                            output_n256_tiles,
+                            32,
                         )
                     else:
                         self._run_task(
-                            intermediate_u32, w2_u32, scatter_output, smem_base, tid,
-                            warp_idx, m_tile, expert_idx, output_tile, valid_rows,
-                            intermediate_k64_tiles, output_n256_tiles, 64,
+                            intermediate_u32,
+                            w2_u32,
+                            scatter_output,
+                            smem_base,
+                            tid,
+                            warp_idx,
+                            m_tile,
+                            expert_idx,
+                            output_tile,
+                            valid_rows,
+                            intermediate_k64_tiles,
+                            output_n256_tiles,
+                            64,
                         )
             task_slot += Int32(gdimx)
 

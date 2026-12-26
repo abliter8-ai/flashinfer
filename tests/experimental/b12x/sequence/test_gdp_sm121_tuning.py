@@ -163,7 +163,7 @@ def test_cpu_sm121_prefill_8mib_window_budget_contract(
     max_seqs: int,
 ) -> None:
     assert SM121_WINDOW_BYTES_BUDGET == 8 << 20
-    assert PREFILL_TUNING.candidate_contract_version == 2
+    assert PREFILL_TUNING.candidate_contract_version == 3
 
     query = _prefill_query(
         heads=heads,
@@ -188,7 +188,10 @@ def test_cpu_sm121_prefill_8mib_window_budget_contract(
 
     PREFILL_TUNING.validate_config(query, cfg, _SM121)
     params = PREFILL_TUNING.parameters(query, _SM121)
-    assert params["window_tiles"] == (expected_wt,)
+    windows = params["window_tiles"]
+    assert expected_wt in windows
+    assert 1 <= len(windows) <= 5
+    assert windows == tuple(sorted(set(windows)))
     choices = {config for _, config in PREFILL_TUNING.choices(query, _SM121)}
     assert cfg in choices
 

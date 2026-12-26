@@ -33,6 +33,8 @@ from b12x._lib.intrinsics.atomics import (
 )
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
+    create_l2_evict_first_policy,
     cp_async4_shared_global_zfill,
     cp_async_u32_shared_global_zfill,
     get_ptr_as_int64,
@@ -754,9 +756,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                     )
             else:
                 sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     sfb_base + (lane << Int32(4)),
                     get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                    create_l2_evict_first_policy(),
                 )
 
     @cute.jit
@@ -864,9 +867,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                     )
             else:
                 sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     sfb_base + (ptid << Int32(4)),
                     get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                    create_l2_evict_first_policy(),
                 )
 
     @cute.jit
@@ -1838,9 +1842,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                     )
             else:
                 sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     sfb_base + (lane << Int32(4)),
                     get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                    create_l2_evict_first_policy(),
                 )
 
     @cute.jit
@@ -1967,9 +1972,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                     )
             else:
                 sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-                cp_async4_shared_global(
+                cp_async4_shared_global_l2hint(
                     sfb_base + (lane << Int32(4)),
                     get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                    create_l2_evict_first_policy(),
                 )
 
     @cute.jit
@@ -4231,9 +4237,10 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 )
         elif p_warp == Int32(0) and lane < Int32(16):
             sfb_src_word = sfb_tile_base + Int64(k64_slice >> Int32(1)) * Int64(256)
-            cp_async4_shared_global(
+            cp_async4_shared_global_l2hint(
                 sfb_base + (lane << Int32(4)),
                 get_ptr_as_int64(down_sfb_rp, sfb_src_word),
+                create_l2_evict_first_policy(),
             )
 
     @cute.jit

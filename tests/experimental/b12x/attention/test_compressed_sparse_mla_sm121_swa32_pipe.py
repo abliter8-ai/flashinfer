@@ -208,10 +208,10 @@ def test_sm121_swa32_pipe_enabled_across_fused_query_contracts(
 
 
 def test_sm121_swa32_pipe_preserves_parameter_space_and_contract_versions() -> None:
-    # Default-only heuristic preserves schema and candidate contract versions.
+    # Schema versions remain stable; candidate_contract_version bumped for SM120 single_pass racing.
     assert TUNING.query_schema_version == 29
     assert TUNING.config_schema_version == 24
-    assert TUNING.candidate_contract_version == 9
+    assert TUNING.candidate_contract_version == 10
 
     # Fast ParameterSpace.validate sweep over a broad matrix of geometries.
     for mode in ("decode", "extend", "verify", "draft_extend"):

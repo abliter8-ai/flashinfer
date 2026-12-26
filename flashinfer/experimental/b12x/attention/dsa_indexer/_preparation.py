@@ -6,6 +6,7 @@ created only after a session chose and admitted the immutable configuration.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 from types import MappingProxyType
@@ -20,7 +21,13 @@ from b12x._lib.utils.device import get_active_sm_count, get_num_sm
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import require_prepared
 
-from ._tuning import DsaIndexerConfig, DsaIndexerQuery, TUNING
+from ._tuning import (
+    DsaIndexerConfig,
+    DsaIndexerQuery,
+    FP8_ROUTE_AUTO,
+    FP8_ROUTE_PAGED_FUSED,
+    TUNING,
+)
 from ._mxfp4_preparation import (
     MXFP4PreparedState,
     compile_fused_mxfp4,
@@ -249,7 +256,7 @@ def _scratch_caps(query, *, device, config):
         output_physical_slots=query.output_physical_slots,
         dtype=getattr(torch, query.dtype),
         kv_dtype=getattr(torch, query.kv_dtype),
-        route=query.route,
+        route=(query.route if config.fp8_route == FP8_ROUTE_AUTO else config.fp8_route),
         prefill_block_k=query.prefill_block_k,
         reserve_paged_logits=query.reserve_paged_logits,
         paged_logits_k_rows=query.paged_logits_k_rows,
@@ -271,9 +278,16 @@ def _compile_indexer_context_key(query_payload, config_payload, ordinal):
         return _fused_mxfp4_env_key(query_payload, config_payload, ordinal)
     from .fp8_prefill_fused import fp8_prefill_fused_auto_env_enabled
 
-    if fp8_prefill_fused_auto_env_enabled():
-        return (("B12X_FUSED_FP8_PREFILL", "1"),)
-    return ()
+    fp8_route = dict(config_payload).get("fp8_route", FP8_ROUTE_AUTO)
+    env_key: list[tuple[str, str]] = []
+    if fp8_route == FP8_ROUTE_AUTO and fp8_prefill_fused_auto_env_enabled():
+        env_key.append(("B12X_FUSED_FP8_PREFILL", "1"))
+    if (
+        fp8_route in (FP8_ROUTE_AUTO, FP8_ROUTE_PAGED_FUSED)
+        and os.getenv("B12X_FUSED_INDEXER", "1") == "0"
+    ):
+        env_key.append(("B12X_FUSED_INDEXER", "0"))
+    return tuple(env_key)
 
 
 @program_cache(scope="preparation", context_key=_compile_indexer_context_key)
@@ -303,6 +317,7 @@ def compile_indexer(query_payload, config_payload, ordinal):
         layout = plan_indexer_scratch(
             _scratch_caps(query, device=device, config=config),
             fused_merge=config.fused_merge,
+            fused_ctas_per_group=config.fp8_ctas_per_group,
         )
         scratch = torch.empty(
             layout.scratch_specs()[0].shape, dtype=torch.uint8, device=device
@@ -617,6 +632,7 @@ def plan(
         layout = plan_indexer_scratch(
             _scratch_caps(query, device=caps.device, config=config),
             fused_merge=config.fused_merge,
+            fused_ctas_per_group=config.fp8_ctas_per_group,
         )
         return MemoryRequirements(scratch=layout.scratch_specs())
 
@@ -632,6 +648,7 @@ def plan(
         layout = plan_indexer_scratch(
             _scratch_caps(query, device=caps.device, config=selection.config),
             fused_merge=selection.config.fused_merge,
+            fused_ctas_per_group=selection.config.fp8_ctas_per_group,
         )
         launchers = programs
         if not isinstance(launchers, Mapping):

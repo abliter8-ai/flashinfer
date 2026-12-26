@@ -42,6 +42,21 @@ def _validate_balanced_scheduler(is_causal: bool, balanced_scheduler: bool) -> N
         raise ValueError("balanced_scheduler=True requires is_causal=True")
 
 
+def _validate_valid_head_dim(head_dim: int, valid_head_dim: int | None) -> int:
+    if valid_head_dim is None:
+        return int(head_dim)
+    if (
+        isinstance(valid_head_dim, bool)
+        or not isinstance(valid_head_dim, int)
+        or not (1 <= valid_head_dim <= head_dim)
+        or valid_head_dim % 8 != 0
+    ):
+        raise ValueError(
+            f"valid_head_dim must be a positive multiple of 8 <= head_dim={head_dim}, got {valid_head_dim}"
+        )
+    return valid_head_dim
+
+
 def _compile_sm120_fmha_fp8_ragged_kernel(
     in_dtype: torch.dtype,
     out_dtype: torch.dtype,
@@ -55,6 +70,7 @@ def _compile_sm120_fmha_fp8_ragged_kernel(
     with_lse: bool = False,
     balanced_scheduler: bool = False,
     enable_skip_softmax: bool = False,
+    valid_head_dim: int | None = None,
 ):
     """Compile one sequence-length-independent packed ragged kernel."""
 
@@ -64,6 +80,7 @@ def _compile_sm120_fmha_fp8_ragged_kernel(
 
     in_ct = _CUTLASS_DTYPE[in_dtype]
     out_ct = _CUTLASS_DTYPE[out_dtype]
+    out_head_dim = _validate_valid_head_dim(head_dim, valid_head_dim)
 
     fmha = SM120FusedMultiHeadAttentionFP8ForwardTMA(
         in_dtype=in_ct,
@@ -74,6 +91,7 @@ def _compile_sm120_fmha_fp8_ragged_kernel(
         q_tile=q_tile,
         use_paged_kv=False,
         balanced_scheduler=balanced_scheduler,
+        valid_head_dim=valid_head_dim,
     )
 
     sym_total_q = cute.sym_int()
@@ -88,7 +106,7 @@ def _compile_sm120_fmha_fp8_ragged_kernel(
     )
     fake_o = make_fake_compact_tensor(
         out_ct,
-        (sym_total_q, num_qo_heads, head_dim),
+        (sym_total_q, num_qo_heads, out_head_dim),
         stride_order=(2, 1, 0),
         assumed_align=16,
     )
@@ -321,7 +339,7 @@ def _dtype_name(dtype: torch.dtype) -> str:
 
 
 @functools.cache
-def compile_sm120_fmha_fp8_ragged_kernel(
+def _compile_sm120_fmha_fp8_ragged_kernel_cached(
     in_dtype: torch.dtype,
     out_dtype: torch.dtype,
     num_qo_heads: int,
@@ -331,20 +349,19 @@ def compile_sm120_fmha_fp8_ragged_kernel(
     kv_tile: int,
     q_tile: int,
     device: torch.device,
-    with_lse: bool = False,
-    balanced_scheduler: bool = False,
-    enable_skip_softmax: bool = False,
+    with_lse: bool,
+    balanced_scheduler: bool,
+    enable_skip_softmax: bool,
+    out_head_dim: int,
 ):
-    _validate_balanced_scheduler(is_causal, balanced_scheduler)
-
     from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
-    device = torch.device(device)
     if torch.cuda.get_device_capability(device) != (12, 0):
         raise RuntimeError("SM120 PRIMS FMHA compilation requires SM120")
+    vd_suffix = "" if out_head_dim == head_dim else f"_vd{out_head_dim}"
     kernel_name = (
         f"ragged_{_dtype_name(in_dtype)}_{_dtype_name(out_dtype)}"
-        f"_hq{num_qo_heads}_hkv{num_kv_heads}_d{head_dim}"
+        f"_hq{num_qo_heads}_hkv{num_kv_heads}_d{head_dim}{vd_suffix}"
         f"_causal{int(is_causal)}_kt{kv_tile}_qt{q_tile}"
         f"_lse{int(with_lse)}_balanced{int(balanced_scheduler)}"
         f"_skip{int(enable_skip_softmax)}"
@@ -365,9 +382,52 @@ def compile_sm120_fmha_fp8_ragged_kernel(
             with_lse,
             balanced_scheduler,
             enable_skip_softmax,
+            out_head_dim,
         ),
         extra_key_files=_cache_key_files(),
     )
+
+
+def compile_sm120_fmha_fp8_ragged_kernel(
+    in_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    is_causal: bool,
+    kv_tile: int,
+    q_tile: int,
+    device: torch.device,
+    with_lse: bool = False,
+    balanced_scheduler: bool = False,
+    enable_skip_softmax: bool = False,
+    valid_head_dim: int | None = None,
+):
+    _validate_balanced_scheduler(is_causal, balanced_scheduler)
+    out_head_dim = _validate_valid_head_dim(head_dim, valid_head_dim)
+    return _compile_sm120_fmha_fp8_ragged_kernel_cached(
+        in_dtype,
+        out_dtype,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        is_causal,
+        kv_tile,
+        q_tile,
+        torch.device(device),
+        with_lse,
+        balanced_scheduler,
+        enable_skip_softmax,
+        out_head_dim,
+    )
+
+
+compile_sm120_fmha_fp8_ragged_kernel.cache_clear = (
+    _compile_sm120_fmha_fp8_ragged_kernel_cached.cache_clear
+)
+compile_sm120_fmha_fp8_ragged_kernel.cache_info = (
+    _compile_sm120_fmha_fp8_ragged_kernel_cached.cache_info
+)
 
 
 @functools.cache

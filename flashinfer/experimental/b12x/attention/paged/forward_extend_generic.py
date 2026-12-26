@@ -3802,7 +3802,7 @@ class PagedForwardKernel:
             and self.num_stages == 1
             and not self.msa_block_sparse
         )
-        fp8_pv_repack_env = os.environ.get("B12X_PAGED_EXTEND_QWEN_FP8_PV_REPACK")
+        fp8_pv_repack_env = paged_control("B12X_PAGED_EXTEND_QWEN_FP8_PV_REPACK")
         fp8_pv_repack_enabled = (
             bool(use_fp8_pv_repack)
             if fp8_pv_repack_env is None

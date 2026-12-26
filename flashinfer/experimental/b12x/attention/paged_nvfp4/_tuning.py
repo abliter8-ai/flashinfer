@@ -83,12 +83,19 @@ class PagedNVFP4Config:
         return asdict(self)
 
 
+def _window_allows_split(query: PagedNVFP4Query) -> bool:
+    return (
+        query.window_left < 0
+        or (query.window_left + query.max_q_per_req) > query.page_size
+    )
+
+
 def resolve_split_kv_config(
     query: PagedNVFP4Query,
     sm_count: int,
 ) -> tuple[bool, int, int]:
     """Return ``(split_kv, work_slots, partial_rows_capacity)`` for SM wave fill."""
-    if sm_count <= 0 or query.msa_block_sparse:
+    if sm_count <= 0 or query.msa_block_sparse or not _window_allows_split(query):
         return False, 0, 0
     from ._prefill_kernel import prefill_grid_geometry
 
@@ -104,11 +111,7 @@ def resolve_split_kv_config(
     grid_y *= query.head_dim_vo // vo_tile_width(query.head_dim_qk, query.head_dim_vo)
     target_ctas = int(sm_count) * 2
     wave_slots = max(target_ctas // grid_y, 1)
-    window_allows_split = (
-        query.window_left < 0
-        or (query.window_left + query.max_q_per_req) > query.page_size
-    )
-    if not (window_allows_split and max_q_tiles < wave_slots):
+    if max_q_tiles >= wave_slots:
         return False, 0, 0
     partial_rows_capacity = max(query.max_total_q, wave_slots * q_tokens_per_cta)
     return True, int(wave_slots), int(partial_rows_capacity)
@@ -266,6 +269,10 @@ def validate_config(
             raise ValueError(
                 "paged_nvfp4 MSA block-sparse prefill does not support split_kv"
             )
+        if not _window_allows_split(query):
+            raise ValueError(
+                "paged_nvfp4 sliding window does not span multiple pages for split_kv"
+            )
         from ._prefill_kernel import prefill_grid_geometry
 
         _, q_tokens_per_cta, _ = prefill_grid_geometry(
@@ -297,9 +304,8 @@ def _validate_query(query, device):
 
 
 def _parameters(query: PagedNVFP4Query, device):
-    base = default_config(query, device)
-    default_stages = base.num_stages
-    stage_rows = base.stage_rows
+    stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
+    split_eligible = resolve_split_kv_config(query, _device_sm_count(device))[0]
     return ParameterSpace.create(
         TUNING.knobs,
         values={"num_stages": STAGE_CHOICES},
@@ -308,15 +314,28 @@ def _parameters(query: PagedNVFP4Query, device):
                 _stage_bytes(query, stage_rows, p["num_stages"]) + SMEM_HEADROOM_BYTES
                 <= SMEM_LIMIT
             ),
+            lambda p: not p["split_kv"] or split_eligible,
         ),
-        efficiency_predicates=(lambda p: p["num_stages"] == default_stages,),
         autotune_effort=query.autotune_effort,
     )
 
 
 def _materialize(query: PagedNVFP4Query, device, choice):
     base = default_config(query, device)
-    return PagedNVFP4Config(**{**base.to_dict(), **dict(choice)})
+    split_kv = choice.get("split_kv", base.split_kv)
+    if not isinstance(split_kv, bool):
+        raise TypeError("split_kv must be bool")
+    if split_kv and not base.split_kv:
+        raise ValueError("split_kv is not eligible for this query and device")
+    work_slots = base.work_slots if split_kv else 0
+    partial_rows_capacity = base.partial_rows_capacity if split_kv else 0
+    return PagedNVFP4Config(
+        stage_rows=base.stage_rows,
+        num_stages=choice.get("num_stages", base.num_stages),
+        split_kv=split_kv,
+        work_slots=work_slots,
+        partial_rows_capacity=partial_rows_capacity,
+    )
 
 
 TUNING = TuningContract(
@@ -331,8 +350,11 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_config,
     default_config=default_config,
-    knobs=(Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=2,
+    knobs=(
+        Knob(name="num_stages", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
+    ),
+    candidate_contract_version=3,
     parameters=_parameters,
     materialize=_materialize,
 )

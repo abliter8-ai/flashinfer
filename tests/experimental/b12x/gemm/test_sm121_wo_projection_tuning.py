@@ -15,6 +15,9 @@ from b12x.preparation import DeviceIdentity, FrozenMapping
 
 GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 SM120_PRO = DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell")
+SM120_5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+SM120_128 = DeviceIdentity("nvidia", (12, 0), 128, "SM120 128-SM Boundary")
+SM120_127 = DeviceIdentity("nvidia", (12, 0), 127, "SM120 127-SM Boundary")
 SM120_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
 SM120_LOW_SM = DeviceIdentity("nvidia", (12, 0), 48, "SM120 Green Context 48SM")
 SM103 = DeviceIdentity("nvidia", (10, 3), 148, "Synthetic SM103")
@@ -60,7 +63,7 @@ def _query(
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 19
+    assert TUNING.candidate_contract_version == 20
 
 
 @pytest.mark.parametrize(
@@ -302,7 +305,7 @@ def test_sm121_prefill_128x256_boundaries_stay_on_128x128(kwargs):
 
 
 def test_sm121_prefill_128x256_default_vs_audit_effort_gating():
-    for m_low in (512, 1024):
+    for m_low in (512, 768):
         q = _query(
             groups=4,
             group_width=4096,
@@ -332,19 +335,20 @@ def test_sm121_prefill_128x256_default_vs_audit_effort_gating():
         audit_space = TUNING.parameter_space(replace(q, autotune_effort="audit"), GB10)
         audit_space.validate(TUNING.config_payload(cand_256))
 
-    q_2048 = _query(
-        groups=4,
-        group_width=4096,
-        rank=1024,
-        hidden=5120,
-        max_tokens=2048,
-        operation="prequantized",
-    )
-    def_2048 = {c for _, c in TUNING.choices(q_2048, GB10)}
-    assert any(
-        c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
-        for c in def_2048
-    )
+    for m_admit in (1024, 1536, 2048):
+        q_admit = _query(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+            max_tokens=m_admit,
+            operation="prequantized",
+        )
+        def_admit = {c for _, c in TUNING.choices(q_admit, GB10)}
+        assert any(
+            c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
+            for c in def_admit
+        )
 
 
 def test_sm121_defensive_missing_or_zero_sm_count():
@@ -376,8 +380,49 @@ def test_sm121_defensive_missing_or_zero_sm_count():
         assert cfg.backend == "a16_tc_gemv"
         TUNING.validate_config(q_dec, cfg, bad_dev)
 
+    # SM120 profiles with missing, None, zero, or negative sm_count must retain
+    # the conservative decode default and never enter high-SM decode or prefill paths.
+    for bad_sm120 in (
+        SimpleNamespace(compute_capability=(12, 0)),
+        SimpleNamespace(compute_capability=(12, 0), sm_count=None),
+        SimpleNamespace(compute_capability=(12, 0), sm_count=0),
+        SimpleNamespace(compute_capability=(12, 0), sm_count=-1),
+    ):
+        q_pf = _query(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+            max_tokens=4096,
+            operation="prequantized",
+        )
+        assert TUNING.default_config(q_pf, bad_sm120) == WoProjectionConfig()
+        assert {c for _, c in TUNING.choices(q_pf, bad_sm120)} == {WoProjectionConfig()}
 
-def test_non_sm121_devices_unchanged():
+        for tokens in (1, 8, 9, 16, 24, 25, 32):
+            q_inv = _query(
+                groups=2,
+                group_width=4096,
+                rank=1024,
+                hidden=5120,
+                max_tokens=tokens,
+                operation="inv_rope",
+            )
+            warps = 8 if tokens <= 8 else 4
+            expected = WoProjectionConfig(
+                backend="a16_tc_gemv",
+                decode_tile_n=32 if tokens >= 25 else 16,
+                wo_a_split_k=1,
+                wo_a_warps=warps,
+                wo_b_warps=warps,
+            )
+            cfg = TUNING.default_config(q_inv, bad_sm120)
+            assert cfg == expected
+            TUNING.validate_config(q_inv, cfg, bad_sm120)
+            assert cfg in {c for _, c in TUNING.choices(q_inv, bad_sm120)}
+
+
+def test_non_sm121_device_defaults_and_sm120_prefill_gating():
     q_plain = _query(
         groups=4,
         group_width=4096,
@@ -386,7 +431,19 @@ def test_non_sm121_devices_unchanged():
         max_tokens=8,
         operation="plain",
     )
-    for dev in (SM120_PRO, SM120_5080, SM120_LOW_SM, SM103, SM89, None):
+    for dev in (
+        SM120_PRO,
+        SM120_5090,
+        SM120_128,
+        SM120_127,
+        SM120_5080,
+        SM120_LOW_SM,
+    ):
+        assert TUNING.default_config(q_plain, dev) == WoProjectionConfig()
+        dev_choices = [c for _, c in TUNING.choices(q_plain, dev)]
+        assert any(c.backend == "mxfp8" for c in dev_choices)
+        assert any(c.backend == "a16_tc_gemv" for c in dev_choices)
+    for dev in (SM103, SM89, None):
         assert TUNING.default_config(q_plain, dev) == WoProjectionConfig()
         assert all(c.backend == "mxfp8" for _, c in TUNING.choices(q_plain, dev))
 
@@ -398,21 +455,182 @@ def test_non_sm121_devices_unchanged():
         max_tokens=4096,
         operation="prequantized",
     )
-    for dev in (SM120_PRO, SM120_5080):
+    # High-SM SM120 devices (sm_count >= 128) promote large prefill to (128, 256, 64).
+    for dev in (SM120_PRO, SM120_5090, SM120_128):
         cfg = TUNING.default_config(q_pf, dev)
+        assert cfg.wo_a_mma_tiler_mn == (128, 256)
+        assert cfg.wo_b_mma_tiler_mn == (128, 256)
+        assert cfg.wo_a_tile_k == 64
+        assert cfg.wo_b_tile_k == 64
+        assert cfg.wo_a_prefill_variant in ("v15_241_sk", "v15_241_dp")
+        assert cfg.wo_b_prefill_variant in ("v15_241_sk", "v15_241_dp")
+        TUNING.validate_config(q_pf, cfg, dev)
+        off_set = {
+            c for _, c in TUNING.choices(replace(q_pf, autotune_effort="off"), dev)
+        }
+        def_set = {c for _, c in TUNING.choices(q_pf, dev)}
+        assert off_set == {cfg}
+        assert cfg in def_set
+
+    # Mid-SM SM120 devices (65 <= sm_count < 128, including 84-SM RTX 5080) keep
+    # standard non-(128, 256) defaults while leaving (128, 256) searchable.
+    for dev in (SM120_5080, SM120_127):
+        cfg = TUNING.default_config(q_pf, dev)
+        assert cfg.wo_a_mma_tiler_mn != (128, 256)
+        assert cfg.wo_b_mma_tiler_mn != (128, 256)
         assert cfg.wo_a_prefill_variant is None
         assert cfg.wo_b_prefill_variant is None
-    # Low-SM SM120 (green-context 48 SMs) must NOT unblock (128, 256).
+        TUNING.validate_config(q_pf, cfg, dev)
+        def_set = {c for _, c in TUNING.choices(q_pf, dev)}
+        assert cfg in def_set
+        assert any(
+            c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
+            for c in def_set
+        )
+
+    # Low-SM SM120 (green-context 48 SMs) retains its non-(128, 256) default
+    # while allowing autotune to race legal (128, 256) candidates.
     cfg_low120 = TUNING.default_config(q_pf, SM120_LOW_SM)
     assert cfg_low120.wo_a_mma_tiler_mn != (128, 256)
     assert cfg_low120.wo_b_mma_tiler_mn != (128, 256)
-    assert not any(
-        c.wo_a_mma_tiler_mn == (128, 256) or c.wo_b_mma_tiler_mn == (128, 256)
+    assert cfg_low120.wo_a_prefill_variant is None
+    assert cfg_low120.wo_b_prefill_variant is None
+    assert any(
+        c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
         for _, c in TUNING.choices(q_pf, SM120_LOW_SM)
     )
     for dev in (SM103, SM89, None):
         assert TUNING.default_config(q_pf, dev) == WoProjectionConfig()
         assert {c for _, c in TUNING.choices(q_pf, dev)} == {WoProjectionConfig()}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+            max_tokens=1536,
+            operation="prequantized",
+            dynamic_tokens=True,
+        ),
+        dict(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+            max_tokens=4096,
+            operation="plain",
+            dynamic_tokens=True,
+        ),
+        dict(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=5120,
+            max_tokens=1535,
+            operation="prequantized",
+        ),
+        dict(
+            groups=4,
+            group_width=2048,
+            rank=1024,
+            hidden=5120,
+            max_tokens=4096,
+            operation="prequantized",
+        ),
+        dict(
+            groups=4,
+            group_width=4096,
+            rank=1024,
+            hidden=3712,
+            max_tokens=4096,
+            operation="prequantized",
+        ),
+        dict(
+            groups=8,
+            group_width=4096,
+            rank=128,
+            hidden=5120,
+            max_tokens=4096,
+            operation="prequantized",
+        ),
+        dict(
+            groups=8,
+            group_width=4096,
+            rank=272,
+            hidden=5120,
+            max_tokens=4096,
+            operation="prequantized",
+        ),
+    ],
+)
+def test_sm120_prefill_128x256_boundaries_retain_standard_default(kwargs):
+    q = _query(**kwargs)
+    for dev in (SM120_PRO, SM120_5090):
+        cfg = TUNING.default_config(q, dev)
+        assert cfg.wo_a_mma_tiler_mn != (128, 256)
+        assert cfg.wo_b_mma_tiler_mn != (128, 256)
+        assert cfg.wo_a_prefill_variant is None
+        assert cfg.wo_b_prefill_variant is None
+        TUNING.validate_config(q, cfg, dev)
+        assert {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="off"), dev)
+        } == {cfg}
+        assert cfg in {c for _, c in TUNING.choices(q, dev)}
+
+
+@pytest.mark.parametrize(
+    ("groups", "rank", "hidden", "max_tokens", "operation", "exp_a", "exp_b"),
+    [
+        # Partial tail waves within <= 8 full waves select Hybrid Stream-K.
+        (4, 1024, 5120, 1536, "prequantized", "v15_241_sk", "v15_241_sk"),
+        (4, 1024, 5120, 4096, "prequantized", "v15_241_sk", "v15_241_sk"),
+        # Exact rank=256 boundary (rank >= 256 and rank % 32 == 0) is admitted.
+        (4, 256, 4096, 1536, "plain", "v15_241_sk", "v15_241_sk"),
+        # Exact wave multiple on 188 SMs (47 * 16 = 752 = 4 * 188) selects DP.
+        (4, 1024, 4096, 6016, "plain", "v15_241_dp", "v15_241_dp"),
+        # Huge-M tiny tail (> 8 full waves, 148 / 4096 = 3.61% < 4%) selects DP
+        # via streamk_should_auto_enable even though streamk_required_bytes > 0.
+        (4, 1024, 4096, 32768, "prequantized", "v15_241_dp", "v15_241_dp"),
+    ],
+)
+def test_sm120_high_sm_prefill_128x256_sk_and_dp_selection(
+    groups, rank, hidden, max_tokens, operation, exp_a, exp_b
+):
+    q = _query(
+        groups=groups,
+        group_width=4096,
+        rank=rank,
+        hidden=hidden,
+        max_tokens=max_tokens,
+        operation=operation,
+    )
+    cfg = TUNING.default_config(q, SM120_PRO)
+    assert cfg == WoProjectionConfig(
+        wo_a_mma_tiler_mn=(128, 256),
+        wo_b_mma_tiler_mn=(128, 256),
+        wo_a_tile_k=64,
+        wo_b_tile_k=64,
+        wo_a_swap_ab=False,
+        wo_b_swap_ab=False,
+        wo_a_evict_first=False,
+        wo_b_evict_first=False,
+        wo_a_large_m_unroll=True,
+        wo_b_large_m_unroll=True,
+        wo_a_preserve_raster=True,
+        wo_b_preserve_raster=True,
+        wo_a_prefill_variant=exp_a,
+        wo_b_prefill_variant=exp_b,
+        programmatic_serialization=False,
+    )
+    TUNING.validate_config(q, cfg, SM120_PRO)
+    assert {
+        c for _, c in TUNING.choices(replace(q, autotune_effort="off"), SM120_PRO)
+    } == {cfg}
+    assert cfg in {c for _, c in TUNING.choices(q, SM120_PRO)}
 
 
 @pytest.mark.parametrize(

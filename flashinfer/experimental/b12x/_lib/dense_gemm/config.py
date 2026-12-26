@@ -38,6 +38,11 @@ import cutlass.cute as cute
 import cutlass
 from dataclasses import dataclass
 from b12x._lib.utils.device import get_max_active_clusters
+from b12x._lib.utils.l2 import (
+    DEFAULT_SM121_L2_CACHE_BYTES,
+    l2_working_set_threshold_bytes,
+    resolve_l2_cache_bytes,
+)
 from b12x._lib.intrinsics.memory import ld_shared_v4_u32
 import logging
 from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3
@@ -414,20 +419,35 @@ def _use_direct_m1_wo_a_inputs(
     )
 
 
-_LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES = 16 * 1024 * 1024
+_LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES = l2_working_set_threshold_bytes(
+    DEFAULT_SM121_L2_CACHE_BYTES
+)
+
+
+def _mxfp8_l2_unroll_max_bytes(l2_cache_bytes: Optional[int] = None) -> int:
+    """Return the MXFP8 BK64 L2-resident activation byte threshold ``(2 * l2) // 3``."""
+    if l2_cache_bytes is None:
+        return _LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES
+    resolved_l2 = resolve_l2_cache_bytes(
+        compute_capability=(12, 1),
+        l2_cache_size=l2_cache_bytes,
+    )
+    return l2_working_set_threshold_bytes(resolved_l2)
 
 
 def _use_low_sm_mxfp8_bk64_large_m_unroll(
     expected_m: Optional[int],
     n: int,
     k: int,
+    *,
+    l2_cache_bytes: Optional[int] = None,
 ) -> bool:
     """Return whether low-SM MXFP8 (128, 128) BK64 should use 4-way unswizzled unroll."""
     return (
         expected_m is not None
         and 1024 <= expected_m <= 2048
         and k >= 2048
-        and expected_m * k <= _LOW_SM_MXFP8_L2_UNROLL_MAX_BYTES
+        and expected_m * k <= _mxfp8_l2_unroll_max_bytes(l2_cache_bytes)
         and (n >= 2048 if expected_m < 1536 else n >= 1024)
     )
 
@@ -448,6 +468,7 @@ def _dense_gemm_policy_for(
     generalize_mxfp8_split_k: bool = False,
     generalize_block_fp8_split_k: bool = False,
     allow_bf16_atomic_reduction: bool = True,
+    l2_cache_bytes: Optional[int] = None,
 ) -> _DenseGemmPolicy:
     raw_m = m
     # Correctness-sensitive scheduling and epilogue bounds must cover at least
@@ -580,14 +601,18 @@ def _dense_gemm_policy_for(
         and tile_k == 64
         and expected_m is not None
     ):
-        if _use_low_sm_mxfp8_bk64_large_m_unroll(expected_m, n, k):
-            # While the activation footprint fits in low-SM L2 (<= 16 MiB),
+        l2_unroll_max_bytes = _mxfp8_l2_unroll_max_bytes(l2_cache_bytes)
+        if _use_low_sm_mxfp8_bk64_large_m_unroll(
+            expected_m, n, k, l2_cache_bytes=l2_cache_bytes
+        ):
+            # While the activation footprint fits within two-thirds of L2
+            # (16 MiB on 24 MiB SM121, scaling with hardware L2 capacity),
             # four-way mainloop unrolling with the unswizzled persistent
             # scheduler outperforms swizzled two-way traversal.
             use_large_m_unroll = True
-        elif expected_m >= 4096 and k >= 4096:
+        elif expected_m >= 4096 and k >= 4096 and expected_m * k >= l2_unroll_max_bytes:
             # Keep two-way unroll and persistent L2 swizzling when large-M
-            # activations exceed low-SM L2 capacity.
+            # activations reach the two-thirds L2 capacity threshold.
             use_large_m_unroll = False
     if (
         generalize_block_fp8_split_k

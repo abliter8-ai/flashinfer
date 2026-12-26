@@ -87,14 +87,18 @@ def test_low_sm_wide_n_short_k_keeps_128_threads(n: int, k: int, rows: int) -> N
     ],
 )
 def test_low_sm_wide_n_long_k_keeps_256_threads(n: int, k: int, rows: int) -> None:
-    cfg = _assert_default_valid_and_reachable(
-        _q(max_rows=rows, in_features=k, out_features=n), SM121
-    )
-    assert cfg == GemvConfig(backend="simt", rows_per_tile=8, block_threads=256)
-    cfg_120 = _assert_default_valid_and_reachable(
-        _q(max_rows=rows, in_features=k, out_features=n), SM120
-    )
-    assert cfg_120 == GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
+    q = _q(max_rows=rows, in_features=k, out_features=n)
+    for dev in (SM121, SM120_LOW):
+        cfg = _assert_default_valid_and_reachable(q, dev)
+        assert cfg == GemvConfig(backend="simt", rows_per_tile=8, block_threads=256)
+    cfg_120 = _assert_default_valid_and_reachable(q, SM120)
+    if n * k * 2 > (128 << 20) and 4 <= rows <= 8 and n >= 64640:
+        expected_120 = GemvConfig(backend="tc", split_k=1)
+    elif n * k * 2 > (128 << 20) and rows == 8:
+        expected_120 = GemvConfig(backend="torch")
+    else:
+        expected_120 = GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
+    assert cfg_120 == expected_120
 
 
 @pytest.mark.parametrize(

@@ -644,6 +644,10 @@ def _sm121_midbatch_or_shortk_mxfp8_default(
       and ``2048 <= N <= 4096``: ``BK=128`` exposes only 6..10 K-loop stages,
       whereas ``(128, 128, 64)`` doubles pipeline depth while keeping 128-row
       weight reuse.
+    - Wide short-K prefill ``expected_m >= 2048`` with ``N >= 16384`` and
+      ``K == 1280``: ``(128, 128, 64)`` with ``large_m_unroll=True`` avoids the
+      10-stage ``(64, 128, 128)`` pipeline while retaining ``preserve_raster=True``
+      for ``expected_m <= 3072`` and ``preserve_raster=False`` for ``expected_m >= 4096``.
     """
     if (
         not _is_sm121_device(device)
@@ -705,6 +709,22 @@ def _sm121_midbatch_or_shortk_mxfp8_default(
             preserve_raster=False,
             prefill_variant=None,
         )
+    if exp_m >= 2048 and query.max_rows >= 2048 and n >= 16384 and k == 1280:
+        return DenseGemmConfig(
+            backend="cutedsl",
+            tile_m=128,
+            tile_n=128,
+            tile_k=64,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=True,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+            preserve_raster=exp_m <= 3072,
+            prefill_variant=None,
+        )
     return None
 
 
@@ -719,7 +739,7 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
     (e.g. M=1024, N=1792/2048 or M=1536, N=1536), or K>=2048 shapes where
     (128, 128) already has >=8-way power-of-two swizzling with activations
     fitting in L2 (<= 16 MiB) and (128, 256) utilization falls below 0.90
-    (e.g. M=1024, N=8192; M=2048, N=4096, K<=8192; M=4096, N=2048, K<=4096).
+    (e.g. M=1024, N=8192; M=2048, N=1024/4096, K<=8192; M=4096, N=2048, K<=4096).
     """
     if (
         not _is_sm121_device(device)
@@ -732,7 +752,7 @@ def _use_sm121_prefill_128x256_default(query: DenseGemmQuery, device) -> bool:
         or query.expected_m is None
         or query.max_rows < 1024
         or query.expected_m < 1024
-        or query.out_features < 1280
+        or query.out_features < 1024
         or query.out_features % 8 != 0
         or query.in_features < 1536
         or query.in_features % 128 != 0
@@ -851,16 +871,9 @@ def validate_config(query, config, device):
         or query.sfb_k_replicated
         or config.programmatic_serialization
         or config.evict_first
-        or (
-            effective_sm_count is not None
-            and not _is_sm121_device(device)
-            and _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                effective_sm_count
-            )
-        )
     ):
         raise ValueError(
-            "MXFP8 128x256x64 tile requires high-SM or SM121 prefill (max_rows>=512), "
+            "MXFP8 128x256x64 tile requires prefill (max_rows>=512) with K % 128 == 0, "
             "unswapped BK64 TMA without split-K, PDL, or evict-first"
         )
     if config.prefill_variant is not None:
@@ -1269,13 +1282,6 @@ def _parameters(query, device):
             and not query.sfb_k_replicated
             and not p["programmatic_serialization"]
             and not p["evict_first"]
-            and (
-                effective_sm_count is None
-                or _is_sm121_device(device)
-                or not _module__lib_dense_gemm_config._use_low_sm_dense_tactics(
-                    effective_sm_count
-                )
-            )
         )
 
     from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
@@ -1390,7 +1396,7 @@ def _parameters(query, device):
             return True
         if (
             query.max_rows < 1024
-            or query.out_features < 1280
+            or query.out_features < 1024
             or query.in_features < 1536
             or p["large_m_unroll"] is not True
         ):
@@ -1493,7 +1499,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=53,
+    candidate_contract_version=55,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

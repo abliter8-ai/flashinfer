@@ -788,3 +788,119 @@ def test_legacy_unsplit_binding_keeps_plan_owned_placeholders():
     assert binding.o_part is state.dummy_part[0]
     assert binding.lse_part is state.dummy_part[1]
     assert binding.k_descale is state.dummy_descale
+
+
+@pytest.mark.parametrize(
+    ("batch", "hkv", "q_per_req"),
+    [
+        pytest.param(48, 2, 1, id="work96_q1_unsplit"),
+        pytest.param(64, 2, 1, id="work128_q1_unsplit"),
+        pytest.param(64, 2, 4, id="work128_q4_unsplit"),
+    ],
+)
+def test_paged_decode_fp8_single_split_budget_unsplit_matches_reference(
+    batch: int, hkv: int, q_per_req: int
+):
+    require_b12x()
+    device = torch.device("cuda")
+    hq, dqk, dvo, max_seq = hkv * 8, 128, 128, 1024
+    width = (max_seq + PAGE - 1) // PAGE
+    pool = batch * width + 4
+    gen = torch.Generator(device=device).manual_seed(64 + batch + q_per_req)
+    raw = torch.randn((pool, 2, hkv, PAGE, dqk + dvo), generator=gen, device=device)
+    view = raw[:, 1].transpose(1, 2)
+    kd = float(view[..., :dqk].abs().amax()) / 448.0
+    vd = float(view[..., dqk:].abs().amax()) / 448.0
+    raw[..., :dqk] /= kd
+    raw[..., dqk:] /= vd
+    packed = raw.to(torch.float8_e4m3fn)
+    view = packed[:, 1].transpose(1, 2)
+    k_cache, v_cache = view[..., :dqk], view[..., dqk:]
+    k_descale = torch.tensor([kd], dtype=torch.float32, device=device)
+    v_descale = torch.tensor([vd], dtype=torch.float32, device=device)
+
+    lens = torch.randint(
+        64, max_seq + 1, (batch,), generator=gen, device=device, dtype=torch.int32
+    )
+    lens[0] = max_seq
+    perm = torch.randperm(pool, generator=gen, device=device).to(torch.int32)
+    page_table = perm[: batch * width].view(batch, width).contiguous()
+    total_q = batch * q_per_req
+    q = torch.randn((total_q, hq, dqk), generator=gen, device=device).to(torch.bfloat16)
+    cu = torch.arange(0, total_q + 1, q_per_req, dtype=torch.int32, device=device)
+
+    inputs = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=lens,
+        cu_seqlens_q=cu,
+        attention_sink_bias=None,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+    caps = paged_decode.Caps(
+        device="cuda",
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim_qk=dqk,
+        head_dim_vo=dvo,
+        page_size=PAGE,
+        max_batch=batch,
+        max_q_per_req=q_per_req,
+        kv_dtype=torch.float8_e4m3fn,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+    )
+    declaration = paged_decode.plan(caps)
+    out = _output(inputs)
+
+    def prepare_call(state):
+        binding = state.bind(
+            plan=declaration, scratch=_scratch(declaration), output=out, **inputs
+        )
+        return PreparedCall(run=lambda: state.run(binding), output=out)
+
+    with PreparationSession(device=device, autotune=False) as session:
+        result = session.prepare(
+            (declaration.request(name="fp8_unsplit", prepare_call=prepare_call),)
+        )
+        plan = result.plans["fp8_unsplit"]
+        cfg = plan.selection.config
+        assert cfg.split_kv is False
+        assert cfg.max_splits == 1
+        assert cfg.head_splits == 1
+        assert plan.scratch_specs() == ()
+
+        binding = paged_decode.bind(plan, scratch=(), output=out, **inputs)
+        out.fill_(float("nan"))
+        paged_decode.run(binding)
+        torch.cuda.synchronize(device)
+        first = out.clone()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            paged_decode.run(binding)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        graph.reset()
+        result.close()
+
+    ref, _ = paged_attention_reference(
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        lens,
+        cu,
+        k_descale=k_descale.expand(batch).contiguous(),
+        v_descale=v_descale.expand(batch).contiguous(),
+        causal=True,
+        window_left=-1,
+        attention_sink_bias=None,
+    )
+    _check(first, ref)
+    assert torch.equal(first, out)

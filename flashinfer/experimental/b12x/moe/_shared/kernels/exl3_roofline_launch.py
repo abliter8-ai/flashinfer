@@ -29,7 +29,7 @@ from b12x._lib.quant.lut_e4m3 import (
     LUT_E4M3_DIRECT_TABLE_ENTRIES,
     lut_e4m3_direct_table,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_num_sm
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from b12x.moe._shared.kernels.exl3_boundary import (
     Exl3InputBoundaryKernel,
@@ -308,7 +308,7 @@ def compile_exl3_roofline_launches(
     lut_numel = LUT_E4M3_DIRECT_TABLE_ENTRIES
 
     with torch.cuda.device(ordinal):
-        sms = int(get_num_sm(device))
+        sms = int(get_active_sm_count(device))
         st = current_cuda_stream()
 
         sym_m = cute.sym_int()
@@ -419,7 +419,7 @@ def compile_exl3_roofline_launches(
                 sms,
                 st,
                 compile_spec=KernelCompileSpec.from_fields(
-                    tag, 5, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
+                    tag, 6, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
                 ),
             )
 
@@ -440,7 +440,7 @@ def compile_exl3_roofline_launches(
                 sms,
                 st,
                 compile_spec=KernelCompileSpec.from_fields(
-                    tag, 5, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
+                    tag, 6, ("H", H), ("I", I), ("E", E), ("topk", K), ("bits", bits)
                 ),
             )
 
@@ -610,7 +610,7 @@ def compile_exl3_roofline_launches(
                     st,
                     compile_spec=KernelCompileSpec.from_fields(
                         "exl3.mx_fc1_16w_v5",
-                        7,
+                        8,
                         ("H", H),
                         ("I", I),
                         ("E", E),
@@ -636,7 +636,7 @@ def compile_exl3_roofline_launches(
                     st,
                     compile_spec=KernelCompileSpec.from_fields(
                         "exl3.mx_fc2_16w_v5",
-                        5,
+                        6,
                         ("H", H),
                         ("I", I),
                         ("E", E),
@@ -693,10 +693,12 @@ def run_exl3_roofline_moe(
     I = launches.intermediate_size
     E = launches.num_experts
     K = launches.top_k
-    sms = launches.sms
     live_routes = m * K
 
     stream = current_cuda_stream()
+    sms = launches.sms
+    if a.device.type == "cuda":
+        sms = min(sms, int(get_active_sm_count(a.device, stream=stream)))
     y_rot = buffers.y_rot_bf16[:m]
     flat_wts = topk_weights.reshape(-1)
 

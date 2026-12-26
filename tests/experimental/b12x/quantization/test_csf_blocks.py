@@ -436,3 +436,86 @@ def test_compact_expansion_writes_native_layouts(
         for output in outputs:
             torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
     graph.reset()
+
+
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize(
+    "destination,rows,columns",
+    [
+        (0, 256, 16),
+        (0, 320, 10),
+        (2, 256, 16),
+        (3, 256, 16),
+    ],
+)
+@pytest.mark.parametrize("groups", [8, 16])
+@pytest.mark.parametrize("shared", [False, True])
+def test_compact_l2_evict_first_graph_replay_parity(
+    quantization, destination, rows, columns, groups, shared
+):
+    """Verify L2 evict-first loads preserve byte-exact output across CUDAGraph replay."""
+    device = require_b12x()
+    sources, swizzled = planes_and_native(
+        rows, columns, 3, dense=False, quantization=quantization
+    )
+    _, pr, pc = swizzled.shape
+    logical = (
+        swizzled.reshape(3, pr // 128, pc // 4, 32, 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .reshape(3, pr, pc)[:, :rows, :columns]
+        .contiguous()
+    )
+    if destination == 0:
+        reference = swizzled
+    elif destination == 2:
+        padded_rows = ((rows + 127) // 128 * 128 + 255) // 256 * 256
+        padded_cols = (columns + 3) // 4 * 4
+        grid = torch.zeros((3, padded_rows, padded_cols), dtype=torch.uint8)
+        grid[:, :rows, :columns] = logical
+        reference = (
+            grid.reshape(3, padded_rows // 256, 256, padded_cols // 4, 4)
+            .permute(0, 1, 3, 2, 4)
+            .contiguous()
+            .reshape(3, padded_rows, padded_cols)
+        )
+    else:
+        chunks = [
+            logical[:, r : r + 128, c : c + 4].reshape(3, -1)
+            for r in range(0, rows, 128)
+            for c in range(0, columns, 4)
+        ]
+        reference = torch.cat(chunks, dim=1).reshape(3, rows, columns)
+    payload = upload_csf_block_payload(
+        sources,
+        device,
+        native_codes=True,
+        group_record_bytes=3,
+        destination=destination,
+    )
+    plane = Nvfp4CompactBlockPlane(
+        payload,
+        layout=0,
+        shared_exceptions=shared,
+        groups_per_task=groups,
+    )
+    outputs = tuple(torch.empty_like(reference, device=device) for _ in range(2))
+    decoder = Nvfp4CsfDecoder.prepare(plane, plane, *outputs)
+    ids = torch.tensor([0, 2, 0, -1], dtype=torch.int32, device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decoder.decode(ids, *outputs)
+    for active_ids in ([0, 2, 0, -1], [1, -1, 1, 2]):
+        ids.copy_(torch.tensor(active_ids, dtype=torch.int32, device=device))
+        for output in outputs:
+            output.fill_(0xD3)
+        allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
+        expected = torch.full_like(reference, 0xD3)
+        for expert in set(active_ids):
+            if expert >= 0:
+                expected[expert] = reference[expert]
+        for output in outputs:
+            torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+    graph.reset()

@@ -46,7 +46,10 @@ _CURRENT: ContextVar[Mapping[str, str | None] | None] = ContextVar(
 
 def snapshot_paged_controls() -> dict[str, str | None]:
     # None and an explicitly empty environment value have distinct semantics.
-    return {name: os.environ.get(name) for name in _NAMES}
+    controls = _CURRENT.get()
+    if controls is None:
+        return {name: os.environ.get(name) for name in _NAMES}
+    return {name: controls.get(name) for name in _NAMES}
 
 
 def paged_control(name: str, default=None):

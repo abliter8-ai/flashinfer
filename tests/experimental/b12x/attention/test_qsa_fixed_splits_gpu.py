@@ -401,10 +401,12 @@ def test_sm121_split_cta_cap_matches_legacy_splits_under_graph_replay(
     rows: int,
 ) -> None:
     from b12x.attention.qsa._tuning import QsaConfig
+    from b12x.preparation import detect_device
     from .test_qsa_contract import _invocation
 
     device = require_b12x()
-    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    identity = detect_device(device).identity
+    is_sm121 = identity.compute_capability == (12, 1)
 
     def _make_binding(override):
         caps = _caps(
@@ -442,7 +444,7 @@ def test_sm121_split_cta_cap_matches_legacy_splits_under_graph_replay(
     legacy_cfg = QsaConfig(
         backend="cutedsl", sparse_gqa_direct_kv_warps=2, sparse_gqa_split_cta_cap=0
     )
-    expected_cap = 96 if rows <= 4 else 256
+    expected_cap = (2 * identity.sm_count if is_sm121 else 96) if rows <= 4 else 256
     capped_cfg = QsaConfig(
         backend="cutedsl",
         sparse_gqa_direct_kv_warps=2,

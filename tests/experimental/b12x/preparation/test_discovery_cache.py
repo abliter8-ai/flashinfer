@@ -69,6 +69,9 @@ def test_key_tracks_semantic_inputs_and_capabilities_not_placement(monkeypatch):
         != key
     )
     assert (
+        _discovery.discovery_key(rows, replace(device(), l2_cache_size=64 << 20)) != key
+    )
+    assert (
         _discovery.discovery_key(
             rows, replace(device(), identity=replace(device().identity, sm_count=48))
         )

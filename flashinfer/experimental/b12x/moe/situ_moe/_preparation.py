@@ -1262,7 +1262,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         raise ValueError(f"situ_moe requires a CUDA device, got {device}")
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    from b12x._lib.utils.device import get_active_sm_count
+
+    sm_count = int(get_active_sm_count(device))
     query = SituMoeQuery(
         weight_format=caps.weight_format,
         hidden=int(caps.hidden),

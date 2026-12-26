@@ -21,7 +21,13 @@ from b12x._lib.scratch_layout import (
 )
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ._tuning import OPERANDS, SCALAR_COUNTS, TUNING, ShortConvQuery
+from ._tuning import (
+    OPERANDS,
+    SCALAR_COUNTS,
+    TUNING,
+    ShortConvConfig,
+    ShortConvQuery,
+)
 
 _SCRATCH = frozenset(("gathered_state", "request_ids"))
 _BOOL = frozenset(("state_is_fresh", "request_is_prefill"))
@@ -84,7 +90,15 @@ class _CompilePointer:
         return self.alignment
 
 
-def _state_args(q):
+def _compile_query_payload(query: ShortConvQuery) -> dict[str, object]:
+    return {
+        name: value
+        for name, value in TUNING.encode_query(query).items()
+        if name != "autotune_effort"
+    }
+
+
+def _state_args(q: ShortConvQuery, block_c: int):
     return (
         q.channels,
         q.state_length,
@@ -93,11 +107,11 @@ def _state_args(q):
         q.max_speculative_tokens,
         q.mode == "decode",
         q.mode == "mixed",
-        128,
+        block_c,
     )
 
 
-def _speculative_args(q):
+def _speculative_args(q: ShortConvQuery, block_c: int):
     return (
         q.channels,
         q.state_length,
@@ -109,25 +123,12 @@ def _speculative_args(q):
         q.input_row_stride,
         q.max_seqs,
         q.max_tokens,
-        128,
+        block_c,
     )
 
 
 _CUTE_SPEC_ID = "sequence.short_conv.speculative_decode"
 _CUTE_SPEC_VERSION = 3
-
-
-def _cute_spec_block_c(q: ShortConvQuery) -> int:
-    return 32
-
-
-def _uses_cute_speculative(q: ShortConvQuery) -> bool:
-    return (
-        q.mode == "decode"
-        and q.max_speculative_tokens > 0
-        and q.max_tokens > 0
-        and q.state_capacity * _cute_spec_block_c(q) * 2 <= 48 * 1024
-    )
 
 
 def _cute_spec_ptr_specs(q: ShortConvQuery):
@@ -153,16 +154,18 @@ def _cute_spec_ptr_specs(q: ShortConvQuery):
     )
 
 
-def _token_block(q) -> int:
-    """Tokens per convolution program: tiles amortize row loads in prefill."""
-    return 32 if q.max_tokens >= 256 else 1
+def _state_num_warps(config: ShortConvConfig) -> int:
+    return min(config.num_warps, max(1, config.block_c // 32))
 
 
 @program_cache(scope="preparation")
-def compile_pipeline(payload, ordinal):
+def compile_pipeline(payload, config_payload, ordinal):
     from .. import _short_conv as kernels
 
-    q = ShortConvQuery(**dict(payload))
+    q = ShortConvQuery(**dict(payload), autotune_effort="default")
+    c = ShortConvConfig.from_config(FrozenMapping(config_payload))
+    TUNING.validate_query(q, None)
+    TUNING.validate_config(q, c, None)
     p = {
         name: None
         if name == "conv_bias" and q.bias_dtype is None
@@ -182,14 +185,13 @@ def compile_pipeline(payload, ordinal):
         )
         for name, alignment in zip(OPERANDS, q.input_alignments)
     }
-    channel_grid = triton.cdiv(q.channels, 128)
-    token_tiles = triton.cdiv(q.max_tokens, _token_block(q))
+    channel_grid = triton.cdiv(q.channels, c.block_c)
+    token_tiles = triton.cdiv(q.max_tokens, c.token_block)
     with torch.cuda.device(ordinal):
-        if _uses_cute_speculative(q):
+        if c.backend == "cute":
             from ._cute_kernel import SpeculativeDecodeShortConvKernel
 
             align_map = dict(zip(OPERANDS, q.input_alignments))
-            block_c = _cute_spec_block_c(q)
             kernel = SpeculativeDecodeShortConvKernel(
                 channels=q.channels,
                 kernel_size=q.kernel_size,
@@ -208,7 +210,7 @@ def compile_pipeline(payload, ordinal):
                 state_align16=align_map["conv_state"] >= 16,
                 w_align16=align_map["conv_weight"] >= 16,
                 qsl_align8=align_map["query_start_loc"] >= 8,
-                block_c=block_c,
+                block_c=c.block_c,
             )
             fake_ptrs = tuple(
                 make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
@@ -229,7 +231,7 @@ def compile_pipeline(payload, ordinal):
                 align_map["conv_state"] >= 16,
                 align_map["conv_weight"] >= 16,
                 align_map["query_start_loc"] >= 8,
-                block_c,
+                c.block_c,
             )
             compiled = b12x_compile(
                 kernel,
@@ -258,10 +260,10 @@ def compile_pipeline(payload, ordinal):
                             "out",
                         )
                     ),
-                    *_speculative_args(q),
+                    *_speculative_args(q, c.block_c),
                     conv_bias_ptr=p["conv_bias"],
                     ROUND_CONV=q.round_before_silu,
-                    num_warps=4,
+                    num_warps=c.num_warps,
                     grid=(q.max_seqs + 1, channel_grid),
                 ),
             )
@@ -287,13 +289,14 @@ def compile_pipeline(payload, ordinal):
                     q.dilation,
                     q.input_row_stride,
                     q.state_strides[0],
-                    128,
+                    c.block_c,
                     conv_bias_ptr=p["conv_bias"],
                     ROUND_CONV=q.round_before_silu,
-                    num_warps=4,
+                    num_warps=c.num_warps,
                     grid=(q.max_tokens, channel_grid),
                 ),
             )
+        state_warps = _state_num_warps(c)
         return (
             kernels._request_ids_kernel.warmup(
                 p["query_start_loc"],
@@ -312,8 +315,8 @@ def compile_pipeline(payload, ordinal):
                 p["request_is_prefill"],
                 p["num_seqs"],
                 p["gathered_state"],
-                *_state_args(q),
-                num_warps=4,
+                *_state_args(q, c.block_c),
+                num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
             ),
             kernels._short_conv_tiled_kernel.warmup(
@@ -329,16 +332,16 @@ def compile_pipeline(payload, ordinal):
                 q.state_length,
                 q.kernel_size,
                 q.dilation,
-                128,
+                c.block_c,
                 q.input_row_stride,
-                _token_block(q),
+                c.token_block,
                 q.max_tokens,
                 conv_bias_ptr=p["conv_bias"],
                 ROUND_CONV=q.round_before_silu,
-                num_warps=4,
+                num_warps=c.num_warps,
                 grid=(token_tiles, channel_grid),
             )
-            if _token_block(q) > 1
+            if c.token_block > 1
             else kernels._short_conv_kernel.warmup(
                 p["x"],
                 p["gathered_state"],
@@ -352,12 +355,12 @@ def compile_pipeline(payload, ordinal):
                 q.state_length,
                 q.kernel_size,
                 q.dilation,
-                128,
+                c.block_c,
                 False,
                 q.input_row_stride,
                 conv_bias_ptr=p["conv_bias"],
                 ROUND_CONV=q.round_before_silu,
-                num_warps=4,
+                num_warps=c.num_warps,
                 grid=(q.max_tokens, channel_grid),
             ),
             kernels._update_state_kernel.warmup(
@@ -368,9 +371,9 @@ def compile_pipeline(payload, ordinal):
                 p["request_is_prefill"],
                 p["num_seqs"],
                 p["conv_state"],
-                *_state_args(q),
+                *_state_args(q, c.block_c),
                 q.input_row_stride,
-                num_warps=4,
+                num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
             ),
         )
@@ -394,6 +397,7 @@ class PreparedShortConv:
     query: ShortConvQuery
     device: torch.device
     programs: tuple
+    config: ShortConvConfig
 
     def _check(self, tensors):
         for name, tensor, alignment in zip(
@@ -584,9 +588,10 @@ class PreparedShortConv:
             )
         )
         q, p = self.query, self.programs
-        channels = triton.cdiv(q.channels, 128)
+        c = self.config
+        channels = triton.cdiv(q.channels, c.block_c)
         with torch.cuda.device(self.device):
-            if _uses_cute_speculative(q):
+            if c.backend == "cute":
                 tensor_map = {
                     "x": x,
                     "conv_weight": conv_weight,
@@ -623,7 +628,7 @@ class PreparedShortConv:
                     num_tokens,
                     conv_state,
                     out,
-                    *_speculative_args(q),
+                    *_speculative_args(q, c.block_c),
                     conv_bias,
                     q.round_before_silu,
                 )
@@ -644,7 +649,7 @@ class PreparedShortConv:
                     q.dilation,
                     q.input_row_stride,
                     q.state_strides[0],
-                    128,
+                    c.block_c,
                     conv_bias,
                     q.round_before_silu,
                 )
@@ -664,9 +669,9 @@ class PreparedShortConv:
                 request_is_prefill,
                 num_seqs,
                 gathered_state,
-                *_state_args(q),
+                *_state_args(q, c.block_c),
             )
-            token_block = _token_block(q)
+            token_block = c.token_block
             if token_block > 1:
                 p[2][(triton.cdiv(q.max_tokens, token_block), channels, 1)](
                     x,
@@ -681,7 +686,7 @@ class PreparedShortConv:
                     q.state_length,
                     q.kernel_size,
                     q.dilation,
-                    128,
+                    c.block_c,
                     q.input_row_stride,
                     token_block,
                     q.max_tokens,
@@ -702,7 +707,7 @@ class PreparedShortConv:
                     q.state_length,
                     q.kernel_size,
                     q.dilation,
-                    128,
+                    c.block_c,
                     False,
                     q.input_row_stride,
                     conv_bias,
@@ -716,7 +721,7 @@ class PreparedShortConv:
                 request_is_prefill,
                 num_seqs,
                 conv_state,
-                *_state_args(q),
+                *_state_args(q, c.block_c),
                 q.input_row_stride,
             )
 
@@ -748,27 +753,35 @@ def make_plan(caps, *, invocation=None, override=None):
         device = torch.device("cuda", torch.cuda.current_device())
 
     def jobs(config, detected):
+        del detected
         return (
             CompileJob.create(
                 "b12x.sequence.short_conv._preparation:compile_pipeline",
-                TUNING.encode_query(query),
+                _compile_query_payload(query),
+                config.to_dict(),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
 
     def memory(config, detected):
+        del config
         _, spec = _scratch_layout(query, torch.device("cuda", detected.ordinal))
         return MemoryRequirements(scratch=(spec,))
 
     def materialize(selection, detected):
-        programs = compile_pipeline(TUNING.encode_query(query), detected.ordinal)
+        programs = compile_pipeline(
+            _compile_query_payload(query),
+            selection.config.to_dict(),
+            detected.ordinal,
+        )
         load_programs(programs)
         state = PreparedShortConv(
             query,
             torch.device("cuda", detected.ordinal),
             programs,
+            config=selection.config,
         )
-        if _uses_cute_speculative(query):
+        if selection.config.backend == "cute":
             return attach_programs(state, *programs)
         return state
 
