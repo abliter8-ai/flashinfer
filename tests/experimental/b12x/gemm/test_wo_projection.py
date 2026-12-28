@@ -1942,8 +1942,12 @@ def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
         assert default_cfg.wo_b_mma_tiler_mn == (128, 256)
         assert default_cfg.wo_a_tile_k == 64
         assert default_cfg.wo_b_tile_k == 64
-        assert default_cfg.wo_a_prefill_variant == "v15_241_dp"
-        assert default_cfg.wo_b_prefill_variant == "v15_241_dp"
+        if dev_id.sm_count == 48:
+            assert default_cfg.wo_a_prefill_variant == "v15_241_dp"
+            assert default_cfg.wo_b_prefill_variant == "v15_241_dp"
+        else:
+            assert default_cfg.wo_a_prefill_variant in ("v15_241_sk", "v15_241_dp")
+            assert default_cfg.wo_b_prefill_variant in ("v15_241_sk", "v15_241_dp")
     elif _is_high_sm_sm120_device(dev_id) and hidden >= 4096:
         assert default_cfg.wo_a_mma_tiler_mn == (128, 256)
         assert default_cfg.wo_b_mma_tiler_mn == (128, 256)

@@ -11,7 +11,12 @@ from b12x.preparation.types import require_prepared
 
 from ..._lib.gating import default_is_supported
 from . import META
-from ._preparation import Binding, make_plan
+from ._preparation import (
+    Binding,
+    _check_concrete_tensor,
+    _parse_cuda_device,
+    make_plan,
+)
 from ._tuning import (
     RelativePrefillConfig,
     RelativePrefillQuery,
@@ -60,6 +65,9 @@ def bind(
     gated: torch.Tensor,
     softmax_scale: float | None = None,
 ) -> Binding:
+    if not isinstance(plan, Plan):
+        raise TypeError(f"plan must be a Plan, got {type(plan).__name__}")
+    _check_concrete_tensor("q", q)
     state = require_prepared(plan, _COMPONENT, q.device)
     return state.bind(
         plan=plan,
@@ -81,11 +89,34 @@ def bind(
 def run(binding: Binding) -> torch.Tensor:
     if not isinstance(binding, Binding):
         raise TypeError("binding must be relative_prefill.Binding")
+    if not isinstance(binding.plan, Plan):
+        raise TypeError(
+            f"binding.plan must be a Plan, got {type(binding.plan).__name__}"
+        )
+    snap = binding._validated_geometry
+    if (
+        binding._bound_state is None
+        or snap is None
+        or not snap
+        or binding.q is not snap[0][0]
+        or not isinstance(binding.q, torch.Tensor)
+        or binding.q.device.type != "cuda"
+    ):
+        _check_concrete_tensor("q", binding.q)
     return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(binding)
 
 
 def is_supported(device=None) -> bool:
-    return default_is_supported(device, requires=META.requires)
+    try:
+        parsed = _parse_cuda_device(device, allow_none=True)
+    except (TypeError, ValueError):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    if parsed is not None and parsed.index is not None:
+        if parsed.index >= torch.cuda.device_count():
+            return False
+    return default_is_supported(parsed, requires=META.requires)
 
 
 def supports(
@@ -103,15 +134,15 @@ def supports(
         return False
     try:
         query = RelativePrefillQuery(
-            num_q_heads=int(num_q_heads),
-            num_kv_heads=int(num_kv_heads),
-            head_dim=int(head_dim),
-            page_size=int(page_size),
-            rel_extent=int(rel_extent),
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            rel_extent=rel_extent,
             max_batch=1,
-            max_total_q=int(max_total_q),
+            max_total_q=max_total_q,
             sm_count=1,
-            window_left=int(window_left),
+            window_left=window_left,
         )
         validate_query(query)
         _validate_config(query, _default_config(query))

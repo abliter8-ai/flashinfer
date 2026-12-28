@@ -341,16 +341,27 @@ def _sm121_medium_m_torch_preferred(query, sm121: bool, weight_bytes: int) -> bo
     )
 
 
-def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
-    """On SM121, 2-CTA DSMEM split-K TC-GEMV beats cuBLAS and split_k=1 across
-    M=9..16, N=2048..8192, K=1024..5120 (K % 128 == 0) in cold DRAM."""
+def _sm121_medium_m_wide_tc_split2_searchable(query, sm121: bool) -> bool:
+    """SM121 search-space extension allowing split_k=2 TC-GEMV to race against
+    cuBLAS and Bf16PrefillKernel on medium-M shapes up to K=8192 and N>=1024
+    (e.g. DFlash-2 N=1664, K=6656, M=16) without altering default_config."""
     return (
         sm121
         and _tc_eligible(query)
         and 9 <= query.max_rows <= 16
-        and 2048 <= query.out_features <= 8192
-        and 1024 <= query.in_features <= 5120
+        and 1024 <= query.out_features <= 8192
+        and 1024 <= query.in_features <= 8192
         and query.in_features % 128 == 0
+    )
+
+
+def _sm121_medium_m_wide_tc_split2(query, sm121: bool) -> bool:
+    """On SM121, 2-CTA DSMEM split-K TC-GEMV beats cuBLAS and split_k=1 across
+    M=9..16, N=2048..8192, K=1024..5120 (K % 128 == 0) in cold DRAM."""
+    return (
+        _sm121_medium_m_wide_tc_split2_searchable(query, sm121)
+        and query.out_features >= 2048
+        and query.in_features <= 5120
     )
 
 
@@ -726,7 +737,7 @@ def _tc_split_k_candidates(query, device=None):
     sm121_dev = _device_compute_capability(device) == (12, 1)
     if (
         (
-            _sm121_medium_m_wide_tc_split2(query, sm121_dev)
+            _sm121_medium_m_wide_tc_split2_searchable(query, sm121_dev)
             or _sm121_wide_lm_tc_split2(query, sm121_dev)
         )
         and chunks % 2 == 0
@@ -853,15 +864,17 @@ def _parameters(query, device):
     sm121 = cap == (12, 1)
     sm120_plus = cap is not None and cap[0] >= 12
     prefill_large = (
-        query.max_rows >= 17
+        query.max_rows >= (9 if sm121 else 17)
         and query.out_features >= (1024 if sm121 else 8192)
         and query.in_features >= 1024
     )
-    candidate_prefill_tiles = (
-        (None, *_PREFILL_TK128_TILES)
-        if (prefill_large and query.in_features % 128 == 0)
-        else (None,)
-    )
+    if prefill_large and query.in_features % 128 == 0:
+        if sm121 and query.max_rows <= 16:
+            candidate_prefill_tiles = (None, _PREFILL_TK128_TILES[0])
+        else:
+            candidate_prefill_tiles = (None, *_PREFILL_TK128_TILES)
+    else:
+        candidate_prefill_tiles = (None,)
     prefill_tiles = tuple(
         tile
         for tile in candidate_prefill_tiles
@@ -955,7 +968,7 @@ def _parameters(query, device):
         and query.out_features <= 64
         and any(sk > 1 for sk in tc_splits)
     )
-    sm121_wide_tc_split2 = _sm121_medium_m_wide_tc_split2(
+    sm121_wide_tc_split2 = _sm121_medium_m_wide_tc_split2_searchable(
         query, sm121
     ) or _sm121_wide_lm_tc_split2(query, sm121)
     return ParameterSpace.create(
@@ -1098,7 +1111,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "tc"}),
         ),
     ),
-    candidate_contract_version=39,
+    candidate_contract_version=40,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

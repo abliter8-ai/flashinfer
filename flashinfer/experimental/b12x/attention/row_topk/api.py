@@ -9,10 +9,10 @@ ordering is unspecified. The caller owns every input and output allocation.
 from dataclasses import dataclass
 
 import torch
-from torch.fx.experimental.symbolic_shapes import guard_int
 
 from b12x._lib.gating import default_is_supported
 from b12x.preparation import Plan, plan_from_handle, require_prepared
+from b12x.preparation._tracing import resolve_fake_plan_handle
 from ._preparation import (
     RowTopKQuery,
     _check_autograd_contract,
@@ -37,28 +37,17 @@ def is_supported(device=None) -> bool:
 
 
 def _resolve_fake_plan(handle, component_id: str, tensor_device: torch.device):
-    if isinstance(handle, bool):
-        raise TypeError("row top-k handle must be an integer")
-    if isinstance(handle, torch.SymInt):
-        if not handle.node.has_hint():
-            raise ValueError("row top-k handle must be a concrete plan handle")
-        handle_int = guard_int(handle)
-    elif type(handle) is int:
-        handle_int = handle
-    else:
-        raise TypeError("row top-k handle must be an integer")
-
-    resolved_plan = plan_from_handle(handle_int)
-    if resolved_plan.component_id != component_id:
-        raise ValueError(
-            f"plan belongs to {resolved_plan.component_id}, not {component_id}"
-        )
-    prepared = resolved_plan._prepared
-    if prepared is None:
-        raise RuntimeError(f"{component_id} plan is not prepared")
-    if prepared.closed:
-        raise RuntimeError(f"{component_id} plan resources have been released")
+    resolved_plan = resolve_fake_plan_handle(
+        handle, component_id=component_id, require_prepared=True
+    )
     actual = torch.device(tensor_device)
+    if resolved_plan is None:
+        if actual.type not in ("cuda", "meta"):
+            raise ValueError("plan and tensor device differ")
+        return None, actual
+    prepared = resolved_plan._prepared
+    if actual.type == "meta":
+        return resolved_plan.query, actual
     if actual.type != "cuda" or actual.index != prepared.device.ordinal:
         raise ValueError("plan and tensor device differ")
     return resolved_plan.query, torch.device("cuda", prepared.device.ordinal)

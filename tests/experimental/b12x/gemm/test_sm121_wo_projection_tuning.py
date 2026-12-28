@@ -194,27 +194,48 @@ def test_sm121_plain_decode_boundaries_retain_mxfp8_default(kwargs):
 
 
 @pytest.mark.parametrize(
-    ("operation", "groups", "hidden", "max_tokens"),
+    ("operation", "groups", "hidden", "max_tokens", "a_variant", "b_variant"),
     [
-        ("prequantized", 8, 5120, 3072),
-        ("prequantized", 8, 5120, 4096),
-        ("prequantized", 4, 5120, 3072),
-        ("prequantized", 4, 5120, 4096),
-        ("prequantized", 8, 4096, 3072),
-        ("prequantized", 8, 4096, 4096),
-        ("prequantized", 4, 4096, 3072),
-        ("prequantized", 4, 4096, 4096),
-        ("prequantized", 4, 7168, 4096),
-        ("prequantized", 4, 3712, 3072),
-        ("prequantized", 4, 3712, 4096),
-        ("plain", 4, 5120, 3072),
-        ("plain", 8, 4096, 4096),
-        ("inv_rope", 4, 5120, 3072),
-        ("inv_rope", 8, 4096, 4096),
+        ("prequantized", 8, 5120, 1536, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 8, 5120, 2048, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 8, 5120, 2560, "v15_241_sk", "v15_241_sk"),
+        ("prequantized", 8, 5120, 3072, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 8, 5120, 4096, "v15_241_sk", "v15_241_sk"),
+        ("prequantized", 4, 5120, 1536, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 4, 5120, 2048, "v15_241_sk", "v15_241_dp"),
+        ("prequantized", 4, 5120, 2560, "v15_241_dp", "v15_241_sk"),
+        ("prequantized", 4, 5120, 3072, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 4, 5120, 4096, "v15_241_dp", "v15_241_sk"),
+        ("prequantized", 2, 5120, 1536, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 2, 5120, 3072, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 2, 5120, 4096, "v15_241_sk", "v15_241_dp"),
+        ("prequantized", 8, 4096, 1536, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 8, 4096, 2048, "v15_241_dp", "v15_241_sk"),
+        ("prequantized", 8, 4096, 3072, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 8, 4096, 4096, "v15_241_sk", "v15_241_dp"),
+        ("prequantized", 4, 4096, 1536, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 4, 4096, 2048, "v15_241_sk", "v15_241_sk"),
+        ("prequantized", 4, 4096, 3072, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 4, 4096, 4096, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 2, 4096, 1536, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 2, 4096, 3072, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 2, 4096, 4096, "v15_241_sk", "v15_241_dp"),
+        ("prequantized", 4, 7168, 1536, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 4, 7168, 2048, "v15_241_sk", "v15_241_sk"),
+        ("prequantized", 4, 7168, 4096, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 4, 3712, 2048, "v15_241_sk", "v15_241_dp"),
+        ("prequantized", 4, 3712, 3072, "v15_241_dp", "v15_241_sk"),
+        ("prequantized", 4, 3712, 4096, "v15_241_dp", "v15_241_dp"),
+        ("prequantized", 2, 3712, 4096, "v15_241_sk", "v15_241_dp"),
+        ("plain", 4, 5120, 1536, "v15_241_dp", "v15_241_dp"),
+        ("plain", 4, 5120, 3072, "v15_241_dp", "v15_241_dp"),
+        ("plain", 8, 4096, 4096, "v15_241_sk", "v15_241_dp"),
+        ("inv_rope", 4, 5120, 3072, "v15_241_dp", "v15_241_dp"),
+        ("inv_rope", 8, 4096, 4096, "v15_241_sk", "v15_241_dp"),
     ],
 )
 def test_sm121_prefill_128x256_default_and_reachability(
-    operation, groups, hidden, max_tokens
+    operation, groups, hidden, max_tokens, a_variant, b_variant
 ):
     q = _query(
         groups=groups,
@@ -237,8 +258,8 @@ def test_sm121_prefill_128x256_default_and_reachability(
         wo_b_large_m_unroll=True,
         wo_a_preserve_raster=True,
         wo_b_preserve_raster=True,
-        wo_a_prefill_variant="v15_241_dp",
-        wo_b_prefill_variant="v15_241_dp",
+        wo_a_prefill_variant=a_variant,
+        wo_b_prefill_variant=b_variant,
         programmatic_serialization=False,
     )
     cfg = TUNING.default_config(q, GB10)
@@ -248,7 +269,11 @@ def test_sm121_prefill_128x256_default_and_reachability(
     space = TUNING.parameter_space(q, GB10)
     space.validate(TUNING.config_payload(expected))
     if (groups, hidden, max_tokens) in (
+        (4, 5120, 1536),
+        (4, 5120, 2048),
         (4, 5120, 3072),
+        (2, 5120, 4096),
+        (8, 4096, 2048),
         (8, 4096, 4096),
     ) and operation == "prequantized":
         off_set = {
@@ -269,10 +294,15 @@ def test_sm121_prefill_128x256_default_and_reachability(
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(groups=8, group_width=4096, rank=1024, hidden=5120, max_tokens=2048),
-        dict(groups=4, group_width=4096, rank=1024, hidden=4096, max_tokens=2048),
-        dict(groups=2, group_width=4096, rank=1024, hidden=5120, max_tokens=4096),
-        dict(groups=2, group_width=4096, rank=1024, hidden=3712, max_tokens=4096),
+        dict(groups=8, group_width=4096, rank=1024, hidden=5120, max_tokens=1024),
+        dict(groups=8, group_width=4096, rank=1024, hidden=5120, max_tokens=1280),
+        dict(groups=4, group_width=4096, rank=1024, hidden=4096, max_tokens=1024),
+        dict(groups=4, group_width=4096, rank=1024, hidden=3712, max_tokens=1536),
+        dict(groups=2, group_width=4096, rank=1024, hidden=5120, max_tokens=1792),
+        dict(groups=2, group_width=4096, rank=1024, hidden=5120, max_tokens=2048),
+        dict(groups=2, group_width=4096, rank=1024, hidden=5120, max_tokens=2560),
+        dict(groups=2, group_width=4096, rank=1024, hidden=4096, max_tokens=2048),
+        dict(groups=1, group_width=4096, rank=1024, hidden=5120, max_tokens=4096),
         dict(groups=4, group_width=2048, rank=1024, hidden=5120, max_tokens=4096),
         dict(groups=8, group_width=4096, rank=512, hidden=5120, max_tokens=4096),
         dict(groups=4, group_width=4096, rank=1024, hidden=3704, max_tokens=4096),
@@ -1893,3 +1923,178 @@ def test_wo_projection_sm121_default_runs_cleanly_under_dsmem_disabled_gpu(
         st.run_wo_b(wo_b=weights.wo_b, out=out_b, scratch=sc)
         torch.cuda.synchronize()
         torch.testing.assert_close(out_b.float(), out.float(), rtol=0, atol=0)
+
+
+def test_sm121_prefill_128x256_sm_count_variants_and_effort_invariants():
+    """SM121 prefill defaults remain valid and reachable across 16..48 SM partitions."""
+    for sm_count in (16, 24, 32, 36, 40, 44, 48):
+        dev = DeviceIdentity("nvidia", (12, 1), sm_count, f"SM121 {sm_count}-SM")
+        for groups in (1, 2, 4, 8):
+            for hidden in (3712, 4096, 5120, 7168):
+                for max_tokens in (512, 1024, 1536, 2048, 3072, 4096):
+                    for dynamic_tokens in (False, True):
+                        q = _query(
+                            groups=groups,
+                            group_width=4096,
+                            rank=1024,
+                            hidden=hidden,
+                            max_tokens=max_tokens,
+                            operation="prequantized",
+                            dynamic_tokens=dynamic_tokens,
+                        )
+                        cfg = TUNING.default_config(q, dev)
+                        TUNING.validate_config(q, cfg, dev)
+                        space = TUNING.parameter_space(q, dev)
+                        payload = TUNING.config_payload(cfg)
+                        space.validate(payload)
+                        assert all(
+                            pred(payload) for pred in space.efficiency_predicates
+                        )
+                        off_set = {
+                            c
+                            for _, c in TUNING.choices(
+                                replace(q, autotune_effort="off"), dev
+                            )
+                        }
+                        assert off_set == {cfg}
+
+    # Enumerate full default-effort choices on representative Spark / Green-Context SM counts.
+    for sm_count, groups, hidden, max_tokens in (
+        (24, 2, 5120, 1536),
+        (32, 4, 5120, 2048),
+        (40, 4, 5120, 2048),
+        (44, 8, 4096, 2048),
+        (48, 2, 5120, 4096),
+        (48, 4, 5120, 2048),
+    ):
+        dev = DeviceIdentity("nvidia", (12, 1), sm_count, f"SM121 {sm_count}-SM")
+        q = _query(
+            groups=groups,
+            group_width=4096,
+            rank=1024,
+            hidden=hidden,
+            max_tokens=max_tokens,
+            operation="prequantized",
+        )
+        cfg = TUNING.default_config(q, dev)
+        def_set = {c for _, c in TUNING.choices(q, dev)}
+        assert cfg in def_set
+
+
+def test_sm121_prefill_128x256_default_streamk_gpu_parity_and_cuda_graph():
+    """Unmocked SM121 prefill defaults (DP and Stream-K) match FP32 reference and replay in CUDA graphs."""
+    import torch
+
+    from b12x.gemm import wo_projection as wo
+    from b12x.gemm._shared.wo_mxfp8 import quantize_wo_projection_weights_mxfp8_torch
+    from b12x.preparation import PreparationSession, PreparedCall, detect_device
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    identity = detect_device(device).identity
+    if identity.compute_capability != (12, 1):
+        pytest.skip("SM121-specific default prefill parity test")
+
+    cases = [
+        # (groups, hidden, max_tokens, operation, expected_a_var, expected_b_var)
+        (4, 5120, 1536, "prequantized", "v15_241_dp", "v15_241_dp"),
+        (4, 5120, 2048, "plain", "v15_241_sk", "v15_241_dp"),
+        (2, 5120, 4096, "prequantized", "v15_241_sk", "v15_241_dp"),
+        (8, 4096, 2048, "plain", "v15_241_dp", "v15_241_sk"),
+    ]
+    for idx, (groups, hidden, m, op, exp_a, exp_b) in enumerate(cases):
+        torch.manual_seed(20261227 + idx)
+        gw, rank = 4096, 1024
+        caps = wo.Caps(
+            device=device,
+            max_tokens=m,
+            groups=groups,
+            group_width=gw,
+            rank=rank,
+            hidden=hidden,
+        )
+        inv = {"operation": op} if op != "plain" else {}
+        plan = wo.plan(caps, invocation=inv)
+        cfg = TUNING.default_config(plan.query, identity)
+        if identity.sm_count == 48:
+            assert cfg.wo_a_mma_tiler_mn == (128, 256)
+            assert cfg.wo_b_mma_tiler_mn == (128, 256)
+            assert cfg.wo_a_prefill_variant == exp_a
+            assert cfg.wo_b_prefill_variant == exp_b
+
+        w_a = (torch.randn((groups, rank, gw), device=device) * 0.02).bfloat16()
+        w_b = (torch.randn((hidden, groups * rank), device=device) * 0.02).bfloat16()
+        weights = quantize_wo_projection_weights_mxfp8_torch(w_a, w_b)
+        src = (torch.randn((m, groups, gw), device=device) * 0.1).bfloat16()
+
+        reqs = [
+            plan.request(
+                name=f"sm121-pf-{idx}",
+                prepare_call=lambda _st: PreparedCall(run=lambda: None),
+            )
+        ]
+        plain_plan = None
+        if op == "prequantized":
+            plain_plan = wo.plan(caps)
+            reqs.append(
+                plain_plan.request(
+                    name=f"sm121-pf-q-{idx}",
+                    prepare_call=lambda _st: PreparedCall(run=lambda: None),
+                )
+            )
+
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=1
+        ) as sess:
+            sess.prepare(tuple(reqs))
+            st = plan.prepared.state
+            sc = tuple(
+                torch.empty(sp.shape, dtype=sp.dtype, device=device)
+                for sp in st.scratch_specs()
+            )
+            out = torch.full(
+                (m, hidden), float("nan"), dtype=torch.bfloat16, device=device
+            )
+            if op == "prequantized":
+                x_q = wo.quantize_input(src, plan=plain_plan)
+                st.run_prequantized(x_q=x_q, weights=weights, out=out, scratch=sc)
+            else:
+                binding = st.bind(scratch=sc, source_tgd=src, weights=weights, out=out)
+                st.run(binding)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all()
+
+            ref_mid = torch.einsum("tgd,grd->tgr", src.float(), w_a.float()).reshape(
+                m, groups * rank
+            )
+            ref = ref_mid @ w_b.float().T
+            cos = torch.nn.functional.cosine_similarity(
+                out.float().flatten(), ref.flatten(), dim=0
+            ).item()
+            assert cos > 0.995, f"case {idx} ({groups},{hidden},{m},{op}) cos={cos}"
+
+            # Verify CUDA-graph capture and replay on a Stream-K shape.
+            if idx == 1:
+                out_graph = torch.full(
+                    (m, hidden), float("nan"), dtype=torch.bfloat16, device=device
+                )
+                binding_g = st.bind(
+                    scratch=sc, source_tgd=src, weights=weights, out=out_graph
+                )
+                # Warmup launch on side stream before capture
+                s = torch.cuda.Stream(device=device)
+                s.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(s):
+                    st.run(binding_g, stream=s)
+                torch.cuda.current_stream(device).wait_stream(s)
+                out_graph.fill_(float("nan"))
+                g = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.graph(g, stream=s):
+                        st.run(binding_g, stream=s)
+                    g.replay()
+                    torch.cuda.synchronize()
+                    assert torch.isfinite(out_graph).all()
+                    assert torch.equal(out_graph, out)
+                finally:
+                    g.reset()

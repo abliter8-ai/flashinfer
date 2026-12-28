@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import b12x.preparation as prep_api
 from b12x._lib.compile_plan import ProgramKey
@@ -119,13 +120,14 @@ def test_peer_record_gather_honors_active_sm_count_and_frozen_capture(
         rows=64, topk=32, world_size=4, peer_records=64, record_bytes=576
     )
     payload = gather_prep.TUNING.encode_query(query)
-    args = (
-        _FakeCudaTensor((4,), torch.int64),
-        _FakeCudaTensor((64, 32), torch.int32),
-        _FakeCudaTensor((64, 32), torch.int32),
-        _FakeCudaTensor((64,), torch.int32),
-        _FakeCudaTensor((64, 32, 576), torch.uint8),
-    )
+    with FakeTensorMode():
+        args = (
+            torch.empty((4,), dtype=torch.int64, device="cuda:0"),
+            torch.empty((64, 32), dtype=torch.int32, device="cuda:0"),
+            torch.empty((64, 32), dtype=torch.int32, device="cuda:0"),
+            torch.empty((64,), dtype=torch.int32, device="cuda:0"),
+            torch.empty((64, 32, 576), dtype=torch.uint8, device="cuda:0"),
+        )
 
     try:
         with cache.activate():
@@ -156,7 +158,6 @@ def test_interleaved_record_stage_honors_active_sm_count_and_frozen_capture(
     """interleaved_record_stage computes runtime grid from get_active_sm_count without cache misses."""
     from b12x.comm.peer_record_gather import _kernel as gather_kernel
     from b12x.comm.peer_record_gather import _stage as stage_mod
-    from b12x.sequence.ple_hash import _contracts as ple_contracts
 
     _patch_virtual_48sm_device(monkeypatch)
     cache = PreparationProgramCache()
@@ -177,9 +178,6 @@ def test_interleaved_record_stage_honors_active_sm_count_and_frozen_capture(
         return launcher
 
     monkeypatch.setattr(gather_kernel._stage_interleaved, "warmup", _fake_warmup)
-    monkeypatch.setattr(
-        ple_contracts, "_require_mutation_alias_contract", lambda **kw: None
-    )
 
     query = stage_mod.InterleavedStageQuery(
         rows=64,
@@ -192,16 +190,17 @@ def test_interleaved_record_stage_honors_active_sm_count_and_frozen_capture(
         record_bytes=64,
     )
     payload = stage_mod.TUNING.encode_query(query)
-    args = (
-        _FakeCudaTensor((4,), torch.int64),
-        _FakeCudaTensor((64,), torch.int32),
-        _FakeCudaTensor((1,), torch.int64),
-        _FakeCudaTensor((64, 32), torch.int32),
-        _FakeCudaTensor((64, 32), torch.int32),
-        _FakeCudaTensor((64,), torch.int32),
-        _FakeCudaTensor((2048, 64), torch.uint8),
-        True,
-    )
+    with FakeTensorMode():
+        args = (
+            torch.empty((4,), dtype=torch.int64, device="cuda:0"),
+            torch.empty((64,), dtype=torch.int32, device="cuda:0"),
+            torch.empty((1,), dtype=torch.int64, device="cuda:0"),
+            torch.empty((64, 32), dtype=torch.int32, device="cuda:0"),
+            torch.empty((64, 32), dtype=torch.int32, device="cuda:0"),
+            torch.empty((64,), dtype=torch.int32, device="cuda:0"),
+            torch.empty((2048, 64), dtype=torch.uint8, device="cuda:0"),
+            True,
+        )
 
     try:
         with cache.activate():

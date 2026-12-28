@@ -442,7 +442,7 @@ def _online_softmax_biased_interior(
                 o_frag[mma_d, r5] = o5
 
         p_sum = Float32(0.0)
-        if valid_row:
+        if valid_row and m_new != -Float32.inf:
             for sub in cutlass.range_constexpr(n_sub):
                 p0 = _exp2_approx_ftz_f32(s_frag[sub, r0] - m_new)
                 p1 = _exp2_approx_ftz_f32(s_frag[sub, r1] - m_new)
@@ -457,7 +457,7 @@ def _online_softmax_biased_interior(
                 p_frag[sub, row_slot + 2] = Uint32(0)
         p_sum += cute.arch.shuffle_sync_bfly(p_sum, offset=2)
         p_sum += cute.arch.shuffle_sync_bfly(p_sum, offset=1)
-        if valid_row:
+        if valid_row and m_new != -Float32.inf:
             d_frag[row_slot] += p_sum
             m_frag[row_slot] = Float32(m_new)
 
@@ -740,11 +740,21 @@ class RelativePrefillKernel:
     ):
         if head_dim != 128:
             raise ValueError("RelativePrefillKernel requires head_dim == 128")
-        if num_q_heads % num_kv_heads != 0:
-            raise ValueError("num_q_heads must be a multiple of num_kv_heads")
+        if num_kv_heads <= 0 or num_q_heads <= 0 or num_q_heads % num_kv_heads != 0:
+            raise ValueError("num_q_heads must be a positive multiple of num_kv_heads")
+        if rel_extent <= 0:
+            raise ValueError("rel_extent must be positive")
+        if num_stages < 1:
+            raise ValueError("num_stages must be >= 1")
+        if min_stages_per_split < 1:
+            raise ValueError("min_stages_per_split must be >= 1")
         if q_tile_tokens < 16 or q_tile_tokens % 16 != 0:
             raise ValueError("q_tile_tokens must be a positive multiple of 16")
-        if stage_rows not in (32, 64, 128) or page_size % stage_rows != 0:
+        if (
+            page_size <= 0
+            or stage_rows not in (32, 64, 128)
+            or page_size % stage_rows != 0
+        ):
             raise ValueError(
                 f"unsupported stage_rows={stage_rows} for page_size={page_size}"
             )
@@ -1082,7 +1092,11 @@ class RelativePrefillKernel:
         if const_expr(self.is_window):
             # Staged window layout: history at [window - min(start, window), window),
             # new rows at [window, window + qo_len), length = min(start, window) + qo_len.
-            valid_lo = Int32(self.window_size) + qo_len - length
+            valid_lo = cutlass.select_(
+                start < Int32(self.window_size),
+                Int32(self.window_size) - start,
+                Int32(0),
+            )
             seq_hi = Int32(self.window_size) + qo_len
             base_offset = Int32(self.window_size)
             min_key = base_offset + q_tile_lo - Int32(self.window_left)

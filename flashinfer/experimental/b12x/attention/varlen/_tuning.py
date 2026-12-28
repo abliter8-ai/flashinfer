@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from b12x.preparation._efficiency import (
@@ -16,6 +17,8 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
+
+from ._contracts import INT32_MAX
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -52,9 +55,13 @@ class VarlenAttentionConfig:
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "VarlenAttentionConfig":
-        if set(payload) != {"tile_m", "tile_n"}:
+        if not isinstance(payload, Mapping) or set(payload) != {"tile_m", "tile_n"}:
             raise ValueError("varlen attention configs require tile_m and tile_n")
-        return cls(tile_m=int(payload["tile_m"]), tile_n=int(payload["tile_n"]))
+        tile_m = payload["tile_m"]
+        tile_n = payload["tile_n"]
+        if type(tile_m) is not int or type(tile_n) is not int:
+            raise ValueError("varlen attention tile_m and tile_n must be integers")
+        return cls(tile_m=tile_m, tile_n=tile_n)
 
     def to_dict(self) -> dict[str, object]:
         return {"tile_m": self.tile_m, "tile_n": self.tile_n}
@@ -109,6 +116,7 @@ def _default_config(
     query: VarlenAttentionQuery,
     device: DeviceIdentity | None,
 ) -> VarlenAttentionConfig:
+    _validate_query(query, device)
     if query.block_sparse and query.block_tile_m:
         return VarlenAttentionConfig(
             tile_m=query.block_tile_m, tile_n=query.block_tile_n
@@ -218,14 +226,94 @@ def _validate_query(
     query: VarlenAttentionQuery,
     _device: DeviceIdentity | None,
 ) -> None:
-    if query.math_mode not in ("flash", "eager_bf16"):
+    if not isinstance(query, VarlenAttentionQuery):
+        raise TypeError("query must be a VarlenAttentionQuery")
+    for name in ("causal", "block_sparse", "per_segment_tiles"):
+        if type(getattr(query, name)) is not bool:
+            raise ValueError(f"attention {name} must be a bool")
+    if type(query.variant) is not str or query.variant not in ("batched", "varlen"):
+        raise ValueError(f"unsupported attention variant {query.variant!r}")
+    if type(query.dtype) is not str or query.dtype not in ("bfloat16", "float16"):
+        raise ValueError(f"unsupported attention dtype {query.dtype!r}")
+    if type(query.math_mode) is not str or query.math_mode not in (
+        "flash",
+        "eager_bf16",
+    ):
         raise ValueError(f"unsupported attention math mode {query.math_mode!r}")
+    if not isinstance(query.autotune_effort, str) or query.autotune_effort not in (
+        "off",
+        "default",
+        "audit",
+    ):
+        raise ValueError(
+            f"unsupported attention autotune_effort {query.autotune_effort!r}"
+        )
+    for name in (
+        "batch_size",
+        "q_heads",
+        "kv_heads",
+        "q_head_dim",
+        "v_head_dim",
+        "query_rows",
+        "kv_rows",
+        "max_seqlen_q",
+        "max_seqlen_k",
+        "q_row_stride",
+        "k_row_stride",
+        "v_row_stride",
+        "block_tile_m",
+        "block_tile_n",
+    ):
+        value = getattr(query, name)
+        if type(value) is not int or value < 0 or value > INT32_MAX:
+            raise ValueError(
+                f"attention {name} must be a non-negative int32 integer, got {value!r}"
+            )
+    if (
+        type(query.window_size_left) is not int
+        or query.window_size_left < -1
+        or query.window_size_left > INT32_MAX
+    ):
+        raise ValueError("attention window_size_left must be an int32 integer >= -1")
+    if (
+        type(query.window_size_right) is not int
+        or query.window_size_right < -1
+        or query.window_size_right > INT32_MAX
+    ):
+        raise ValueError("attention window_size_right must be an int32 integer >= -1")
+    if query.q_heads <= 0 or query.kv_heads <= 0:
+        raise ValueError("attention head counts must be positive")
+    if query.q_heads % query.kv_heads:
+        raise ValueError("q_heads must be divisible by kv_heads")
+    if query.q_head_dim <= 0 or query.v_head_dim <= 0:
+        raise ValueError("attention head dimensions must be positive")
+    if query.q_head_dim % 8 or query.v_head_dim % 8:
+        raise ValueError("attention head dimensions must be multiples of 8")
+    if query.variant == "batched" and (query.block_sparse or query.per_segment_tiles):
+        raise ValueError("block_sparse and per_segment_tiles require varlen attention")
+    if query.per_segment_tiles and not query.block_sparse:
+        raise ValueError("per_segment_tiles requires block_sparse=True")
+    if query.block_sparse:
+        if (query.block_tile_m == 0) != (query.block_tile_n == 0):
+            raise ValueError(
+                "Sparse attention block_tile_m and block_tile_n must both be zero or both be positive"
+            )
+        if query.block_tile_m and (query.block_tile_m % 64 or query.block_tile_n % 16):
+            raise ValueError(
+                "Sparse attention block_tile_m must be a multiple of 64 and block_tile_n a multiple of 16"
+            )
+    elif query.block_tile_m or query.block_tile_n:
+        raise ValueError(
+            "block_tile_m and block_tile_n must be zero unless block_sparse=True"
+        )
     if query.math_mode == "eager_bf16" and (
         query.variant != "varlen"
         or query.dtype != "bfloat16"
         or query.causal
         or query.block_sparse
         or query.per_segment_tiles
+        or query.window_size_left != -1
+        or query.window_size_right != -1
         or query.q_heads != query.kv_heads
         or query.query_rows <= 0
         or query.kv_rows <= 0
@@ -234,20 +322,6 @@ def _validate_query(
         raise ValueError(
             "eager_bf16 requires dense noncausal BF16 varlen attention with equal Q/KV heads"
         )
-    if query.variant not in ("batched", "varlen"):
-        raise ValueError(f"unsupported attention variant {query.variant!r}")
-    if query.dtype not in ("bfloat16", "float16"):
-        raise ValueError(f"unsupported attention dtype {query.dtype!r}")
-    if query.q_heads <= 0 or query.kv_heads <= 0:
-        raise ValueError("attention head counts must be positive")
-    if query.q_heads % query.kv_heads:
-        raise ValueError("q_heads must be divisible by kv_heads")
-    if query.q_head_dim <= 0 or query.v_head_dim <= 0:
-        raise ValueError("attention head dimensions must be positive")
-    if type(query.window_size_left) is not int or query.window_size_left < -1:
-        raise ValueError("attention window_size_left must be an integer >= -1")
-    if type(query.window_size_right) is not int or query.window_size_right < -1:
-        raise ValueError("attention window_size_right must be an integer >= -1")
 
 
 def _validate_config(
@@ -255,17 +329,33 @@ def _validate_config(
     config: VarlenAttentionConfig,
     _device: DeviceIdentity | None,
 ) -> None:
-    if _query.block_sparse and (config.tile_m, config.tile_n) != (
-        _query.block_tile_m,
-        _query.block_tile_n,
+    if not isinstance(config, VarlenAttentionConfig):
+        raise TypeError("config must be a VarlenAttentionConfig")
+    if type(config.tile_m) is not int or type(config.tile_n) is not int:
+        raise ValueError("attention tile dimensions must be integers")
+    if (
+        _query.block_sparse
+        and _query.block_tile_m
+        and (
+            config.tile_m,
+            config.tile_n,
+        )
+        != (
+            _query.block_tile_m,
+            _query.block_tile_n,
+        )
     ):
         raise ValueError(
             "Sparse attention tiles must match the declared CSR block geometry"
         )
     if config.tile_m <= 0 or config.tile_n <= 0:
         raise ValueError("attention tile dimensions must be positive")
-    if config.tile_m % 16 or config.tile_n % 16:
-        raise ValueError("attention tile dimensions must be multiples of 16")
+    if config.tile_m > INT32_MAX or config.tile_n > INT32_MAX:
+        raise ValueError("attention tile dimensions must fit in int32")
+    if config.tile_m % 64 or config.tile_n % 16:
+        raise ValueError(
+            "attention tile_m must be a multiple of 64 and tile_n must be a multiple of 16"
+        )
 
 
 def _tuning_parameters(
@@ -277,9 +367,12 @@ def _tuning_parameters(
     # Production fixes four compute warps, one stage and 160 threads. These
     # independent bounds contain every tile that can fit shared storage;
     # materialization applies the exact joint can_implement predicate.
-    if query.q_head_dim <= 0 or query.v_head_dim <= 0:
-        raise ValueError("attention head dimensions must be positive")
+    _validate_query(query, _device)
     if query.block_sparse:
+        if query.block_tile_m <= 0 or query.block_tile_n <= 0:
+            raise ValueError(
+                "Sparse attention parameter space requires positive block_tile_m and block_tile_n"
+            )
         return ParameterSpace.create(
             TUNING.knobs,
             values={"tile_m": (query.block_tile_m,), "tile_n": (query.block_tile_n,)},

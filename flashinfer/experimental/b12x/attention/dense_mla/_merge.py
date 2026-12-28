@@ -24,15 +24,23 @@ from b12x._lib.intrinsics.memory import (
 )
 
 from ._math import exp2_approx, log2_approx
+from .planner import _MAX_GRID_YZ, _require_exact_bool, _require_exact_int
 
 
 class DenseMlaMergeKernel:
     """Merge normalized split partials and emit natural-log LSE."""
 
     def __init__(self, num_splits: int, value_dim: int, *, partial_fp32: bool = False):
-        self.num_splits = int(num_splits)
-        self.value_dim = int(value_dim)
-        self.partial_fp32 = bool(partial_fp32)
+        num_splits = _require_exact_int("num_splits", num_splits)
+        value_dim = _require_exact_int("value_dim", value_dim)
+        partial_fp32 = _require_exact_bool("partial_fp32", partial_fp32)
+        if not 1 <= num_splits <= _MAX_GRID_YZ:
+            raise ValueError(f"num_splits must be in [1, {_MAX_GRID_YZ}]")
+        if value_dim not in (512, 1024):
+            raise ValueError("value_dim must be 512 or 1024")
+        self.num_splits = num_splits
+        self.value_dim = value_dim
+        self.partial_fp32 = partial_fp32
 
     def _get_shared_storage_cls(self):
         """Return the per-CTA split-weight storage.

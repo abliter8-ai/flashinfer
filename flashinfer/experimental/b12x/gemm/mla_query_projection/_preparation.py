@@ -51,15 +51,16 @@ def compile_mxfp8(query_payload, device_ordinal):
     from b12x.gemm._shared import mxfp8_bmm as kernels
 
     query = ProjectionQuery(**query_payload)
-    return kernels._compile_mla_query_projection(
-        b_major=kernels._coerce_b_major(query.b_major),
-        groups=query.heads,
-        m=query.max_rows,
-        n=512,
-        k=192,
-        output_fp8=query.output_dtype == "float8_e4m3fn",
-        device=torch.device("cuda", device_ordinal),
-    )
+    with torch.cuda.device(device_ordinal):
+        return kernels._compile_mla_query_projection(
+            b_major=kernels._coerce_b_major(query.b_major),
+            groups=query.heads,
+            m=query.max_rows,
+            n=512,
+            k=192,
+            output_fp8=query.output_dtype == "float8_e4m3fn",
+            device=torch.device("cuda", device_ordinal),
+        )
 
 
 @dataclass(frozen=True)
@@ -69,26 +70,41 @@ class _ProjectionExecutionState:
     launch: object
 
     def run(self, q_nope, weight, q_pe, out, *, q_scale=None, stream=None):
-        if q_nope.device != self.device or int(q_nope.shape[1]) != self.query.max_rows:
+        if q_nope.ndim != 3 or int(q_nope.shape[2]) != 192:
             raise ValueError(
-                "MLA query plan differs from its prepared device or exact M"
+                f"q_nope must have shape [H,M,192], got {tuple(q_nope.shape)}"
             )
+        if (
+            q_nope.device != self.device
+            or int(q_nope.shape[0]) != self.query.heads
+            or int(q_nope.shape[1]) != self.query.max_rows
+        ):
+            raise ValueError(
+                "MLA query plan differs from its prepared device, heads, or exact M"
+            )
+        expected_out_dtype = getattr(torch, self.query.output_dtype)
+        if out.dtype != expected_out_dtype:
+            raise ValueError("MLA query plan differs from its prepared output dtype")
+        effective_q_scale = (
+            q_scale if self.query.output_dtype == "float8_e4m3fn" else None
+        )
         if self.query.weight_format == "mxfp8":
             from b12x.gemm._shared import mxfp8_bmm as kernels
 
             if not isinstance(weight, tuple):
                 raise ValueError("prepared MXFP8 MLA plan requires native MXFP8 weight")
-            return kernels._run_mla_query_prepared(
-                q_nope,
-                *kernels._rhs_tensors(weight),
-                q_pe,
-                q_scale,
-                out,
-                b_major=self.query.b_major,
-                sf_axis=self.query.sf_axis,
-                launch=self.launch,
-                stream=stream,
-            )
+            with torch.cuda.device(self.device):
+                return kernels._run_mla_query_prepared(
+                    q_nope,
+                    *kernels._rhs_tensors(weight),
+                    q_pe,
+                    effective_q_scale,
+                    out,
+                    b_major=self.query.b_major,
+                    sf_axis=self.query.sf_axis,
+                    launch=self.launch,
+                    stream=stream,
+                )
         if not isinstance(weight, torch.Tensor):
             raise ValueError("prepared BF16 MLA plan requires BF16 weight")
         from . import _bf16
@@ -97,11 +113,13 @@ class _ProjectionExecutionState:
             q_nope,
             weight,
             q_pe,
-            q_scale,
+            effective_q_scale,
             out,
             launcher=self.launch,
             block_m=16 if self.query.max_rows <= 16 else 32,
             output_fp8=self.query.output_dtype == "float8_e4m3fn",
+            expected_heads=self.query.heads,
+            expected_m=self.query.max_rows,
             stream=stream,
         )
 
@@ -127,14 +145,15 @@ def plan(query: ProjectionQuery, *, invocation=FrozenMapping(), override=None) -
         )
 
     def materialize(selection, device):
+        del selection
+        if device.ordinal is None:
+            raise RuntimeError("MLA query projection requires a CUDA device")
+        target = torch.device("cuda", device.ordinal)
         compiler = compile_bf16 if query.weight_format == "bf16" else compile_mxfp8
-        compiled = compiler(TUNING.encode_query(query), device.ordinal)
-        load_programs(compiled)
-        return _ProjectionExecutionState(
-            query,
-            torch.device("cuda", device.ordinal),
-            compiled,
-        )
+        with torch.cuda.device(target):
+            compiled = compiler(TUNING.encode_query(query), device.ordinal)
+            load_programs(compiled)
+        return _ProjectionExecutionState(query, target, compiled)
 
     return Plan(
         contract=TUNING,

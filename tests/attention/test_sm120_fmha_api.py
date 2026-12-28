@@ -314,3 +314,97 @@ def test_valid_head_dim_has_distinct_and_canonical_jit_names(monkeypatch):
         assert cache_info.hits == 1
     finally:
         compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+
+
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1)])
+def test_ragged_compiler_accepts_sm120_and_sm121(monkeypatch, capability):
+    pytest.importorskip("cutlass.experimental")
+    from flashinfer.cute_dsl.attention.fmha.sm120.compile import (
+        compile_sm120_fmha_fp8_ragged_kernel,
+    )
+    from flashinfer.jit import cute_dsl_core
+
+    observed = []
+
+    def fake_build(module_name, kernel_name, compile_fn, **kwargs):
+        observed.append((module_name, kernel_name))
+        return kernel_name
+
+    compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: capability
+    )
+    monkeypatch.setattr(cute_dsl_core, "build_and_load_cute_dsl_kernel", fake_build)
+    try:
+        result = compile_sm120_fmha_fp8_ragged_kernel(
+            in_dtype=torch.float8_e4m3fn,
+            out_dtype=torch.bfloat16,
+            num_qo_heads=16,
+            num_kv_heads=16,
+            head_dim=64,
+            is_causal=False,
+            kv_tile=64,
+            q_tile=64,
+            device=torch.device("cuda"),
+        )
+        assert result.startswith("ragged_float8_e4m3fn_bfloat16_hq16_hkv16_d64_")
+        assert len(observed) == 1
+    finally:
+        compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 3), (12, 2)])
+def test_ragged_compiler_rejects_unsupported_capabilities(monkeypatch, capability):
+    pytest.importorskip("cutlass.experimental")
+    from flashinfer.cute_dsl.attention.fmha.sm120.compile import (
+        compile_sm120_fmha_fp8_ragged_kernel,
+    )
+    from flashinfer.jit import cute_dsl_core
+
+    called = []
+    compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: capability
+    )
+    monkeypatch.setattr(
+        cute_dsl_core,
+        "build_and_load_cute_dsl_kernel",
+        lambda *args, **kwargs: called.append(args),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="SM120 or SM121"):
+            compile_sm120_fmha_fp8_ragged_kernel(
+                in_dtype=torch.float8_e4m3fn,
+                out_dtype=torch.bfloat16,
+                num_qo_heads=16,
+                num_kv_heads=16,
+                head_dim=64,
+                is_causal=False,
+                kv_tile=64,
+                q_tile=64,
+                device=torch.device("cuda"),
+            )
+        assert called == []
+    finally:
+        compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+
+
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1)])
+def test_check_sm120_accepts_sm120_and_sm121(monkeypatch, capability):
+    from flashinfer.attention.cute_dsl.sm120_fmha import _check_sm120
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: capability
+    )
+    _check_sm120(torch.device("cuda"))
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 3), (12, 2)])
+def test_check_sm120_rejects_unsupported_capabilities(monkeypatch, capability):
+    from flashinfer.attention.cute_dsl.sm120_fmha import _check_sm120
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: capability
+    )
+    with pytest.raises(RuntimeError, match="SM120 or SM121"):
+        _check_sm120(torch.device("cuda"))

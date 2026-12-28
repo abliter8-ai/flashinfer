@@ -9,7 +9,7 @@ Covers cooperative and non-cooperative spin-barrier launchers across b12x:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -37,12 +37,11 @@ def _mock_active_sms(
         "_normalize_cuda_device",
         lambda _dev=None: (torch.device("cuda", 0), 0),
     )
+    # Modules imported during the test must not retain a mocked get_active_sm_count.
     monkeypatch.setattr(
         device_utils,
-        "get_active_sm_count",
-        lambda _dev=None, stream=None, available_sms=None: (
-            int(available_sms) if available_sms is not None else state["sms"]
-        ),
+        "_active_green_ctx_sm_count",
+        lambda _ordinal, *, stream=None: state["sms"],
     )
     return state
 
@@ -1494,6 +1493,274 @@ def test_dense_gemm_preparation_respects_limit_active_sm_count(
             assert capped.sm_count == 46
 
 
+def test_get_max_active_clusters_clamps_under_sm_limit_and_green_ctx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_max_active_clusters clamps dynamically under limit_active_sm_count and Green Contexts."""
+    from b12x._lib.dense_gemm.config import _max_active_clusters_for
+    from b12x._lib.utils.device import get_max_active_clusters, limit_active_sm_count
+
+    probe_calls: list[int] = []
+
+    class _FakeHwInfo:
+        def get_max_active_clusters(self, cluster_size: int) -> int:
+            probe_calls.append(cluster_size)
+            return {2: 94, 4: 47}[cluster_size]
+
+    fake_hw = _FakeHwInfo()
+    green_sms: list[int | None] = [None]
+    monkeypatch.setattr(device_utils, "_offline_compile_active", lambda: False)
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *_a, **_kw: green_sms[0]
+    )
+    monkeypatch.setattr(device_utils, "get_num_sm", lambda _dev: 188)
+    monkeypatch.setattr(device_utils, "get_hardware_info", lambda: fake_hw)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    # Uncapped 188-SM device: cluster_size=1 avoids HardwareInfo, cluster_size=4 returns 47.
+    assert get_max_active_clusters(1) == 188
+    assert get_max_active_clusters(4) == 47
+    assert probe_calls == [4]
+
+    # Capping to 170 SMs (e.g. RTX 5090 target on a 188-SM host) clamps cluster_size=4
+    # to 170 // 4 = 42 clusters (168 <= 170 SMs) rather than returning stale cached 47 (188 SMs).
+    with limit_active_sm_count(170, device=0):
+        assert get_max_active_clusters(1) == 170
+        assert get_max_active_clusters(2) == 85
+        assert get_max_active_clusters(4) == 42
+        # Tighter nested cap composes monotonically (164 // 4 = 41 clusters = 164 SMs).
+        with limit_active_sm_count(164, device=0):
+            assert get_max_active_clusters(1) == 164
+            assert get_max_active_clusters(4) == 41
+        assert get_max_active_clusters(4) == 42
+
+    # Exiting the scope cleanly restores unpartitioned hardware limits with cached hw probes.
+    assert get_max_active_clusters(1) == 188
+    assert get_max_active_clusters(4) == 47
+    assert probe_calls == [4, 2]
+
+    # A cap above physical SM count never exceeds hardware capability.
+    with limit_active_sm_count(200, device=0):
+        assert get_max_active_clusters(1) == 188
+        assert get_max_active_clusters(4) == 47
+
+    # A cap smaller than cluster_size truthfully reports 0 active clusters.
+    with limit_active_sm_count(2, device=0):
+        assert get_max_active_clusters(1) == 2
+        assert get_max_active_clusters(4) == 0
+
+    # Active Green Context partition clamps even without limit_active_sm_count,
+    # and composes via min with a tighter limit_active_sm_count.
+    green_sms[0] = 180
+    assert get_max_active_clusters(1) == 180
+    assert get_max_active_clusters(4) == 45
+    with limit_active_sm_count(164, device=0):
+        assert get_max_active_clusters(1) == 164
+        assert get_max_active_clusters(4) == 41
+    green_sms[0] = None
+
+    # _max_active_clusters_for must divide explicit sm_count by cluster_size (not compare clusters to SMs).
+    assert _max_active_clusters_for((1, 1), 170) == 170
+    assert _max_active_clusters_for((2, 2), 170) == 42
+    assert _max_active_clusters_for((2, 2), 164) == 41
+    assert _max_active_clusters_for((2, 2), 200) == 47
+
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="positive integer"):
+            get_max_active_clusters(bad)
+
+
+@pytest.mark.parametrize("ordinal", [0, 1])
+def test_get_max_active_clusters_respects_offline_compile_ordinal_pin(
+    monkeypatch: pytest.MonkeyPatch, ordinal: int
+) -> None:
+    """Offline CompilePool workers resolve pinned SM caps for get_max_active_clusters."""
+    import b12x._lib.compiler as compiler_mod
+    from b12x._lib.utils.device import get_max_active_clusters, limit_active_sm_count
+
+    class _FakeHwInfo:
+        def get_max_active_clusters(self, cluster_size: int) -> int:
+            return 47 if cluster_size == 4 else 188
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda, "current_device", lambda: pytest.fail("offline CUDA lookup")
+    )
+    monkeypatch.setattr(compiler_mod, "_OFFLINE_COMPILE_DEVICE_ORDINAL", ordinal)
+    monkeypatch.setattr(device_utils, "_num_sm_cache", {ordinal: 188, 1 - ordinal: 48})
+    monkeypatch.setattr(device_utils, "get_hardware_info", lambda: _FakeHwInfo())
+
+    assert get_max_active_clusters(1) == 188
+    with limit_active_sm_count(170, device=ordinal):
+        assert get_max_active_clusters(1) == 170
+        assert get_max_active_clusters(1, "cuda") == 170
+        assert get_max_active_clusters(1, 1 - ordinal) == 48
+        assert get_max_active_clusters(4) == 42
+
+
+def test_get_max_active_clusters_uses_target_device_and_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x._lib.utils.device import get_max_active_clusters, limit_active_sm_count
+
+    def green_sms(ordinal, *, stream=None):
+        return {(1, None): 64, (1, 17): 123}.get((ordinal, stream))
+
+    current = 0
+    sms = {0: 48, 1: 188}
+
+    @contextmanager
+    def device_scope(ordinal):
+        nonlocal current
+        previous, current = current, ordinal
+        try:
+            yield
+        finally:
+            current = previous
+
+    def hardware_info(device_id=0):
+        assert device_id == current
+        return SimpleNamespace(
+            device_id=device_id,
+            get_max_active_clusters=lambda size: sms[device_id] // size,
+        )
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "device", device_scope)
+    monkeypatch.setattr(device_utils, "_num_sm_cache", sms)
+    monkeypatch.setattr(device_utils, "_active_green_ctx_sm_count", green_sms)
+    monkeypatch.setattr(device_utils, "_hardware_info_cache", None)
+    monkeypatch.setattr(device_utils, "_MAX_ACTIVE_CLUSTERS_CACHE", (None, {}))
+    monkeypatch.setattr(device_utils.cutlass.utils, "HardwareInfo", hardware_info)
+
+    with limit_active_sm_count(40, device=0):
+        assert get_max_active_clusters(1) == 40
+        assert get_max_active_clusters(1, device=1) == 64
+        assert get_max_active_clusters(1, "cuda:1", stream=0) == 188
+        assert get_max_active_clusters(1, torch.device("cuda:1"), stream=17) == 123
+        assert get_max_active_clusters(4) == 10
+        assert get_max_active_clusters(4, device=1, stream=17) == 30
+        assert get_max_active_clusters(4, device=1, stream=0) == 47
+        with limit_active_sm_count(99, device=1):
+            assert get_max_active_clusters(1, device=1, stream=17) == 99
+            assert get_max_active_clusters(4, device=1, stream=17) == 24
+    assert get_max_active_clusters(4) == 12
+    with pytest.raises(ValueError, match="CUDA device"):
+        get_max_active_clusters(1, device="cpu")
+
+
+def test_moe_mac_uses_only_the_launch_partition_on_misses_and_hits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe.fused_moe import _impl
+
+    probes = []
+
+    def green_sms(ordinal, *, stream=None):
+        probes.append((ordinal, stream))
+        return 64 if ordinal == 0 and stream is None else None
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(device_utils, "_num_sm_cache", {0: 188, 1: 188})
+    monkeypatch.setattr(device_utils, "_active_green_ctx_sm_count", green_sms)
+    monkeypatch.setattr(_impl, "_MAC_CACHE", {})
+    monkeypatch.delenv("B12X_MICRO_MAX_ACTIVE_CLUSTERS", raising=False)
+    monkeypatch.setenv("B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS", "160")
+    other = torch.device("cuda:1")
+
+    with device_utils.limit_active_sm_count(40, device=0):
+        assert _impl._get_impl_mac("micro", device=other) == 188
+        assert _impl._get_impl_mac("micro") == 40
+    # Stream 0 is unpartitioned even though the current stream only has 64 SMs.
+    assert _impl._get_impl_mac("dynamic", stream=0) == 160
+    assert _impl._get_impl_mac("dynamic") == 64
+    assert probes == [(1, None), (0, None), (0, 0), (0, None)]
+
+    # Hits need one active-SM probe for the cache key, not a second cluster query.
+    probes.clear()
+    assert _impl._get_impl_mac("micro", device=other) == 188
+    assert _impl._get_impl_mac("dynamic", stream=0) == 160
+    assert _impl._get_impl_mac("dynamic") == 64
+    assert probes == [(1, None), (0, 0), (0, None)]
+
+
+def test_micro_moe_default_grid_uses_configured_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(device_utils, "_num_sm_cache", {0: 188, 1: 188})
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *a, **kw: None
+    )
+    kernel = MoEMicroKernelBackend(16, (64, 128), 1, single_token=True)
+    with device_utils.limit_active_sm_count(40, device=0):
+        kernel.configure(1, 5120, 1024, 8, 16, device=torch.device("cuda:1"))
+        assert kernel.grid_x == 188
+        kernel.configure(1, 5120, 1024, 8, 16, device=torch.device("cuda:0"))
+        assert kernel.grid_x == 40
+
+
+@pytest.mark.parametrize("limits", [(164, None), (None, 164)])
+def test_mxfp6_tma_cache_separates_compiled_grid_widths(
+    monkeypatch: pytest.MonkeyPatch, limits: tuple[int | None, int | None]
+) -> None:
+    from b12x._lib.compile_plan import DeferredCuTeKernel, ProgramKey, program_keys
+    from b12x._lib.dense_gemm import preparation as dense_prep
+    from b12x.quantization import mxfp6
+    from b12x.quantization.mxfp6._preparation import compile_mxfp6_dense
+
+    grids = []
+
+    def compile_kernel(kernel, x, gs, packed, scales, mac, stream, *, compile_spec):
+        grids.append(mac)
+        return DeferredCuTeKernel(ProgramKey("cute", compile_spec.hash_key), (mac,))
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(device_utils, "_num_sm_cache", {0: 188})
+    monkeypatch.setattr(
+        device_utils, "_active_green_ctx_sm_count", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(mxfp6, "_KERNEL_CACHE_FP6", {})
+    monkeypatch.setattr(mxfp6, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(mxfp6, "b12x_compile", compile_kernel)
+    monkeypatch.setattr(dense_prep, "_compile_dense_lowering", lambda *_args: {})
+
+    query = dict(
+        max_tokens=32,
+        in_features=256,
+        out_features=256,
+        weight_format="e3m2",
+        activation_format="e3m2",
+        weight_storage="expanded",
+        global_scale_kind="multiplier",
+        output_mode="functional",
+        per_row_global_scale=False,
+    )
+    launches = {}
+    for limit in limits:
+        with device_utils.limit_active_sm_count(limit, device=0):
+            prepared = compile_mxfp6_dense(query, {}, 0, limit or 188)
+            launches[limit] = prepared.quantize
+            direct = mxfp6.compile_bf16_to_fp6_tma(128, 256, emit="bytes")
+            assert direct is prepared.quantize
+
+    assert program_keys(launches[164]) != program_keys(launches[None])
+    assert mxfp6.compile_bf16_to_fp6_tma(128, 256, emit="bytes") is launches[None]
+    with device_utils.limit_active_sm_count(164, device=0):
+        assert mxfp6.compile_bf16_to_fp6_tma(128, 256, emit="bytes") is launches[164]
+    assert grids == [limit or 188 for limit in limits]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_sm120_limit_active_sm_count_prepares_kernels_for_green_ctx_partition() -> None:
     """Kernels prepared under limit_active_sm_count(compute_sms) fit a real Green Context partition."""
@@ -1555,6 +1822,7 @@ def test_sm120_limit_active_sm_count_prepares_kernels_for_green_ctx_partition() 
     b_ep = torch.zeros((1,), dtype=torch.int32, device=device)
 
     with torch.cuda.stream(compute_stream):
+        assert device_utils.get_max_active_clusters(1, device=device) == compute_sms
         with track_capture_min_compute_sms() as tracker:
             MoEMicroKernelBackend.launch(
                 compiled_micro,

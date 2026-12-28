@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -13,7 +13,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ._contracts import Caps, Binding, _bind
+from ._contracts import Binding, Caps, _bind, _validate_inputs
 from ._tuning import Bf16VocabProjectionConfig, Bf16VocabProjectionQuery, TUNING
 
 
@@ -62,9 +62,21 @@ class _PreparedVocabProjection:
     runner: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
     def bind(self, *, plan, source, weight) -> Binding:
-        return _bind(self.caps, plan=plan, source=source, weight=weight)
+        return _bind(
+            self.caps,
+            plan=plan,
+            source=source,
+            weight=weight,
+            triton_backend=self.config.backend == "triton",
+        )
 
     def run(self, source: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        _validate_inputs(
+            self.caps,
+            source=source,
+            weight=weight,
+            triton_backend=self.config.backend == "triton",
+        )
         return self.runner(source, weight)
 
 
@@ -96,7 +108,14 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None) -> Plan:
     def materialize(selection, device):
         config = selection.config
         if config.backend == "torch":
-            runner = torch.nn.functional.linear
+
+            def runner(source, weight):
+                with (
+                    torch.cuda.device(source.device)
+                    if source.is_cuda
+                    else nullcontext()
+                ):
+                    return torch.nn.functional.linear(source, weight)
         else:
             programs = compile_vocab_projection(
                 _compile_query_payload(query),
@@ -107,24 +126,21 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None) -> Plan:
             launcher = programs["projection"]
 
             def runner(source, weight):
-                rows = int(source.shape[0])
-                if rows < 1 or rows > query.max_tokens:
-                    raise ValueError(
-                        "vocabulary projection source rows differ from preparation"
+                rows = source.shape[0]
+                with torch.cuda.device(source.device):
+                    output = torch.empty(
+                        (rows, query.out_features),
+                        dtype=torch.bfloat16,
+                        device=source.device,
                     )
-                output = torch.empty(
-                    (rows, query.out_features),
-                    dtype=torch.bfloat16,
-                    device=source.device,
-                )
-                launcher[(query.out_features, rows, 1)](
-                    source,
-                    weight,
-                    output,
-                    query.in_features,
-                    config.block_k,
-                    query.out_features,
-                )
+                    launcher[(query.out_features, rows, 1)](
+                        source,
+                        weight,
+                        output,
+                        query.in_features,
+                        config.block_k,
+                        query.out_features,
+                    )
                 return output
 
         return _PreparedVocabProjection(caps, query, config, runner)

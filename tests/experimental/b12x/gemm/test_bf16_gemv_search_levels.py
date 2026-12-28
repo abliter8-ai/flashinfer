@@ -502,10 +502,17 @@ def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
     }
     assert any(cfg.backend == "torch" for _, cfg in TUNING.choices(q_prefill, gb10))
 
-    q_small_m = replace(q_prefill, max_rows=16)
+    q_small_m = replace(q_prefill, max_rows=8)
     assert not any(
         cfg.backend == "prefill" for _, cfg in TUNING.choices(q_small_m, gb10)
     )
+    q_med_m = replace(q_prefill, max_rows=16)
+    med_prefill = {
+        cfg.prefill_tile
+        for _, cfg in TUNING.choices(q_med_m, gb10)
+        if cfg.backend == "prefill"
+    }
+    assert med_prefill == {_PREFILL_TK128_TILES[0]}
 
     for bad_backend in ("simt", "tc", "mma", "torch"):
         with pytest.raises(ValueError, match="prefill_tile"):
@@ -1559,12 +1566,12 @@ def test_multi_device_default_membership_across_l2_and_n_blocks_guards(
 
     n_blocks = (n + 15) // 16
     from b12x.gemm.bf16_gemv._tuning import (
-        _sm121_medium_m_wide_tc_split2,
+        _sm121_medium_m_wide_tc_split2_searchable,
         _sm121_wide_lm_tc_split2,
     )
 
     sm121_dev = _device_compute_capability(device) == (12, 1)
-    sm121_wide_split2 = _sm121_medium_m_wide_tc_split2(
+    sm121_wide_split2 = _sm121_medium_m_wide_tc_split2_searchable(
         q, sm121_dev
     ) or _sm121_wide_lm_tc_split2(q, sm121_dev)
     if n_blocks >= 96:

@@ -1125,7 +1125,10 @@ def test_combine_norm_reuses_one_cute_binary_across_token_counts(
     monkeypatch.setattr(_cute, "_compile", traced_compile)
     monkeypatch.setattr(_cute, "compile_cute", traced_compile_cute)
     try:
-        for tokens in (1, 17):
+        # Both token counts stay within the <= 64-CTA grid regime (4 and 60 CTAs for
+        # 4 streams), so _default_combine_norm_warps picks one warp count per device
+        # (10 warps on SM121, 8 warps on SM120/SM103) while testing multi-token reuse.
+        for tokens in (1, 15):
             state = torch.randn(
                 (tokens, width), dtype=torch.bfloat16, device=device
             ).contiguous()

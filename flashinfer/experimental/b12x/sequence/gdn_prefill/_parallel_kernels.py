@@ -9,6 +9,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+import torch
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
@@ -586,6 +587,7 @@ class _CommitKernel:
         max_segments: int,
         null_state_index: int | None,
         reuse_outputs: bool,
+        checkpoint_export: bool,
     ) -> None:
         self.heads = heads
         self.max_seqs = max_seqs
@@ -593,6 +595,7 @@ class _CommitKernel:
         self.checkpoint_base = 2 + (4 if reuse_outputs else 3) * max_segments
         self.has_null = null_state_index is not None
         self.null = 0 if null_state_index is None else null_state_index
+        self.checkpoint_export = bool(checkpoint_export)
 
     @cute.jit
     def _is_null(self, slot: Int64):
@@ -649,8 +652,11 @@ class _CommitKernel:
             )
             target = Int64(final[seq.to(Int64) * final_stride])
             source = Int64(initial[seq])
-            cp = Int64(checkpoint[seq])
-            export = offsets[seq] > Int32(0)
+            cp = Int64(0)
+            export = cutlass.Boolean(False)
+            if cutlass.const_expr(self.checkpoint_export):
+                cp = Int64(checkpoint[seq])
+                export = offsets[seq] > Int32(0)
             pool_stride = Int64(self.heads * 128 * 128)
             head_base = head.to(Int64) * Int64(128 * 128)
             for step in cutlass.range_constexpr(4):
@@ -669,12 +675,13 @@ class _CommitKernel:
                             state[source * state_stride + head_base + element]
                         )
                     state[target * state_stride + head_base + element] = value
-                if export:
-                    if not self._is_null(cp):
-                        slot = Int64(self.checkpoint_base) + seq.to(Int64)
-                        state[cp * state_stride + head_base + element] = Float32(
-                            pool[slot * pool_stride + head_base + element]
-                        )
+                if cutlass.const_expr(self.checkpoint_export):
+                    if export:
+                        if not self._is_null(cp):
+                            slot = Int64(self.checkpoint_base) + seq.to(Int64)
+                            state[cp * state_stride + head_base + element] = Float32(
+                                pool[slot * pool_stride + head_base + element]
+                            )
 
 
 @dataclass(frozen=True)
@@ -741,6 +748,7 @@ def compile_auxiliary(binding) -> Auxiliary:
         caps.null_state_index,
         binding.initial_state_indices.dtype,
         parallel._state.reuse_outputs,
+        caps.checkpoint_export,
     )
     key = (binding.output.device.index, *compile_key)
     if key in _CACHE:
@@ -766,6 +774,7 @@ def compile_auxiliary(binding) -> Auxiliary:
             **geometry,
             null_state_index=caps.null_state_index,
             reuse_outputs=parallel._state.reuse_outputs,
+            checkpoint_export=caps.checkpoint_export,
         ),
     )
     original, segments = _metadata(binding, fake=True)
@@ -790,58 +799,65 @@ def compile_auxiliary(binding) -> Auxiliary:
         ),
     )
     compiled = []
-    for name, kernel, args in zip(
-        ("partition", "pack_transfer", "boundaries", "commit"), kernels, arguments
-    ):
-        raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
-        compiled.append(
-            b12x_compile(
-                kernel,
-                *args,
-                current_cuda_stream(),
-                compile_spec=KernelCompileSpec.from_key(
-                    f"sequence.gdn_prefill.{name}",
-                    4 if name == "boundaries" else 3,
-                    compile_key,
-                ),
+    with torch.cuda.device(binding.output.device):
+        for name, kernel, args in zip(
+            ("partition", "pack_transfer", "boundaries", "commit"), kernels, arguments
+        ):
+            raise_if_kernel_resolution_frozen(
+                "cute.compile", target=kernel, cache_key=key
             )
-        )
+            compiled.append(
+                b12x_compile(
+                    kernel,
+                    *args,
+                    current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        f"sequence.gdn_prefill.{name}",
+                        4 if name in ("boundaries", "commit") else 3,
+                        compile_key,
+                    ),
+                )
+            )
 
     def args(active):
         metadata = _metadata(active)
         return (*metadata, _pointer(active.parallel.pool, Float32))
 
     def partition(active):
-        compiled[0](*args(active), current_cuda_stream())
+        with torch.cuda.device(active.output.device):
+            compiled[0](*args(active), current_cuda_stream())
 
     def pack_transfer(active):
-        compiled[1](
-            *args(active),
-            _pointer(active.parallel.packed_transfer, BFloat16),
-            _pointer(active.parallel.transfer_flags, Int32),
-            current_cuda_stream(),
-        )
+        with torch.cuda.device(active.output.device):
+            compiled[1](
+                *args(active),
+                _pointer(active.parallel.packed_transfer, BFloat16),
+                _pointer(active.parallel.transfer_flags, Int32),
+                current_cuda_stream(),
+            )
 
     def boundaries(active):
-        compiled[2](
-            *args(active),
-            _pointer(active.parallel.packed_transfer, BFloat16),
-            _pointer(active.parallel.transfer_flags, Int32),
-            _pointer(active.recurrent_state, Float32),
-            int(active.recurrent_state.stride(0)),
-            current_cuda_stream(),
-        )
+        with torch.cuda.device(active.output.device):
+            compiled[2](
+                *args(active),
+                _pointer(active.parallel.packed_transfer, BFloat16),
+                _pointer(active.parallel.transfer_flags, Int32),
+                _pointer(active.recurrent_state, Float32),
+                int(active.recurrent_state.stride(0)),
+                current_cuda_stream(),
+            )
 
     def commit(active):
-        compiled[3](
-            *args(active),
-            _pointer(active.recurrent_state, Float32),
-            _pointer(active.output, BFloat16),
-            int(active.recurrent_state.stride(0)),
-            int(active.final_state_indices.stride(0)),
-            int(active.output.stride(0)),
-            current_cuda_stream(),
-        )
+        with torch.cuda.device(active.output.device):
+            compiled[3](
+                *args(active),
+                _pointer(active.recurrent_state, Float32),
+                _pointer(active.output, BFloat16),
+                int(active.recurrent_state.stride(0)),
+                int(active.final_state_indices.stride(0)),
+                int(active.output.stride(0)),
+                current_cuda_stream(),
+            )
 
     result = Auxiliary(partition, pack_transfer, boundaries, commit)
     attach_programs(result, *compiled)

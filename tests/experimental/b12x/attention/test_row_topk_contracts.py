@@ -541,9 +541,9 @@ def test_fake_op_validates_plan_metadata_aliasing_autograd_and_lazy_views(monkey
 
         # Aliasing on FakeTensor (overlapping fails, disjoint same-storage succeeds)
         slab = torch.empty((2048,), dtype=torch.float32, device="cuda:0")
-        v_slice = slab[:1024].view(2, 512)
-        i_overlap = slab[512:1536].view(torch.int32).view(2, 512)
-        i_disjoint = slab[1024:2048].view(torch.int32).view(2, 512)
+        v_slice = slab.narrow(0, 0, 1024).view(2, 512)
+        i_overlap = slab.narrow(0, 512, 1024).view(torch.int32).view(2, 512)
+        i_disjoint = slab.narrow(0, 1024, 1024).view(torch.int32).view(2, 512)
         with pytest.raises(ValueError, match="overlap"):
             row_topk_api.topk(p, scores, lengths, gather, v_slice, i_overlap)
         row_topk_api.topk(p, scores, lengths, gather, v_slice, i_disjoint)
@@ -592,7 +592,7 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
 
     env = ShapeEnv()
     with FakeTensorMode(shape_env=env):
-        # Backed SymInt handle succeeds via guard_int
+        # Backed SymInt handle succeeds without forcing specialization
         backed_handle = env.create_symintnode(
             env.create_symbol(
                 p.handle, source=torch._dynamo.source.ConstantSource("plan_handle")
@@ -602,10 +602,24 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
         scores, lengths, gather, out_v, out_i = _fake_cuda_tensors(ordinal=0)
         row_topk_api._fake(backed_handle, scores, lengths, gather, out_v, out_i)
 
-        # Unbacked SymInt handle rejected cleanly
+        # Unbacked SymInt handle (e.g. ignition AOT unbacked_sources) traces
+        # cleanly while still enforcing plan-independent operand contracts
         unbacked_handle = env.create_unbacked_symint()
-        with pytest.raises(ValueError, match="concrete plan handle"):
-            row_topk_api._fake(unbacked_handle, scores, lengths, gather, out_v, out_i)
+        row_topk_api._fake(unbacked_handle, scores, lengths, gather, out_v, out_i)
+        with pytest.raises(ValueError, match="device"):
+            row_topk_api._fake(
+                unbacked_handle,
+                *_cpu_tensors(),
+            )
+        with pytest.raises(ValueError, match="supports K=512, 1024, or 2048"):
+            row_topk_api._fake(
+                unbacked_handle,
+                scores,
+                lengths,
+                gather,
+                torch.empty((2, 256), dtype=torch.float32, device="cuda:0"),
+                torch.empty((2, 256), dtype=torch.int32, device="cuda:0"),
+            )
 
         # Backed SymInt wrong shape raises ValueError
         s_bad = env.create_symintnode(
@@ -642,12 +656,12 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
         # 3) unresolved (u_off in [0, 1024], valid at endpoint u_off == 1024) records
         #    a deferred runtime check instead of rejecting valid endpoints at trace time
         slab = torch.empty((4096,), dtype=torch.float32, device="cuda:0")
-        i_fixed = slab[:1024].view(torch.int32).view(2, 512)
+        i_fixed = slab.narrow(0, 0, 1024).view(torch.int32).view(2, 512)
 
         u_provably_bad = env.create_unbacked_symint()
         torch._check(u_provably_bad >= 0)
         torch._check(u_provably_bad <= 1023)
-        v_bad = slab[u_provably_bad : u_provably_bad + 1024].view(2, 512)
+        v_bad = slab.narrow(0, u_provably_bad, 1024).view(2, 512)
         with pytest.raises(ValueError, match="overlap"):
             row_topk_api.topk(p, scores, lengths, gather, v_bad, i_fixed)
 
@@ -655,9 +669,9 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
         u_off_sym = u_off.node.expr
         torch._check(u_off >= 0)
         torch._check(u_off <= 1024)
-        v_sym = slab[u_off : u_off + 1024].view(2, 512)
+        v_sym = slab.narrow(0, u_off, 1024).view(2, 512)
         i_sym_disjoint = (
-            slab[u_off + 1024 : u_off + 2048].view(torch.int32).view(2, 512)
+            slab.narrow(0, u_off + 1024, 1024).view(torch.int32).view(2, 512)
         )
         before_disjoint_ids = {
             id(ra) for ras in env.deferred_runtime_asserts.values() for ra in ras

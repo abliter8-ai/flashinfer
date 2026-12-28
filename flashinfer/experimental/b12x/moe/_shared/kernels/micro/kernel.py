@@ -28,7 +28,6 @@ from b12x._lib.intrinsics.atomics import atomic_add_global_i32
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.utils.device import (
     current_cuda_stream,
-    effective_cooperative_sms,
     get_max_active_clusters,
     require_min_compute_sms,
 )
@@ -1145,10 +1144,7 @@ class MoEMicroKernelBackend:
         else:
             fc2_tasks = (m * cfg.k_dim) // (_K_PER_CTA * 4)
         if max_active_ctas is None:
-            max_active_ctas = min(
-                effective_cooperative_sms(device, reserve_sms=0),
-                get_max_active_clusters(1),
-            )
+            max_active_ctas = get_max_active_clusters(1, device=device)
         self.trellis_ksplit = 1
         self.trellis_scratch_u32 = 0
         if self.weight_layout_trellis256 and self.compile_time_phase != 2:

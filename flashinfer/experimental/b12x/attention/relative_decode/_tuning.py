@@ -11,14 +11,30 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
-from b12x.preparation._efficiency import capture_autotune_effort
+from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
 
 from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
 
 MAX_Q_PER_REQ = 16
 MAX_SPLITS = 32
+_MAX_INT32 = (1 << 31) - 1
+_MAX_GRID_YZ = 65535
+_MAX_MIN_TILES_PER_SPLIT = 1 << 20
 _SPLIT_SCRATCH_BUDGET_BYTES = 256 << 20
 _AUDIT_SPLIT_GRID = (2, 3, 4, 6, 8, 12, 16, 24, 32)
+_VALID_AUTOTUNE_EFFORTS = frozenset(e.value for e in AutotuneEffort)
+
+
+def _require_exact_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    return int(value)
+
+
+def _require_exact_bool(name: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -57,12 +73,27 @@ class RelativeDecodeConfig:
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "RelativeDecodeConfig":
+        if not isinstance(payload, (FrozenMapping, dict)):
+            raise TypeError(
+                f"relative_decode config payload must be a mapping, got {type(payload).__name__}"
+            )
         expected = {f.name for f in fields(cls)}
         if set(payload) != expected:
             raise ValueError(
                 f"relative_decode config fields must be {sorted(expected)}, got {sorted(payload)}"
             )
-        return cls(**dict(payload))
+        return cls(
+            split_kv=_require_exact_bool("split_kv", payload["split_kv"]),
+            max_splits=_require_exact_int("max_splits", payload["max_splits"]),
+            stage_rows=_require_exact_int("stage_rows", payload["stage_rows"]),
+            num_stages=_require_exact_int("num_stages", payload["num_stages"]),
+            num_consumer_warps=_require_exact_int(
+                "num_consumer_warps", payload["num_consumer_warps"]
+            ),
+            min_tiles_per_split=_require_exact_int(
+                "min_tiles_per_split", payload["min_tiles_per_split"]
+            ),
+        )
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -71,49 +102,74 @@ class RelativeDecodeConfig:
 def validate_query(query: RelativeDecodeQuery) -> None:
     if not isinstance(query, RelativeDecodeQuery):
         raise TypeError("relative_decode query must be RelativeDecodeQuery")
-    if query.head_dim != 128:
-        raise ValueError(f"head_dim must be 128, got {query.head_dim}")
-    if (
-        query.num_kv_heads <= 0
-        or query.num_q_heads <= 0
-        or query.num_q_heads % query.num_kv_heads
-    ):
+    num_q_heads = _require_exact_int("num_q_heads", query.num_q_heads)
+    num_kv_heads = _require_exact_int("num_kv_heads", query.num_kv_heads)
+    head_dim = _require_exact_int("head_dim", query.head_dim)
+    is_window = _require_exact_bool("is_window", query.is_window)
+    commit_ring = _require_exact_bool("commit_ring", query.commit_ring)
+    page_or_window = _require_exact_int("page_or_window", query.page_or_window)
+    window_left = _require_exact_int("window_left", query.window_left)
+    rel_extent = _require_exact_int("rel_extent", query.rel_extent)
+    max_batch = _require_exact_int("max_batch", query.max_batch)
+    max_q_per_req = _require_exact_int("max_q_per_req", query.max_q_per_req)
+    max_total_q = _require_exact_int("max_total_q", query.max_total_q)
+    sm_count = _require_exact_int("sm_count", query.sm_count)
+
+    effort = query.autotune_effort
+    effort_val = effort.value if isinstance(effort, AutotuneEffort) else effort
+    if not isinstance(effort_val, str) or effort_val not in _VALID_AUTOTUNE_EFFORTS:
+        raise ValueError(
+            f"autotune_effort must be one of {sorted(_VALID_AUTOTUNE_EFFORTS)}, "
+            f"got {effort!r}"
+        )
+
+    if head_dim != 128:
+        raise ValueError(f"head_dim must be 128, got {head_dim}")
+    if num_kv_heads <= 0 or num_q_heads <= 0 or num_q_heads % num_kv_heads:
         raise ValueError("num_q_heads must be a positive multiple of num_kv_heads")
-    if not 1 <= query.max_q_per_req <= MAX_Q_PER_REQ:
+    if num_kv_heads > _MAX_GRID_YZ or num_q_heads > _MAX_GRID_YZ:
+        raise ValueError(
+            f"num_q_heads ({num_q_heads}) and num_kv_heads ({num_kv_heads}) "
+            f"must be <= {_MAX_GRID_YZ}"
+        )
+    if not 1 <= max_q_per_req <= MAX_Q_PER_REQ:
         raise ValueError(f"max_q_per_req must be in [1, {MAX_Q_PER_REQ}]")
-    if (
-        query.max_batch <= 0
-        or query.max_total_q < query.max_batch
-        or query.sm_count <= 0
-    ):
+    if max_batch <= 0 or max_total_q < max_batch or sm_count <= 0:
         raise ValueError("max_batch, max_total_q and sm_count must be positive")
-    if query.page_or_window <= 0 or query.page_or_window % 16 != 0:
-        raise ValueError("page_or_window must be a positive multiple of 16")
-    if query.rel_extent <= 0:
-        raise ValueError("rel_extent must be positive")
-    if query.is_window:
-        if query.window_left < 0 or query.window_left >= query.page_or_window:
+    if max_batch > _MAX_INT32 - 1 or max_total_q > _MAX_INT32:
+        raise ValueError(
+            f"max_batch ({max_batch}) and max_total_q ({max_total_q}) must fit int32 ABI"
+        )
+    if page_or_window <= 0 or page_or_window % 16 != 0 or page_or_window > _MAX_INT32:
+        raise ValueError(
+            f"page_or_window must be a positive multiple of 16 and <= {_MAX_INT32}"
+        )
+    if rel_extent <= 0 or rel_extent > _MAX_INT32:
+        raise ValueError(f"rel_extent must be in [1, {_MAX_INT32}]")
+    if is_window:
+        if window_left < 0 or window_left >= page_or_window:
             raise ValueError(
                 "window_left must be in [0, page_or_window) for windowed layers"
             )
-        if (
-            query.commit_ring
-            and query.window_left + query.max_q_per_req > query.page_or_window
-        ):
+        if commit_ring and window_left + max_q_per_req > page_or_window:
             raise ValueError(
                 "windowed ring commit requires window_left + max_q_per_req <= page_or_window "
                 "so new KV writes cannot overwrite historical ring slots read concurrently by split-KV CTAs"
             )
-    elif query.window_left != -1:
+    elif window_left != -1:
         raise ValueError("window_left must be -1 for paged full-attention layers")
-    row_groups = (query.group_size * query.max_q_per_req + 15) // 16
+    group_size = num_q_heads // num_kv_heads
+    row_groups = (group_size * max_q_per_req + 15) // 16
     if row_groups > 8:
         raise ValueError("query group * max_q_per_req exceeds CTA row capacity")
 
 
 def _default_config(query: RelativeDecodeQuery, device=None) -> RelativeDecodeConfig:
-    max_splits = default_max_splits(
-        query.max_batch, query.num_kv_heads, num_sms=query.sm_count, cap=MAX_SPLITS
+    max_splits = min(
+        default_max_splits(
+            query.max_batch, query.num_kv_heads, num_sms=query.sm_count, cap=MAX_SPLITS
+        ),
+        _split_kv_budget_cap(query),
     )
     split_kv = max_splits > 1
     row_groups = max(1, (query.group_size * query.max_q_per_req + 15) // 16)
@@ -148,24 +204,38 @@ def _smem_bytes(num_stages: int, num_consumer_warps: int, stage_rows: int = 16) 
 
 
 def _validate_config(query: RelativeDecodeQuery, config: RelativeDecodeConfig) -> None:
-    if config.stage_rows != 16 or query.page_or_window % config.stage_rows != 0:
+    validate_query(query)
+    if not isinstance(config, RelativeDecodeConfig):
+        raise TypeError("relative_decode config must be RelativeDecodeConfig")
+    split_kv = _require_exact_bool("split_kv", config.split_kv)
+    max_splits = _require_exact_int("max_splits", config.max_splits)
+    stage_rows = _require_exact_int("stage_rows", config.stage_rows)
+    num_stages = _require_exact_int("num_stages", config.num_stages)
+    num_consumer_warps = _require_exact_int(
+        "num_consumer_warps", config.num_consumer_warps
+    )
+    min_tiles_per_split = _require_exact_int(
+        "min_tiles_per_split", config.min_tiles_per_split
+    )
+    if stage_rows != 16 or query.page_or_window % stage_rows != 0:
         raise ValueError("stage_rows must be 16 and divide page_or_window")
-    if config.num_stages < 1:
+    if num_stages < 1:
         raise ValueError("num_stages must be >= 1")
-    if config.min_tiles_per_split < 1:
-        raise ValueError("min_tiles_per_split must be >= 1")
-    if not 1 <= config.max_splits <= MAX_SPLITS:
+    if not 1 <= min_tiles_per_split <= _MAX_MIN_TILES_PER_SPLIT:
+        raise ValueError(
+            f"min_tiles_per_split must be in [1, {_MAX_MIN_TILES_PER_SPLIT}], "
+            f"got {min_tiles_per_split}"
+        )
+    if not 1 <= max_splits <= MAX_SPLITS:
         raise ValueError(f"max_splits must be in [1, {MAX_SPLITS}]")
-    if not config.split_kv and config.max_splits != 1:
+    if split_kv and max_splits < 2:
+        raise ValueError("split relative_decode requires max_splits >= 2")
+    if not split_kv and max_splits != 1:
         raise ValueError("non-split relative_decode requires max_splits == 1")
     row_groups = (query.group_size * query.max_q_per_req + 15) // 16
-    if config.num_consumer_warps < row_groups or config.num_consumer_warps > 8:
+    if num_consumer_warps < row_groups or num_consumer_warps > 8:
         raise ValueError("num_consumer_warps cannot cover query rows")
-    if (
-        _smem_bytes(config.num_stages, config.num_consumer_warps, config.stage_rows)
-        + 2048
-        > SMEM_LIMIT
-    ):
+    if _smem_bytes(num_stages, num_consumer_warps, stage_rows) + 2048 > SMEM_LIMIT:
         raise ValueError("config exceeds SM120 shared-memory limit")
 
 
@@ -176,14 +246,32 @@ def _legal_stage_choices() -> tuple[int, ...]:
     return tuple(range(2, max_stages + 1))
 
 
-def _split_kv_max_splits(query: RelativeDecodeQuery, base: RelativeDecodeConfig) -> int:
-    split_bytes = query.max_total_q * query.num_q_heads * (query.head_dim + 1) * 4
-    mem_cap = (
-        MAX_SPLITS
-        if split_bytes <= 0
-        else min(MAX_SPLITS, max(1, _SPLIT_SCRATCH_BUDGET_BYTES // split_bytes))
+def _round_up_256(nbytes: int) -> int:
+    return (nbytes + 255) // 256 * 256
+
+
+def _split_kv_budget_cap(query: RelativeDecodeQuery) -> int:
+    # Account for per-buffer 256-byte rounding across o_part and lse_part.
+    o_per_split = query.max_total_q * query.num_q_heads * query.head_dim * 4
+    lse_per_split = query.max_total_q * query.num_q_heads * 4
+    if o_per_split <= 0 and lse_per_split <= 0:
+        return MAX_SPLITS
+    mem_cap = min(
+        MAX_SPLITS,
+        max(1, _SPLIT_SCRATCH_BUDGET_BYTES // (o_per_split + lse_per_split)),
     )
-    return min(MAX_SPLITS, max(base.max_splits, mem_cap))
+    while (
+        mem_cap > 1
+        and _round_up_256(o_per_split * mem_cap)
+        + _round_up_256(lse_per_split * mem_cap)
+        > _SPLIT_SCRATCH_BUDGET_BYTES
+    ):
+        mem_cap -= 1
+    return mem_cap
+
+
+def _split_kv_max_splits(query: RelativeDecodeQuery, base: RelativeDecodeConfig) -> int:
+    return min(MAX_SPLITS, max(base.max_splits, _split_kv_budget_cap(query)))
 
 
 def _default_split_ladder(
@@ -333,7 +421,9 @@ TUNING = TuningContract(
     config_fields=frozenset(f.name for f in fields(RelativeDecodeConfig)),
     encode_query=asdict,
     encode_config=asdict,
-    decode_config=lambda payload: RelativeDecodeConfig(**dict(payload)),
+    decode_config=lambda payload: RelativeDecodeConfig.from_config(
+        FrozenMapping(payload)
+    ),
     validate_query=lambda query, _device=None: validate_query(query),
     validate_config=lambda query, config, _device=None: _validate_config(query, config),
     default_config=lambda query, device=None: _default_config(query, device),

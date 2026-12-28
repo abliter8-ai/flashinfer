@@ -129,6 +129,14 @@ class ShortConvQuery:
             raise ValueError(
                 "short convolution speculative capacity must be nonnegative"
             )
+        if (
+            self.mode == "decode"
+            and self.max_speculative_tokens > 0
+            and self.max_seqs >= 2**31 - 1
+        ):
+            raise ValueError(
+                "speculative decode max_seqs + 1 exceeds CUDA grid.x capacity"
+            )
         input_stride = (
             self.channels if self.input_row_stride is None else self.input_row_stride
         )

@@ -969,16 +969,24 @@ class B12XFusedIndexerScratchCaps:
 
 
 # --- dispatch gates -----------------------------------------------------------
+_SM12X_SMEM_LIMIT_BYTES = 101376
+
+
 def supports_fused_indexer(
     *,
     topk: int,
     num_rows: int,
     width: int,
+    num_heads: int | None = None,
 ) -> bool:
     """Whether the fused kernel is applicable (capability gate)."""
     if int(topk) not in _SUPPORTED_TOPK:
         return False
     if int(width) <= 0 or int(num_rows) <= 0:
+        return False
+    if int(topk) == 2048 and num_heads is not None and int(num_heads) > 32:
+        # 4 Q-head tiles (padded_q_heads=64) with topk=2048 allocates 106,496 B of
+        # shared memory, exceeding the 101,376 B SM120/SM121 per-CTA carveout.
         return False
     return True
 
@@ -1004,7 +1012,9 @@ def resolve_fused_indexer_path(
     streamed tiled route beyond. Prefill is selected before this decode-only
     resolver and remains packed-contiguous.
     """
-    if not supports_fused_indexer(topk=topk, num_rows=num_rows, width=width):
+    if not supports_fused_indexer(
+        topk=topk, num_rows=num_rows, width=width, num_heads=num_heads
+    ):
         return False
     if int(topk) == 512 and num_heads is not None and int(num_heads) in {32, 64}:
         if compute_capability not in {(12, 0), (12, 1)}:
@@ -3144,12 +3154,15 @@ class DSAFusedIndexerKernel:
             and self.mxfp4_compact_smem_v2
             and not (self.coop_merge_possible and self.mxfp4_merge_bits == 16)
         )
-        if (
-            self.selection_groups != 1
-            and self._get_shared_storage_cls().size_in_bytes() > 101376
-        ):
+        smem_bytes = self._get_shared_storage_cls().size_in_bytes()
+        if smem_bytes > _SM12X_SMEM_LIMIT_BYTES:
+            if self.selection_groups != 1:
+                raise ValueError(
+                    "private MXFP4 carries exceed the SM120 shared-memory limit"
+                )
             raise ValueError(
-                "private MXFP4 carries exceed the SM120 shared-memory limit"
+                f"DSAFusedIndexerKernel requires {smem_bytes} B shared memory, "
+                f"exceeding the {_SM12X_SMEM_LIMIT_BYTES} B SM120/SM121 per-CTA limit"
             )
 
     def merge_scratch_elements(self, num_groups: int) -> tuple[int, int]:

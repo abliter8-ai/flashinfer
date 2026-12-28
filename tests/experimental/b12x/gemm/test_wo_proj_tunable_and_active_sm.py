@@ -235,11 +235,12 @@ def test_wo_low_sm_sm120_admits_128x256_without_changing_default(dev, m):
 
 @pytest.mark.parametrize("m", [1024, 1536, 2048])
 def test_wo_sm121_compact_dense_search_admits_128x256_at_m1024_and_above(m):
-    """SM121 default search now admits (128, 256) starting at M=1024 (matching gemm.mm)."""
+    """SM121 default search admits (128, 256) starting at M=1024 and promotes defaults at M>=1536."""
     q = _wo_query(max_tokens=m, operation="prequantized", autotune_effort="default")
     default_cfg = WO_TUNING.default_config(q, GB10)
-    assert default_cfg.wo_a_mma_tiler_mn == (128, 128)
-    assert default_cfg.wo_b_mma_tiler_mn == (128, 128)
+    expected_tile = (128, 128) if m < 1536 else (128, 256)
+    assert default_cfg.wo_a_mma_tiler_mn == expected_tile
+    assert default_cfg.wo_b_mma_tiler_mn == expected_tile
     WO_TUNING.validate_config(q, default_cfg, GB10)
 
     off_set = {c for _, c in WO_TUNING.choices(replace(q, autotune_effort="off"), GB10)}
@@ -249,6 +250,10 @@ def test_wo_sm121_compact_dense_search_admits_128x256_at_m1024_and_above(m):
     }
     assert off_set == {default_cfg}
     assert default_cfg in def_set <= aud_set
+    assert any(
+        c.wo_a_mma_tiler_mn == (128, 128) and c.wo_b_mma_tiler_mn == (128, 128)
+        for c in def_set
+    )
     assert any(
         c.wo_a_mma_tiler_mn == (128, 256) and c.wo_b_mma_tiler_mn == (128, 256)
         for c in def_set
@@ -359,7 +364,7 @@ def test_block_fp8_linear_and_blockscaled_low_sm_tile_256_reach_and_default_inva
     assert (
         BLOCK_FP8_TUNING.candidate_contract_version
         == DENSE_TUNING.candidate_contract_version
-        == 55
+        == 57
     )
 
     for dev in (SM120_LOW, SM103_LOW):

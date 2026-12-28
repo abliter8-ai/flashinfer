@@ -318,7 +318,7 @@ def test_sm120_paged_unused_kv_graph(
             None,
             Int32(q_tile),
             False,
-            gate,
+            *((gate, None) if gate is not None else (None,)),
         )
 
     graph = _capture(run)
@@ -339,9 +339,6 @@ def test_sm120_paged_unused_kv_graph(
 def test_sm120_ragged_unused_kv_graph(
     head_dim, q_tile, kv_tile, is_causal, skip_softmax
 ):
-    if _capability != (12, 0):
-        pytest.skip("The public ragged FMHA compiler requires SM120")
-
     from flashinfer.attention.cute_dsl.sm120_fmha import sm120_fmha_fp8_ragged_prefill
 
     torch.manual_seed(0)

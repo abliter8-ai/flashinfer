@@ -132,10 +132,13 @@ def _decode_query(
 
 def test_contract_declares_compile_bound_knobs_and_schema() -> None:
     assert TUNING.component_id == "attention.sparse_mla"
-    assert TUNING.config_fields == frozenset({"num_splits", "dsv4_heads_per_block"})
+    assert TUNING.config_fields == frozenset(
+        {"num_splits", "dsv4_heads_per_block", "use_prefill_mg"}
+    )
     assert [knob.name for knob in TUNING.knobs] == [
         "num_splits",
         "dsv4_heads_per_block",
+        "use_prefill_mg",
     ]
     assert all(knob.binding is ParameterBinding.COMPILE for knob in TUNING.knobs)
     assert TUNING.parameters is not None
@@ -581,6 +584,9 @@ def test_from_config_roundtrip_and_rejects_legacy_backend() -> None:
         SparseMlaConfig(num_splits=4, dsv4_heads_per_block=16),
         SparseMlaConfig(num_splits=1, dsv4_heads_per_block=None),
         SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None),
+        SparseMlaConfig(
+            num_splits=None, dsv4_heads_per_block=None, use_prefill_mg=True
+        ),
     ):
         encoded = FrozenMapping(TUNING.encode_config(cfg))
         assert SparseMlaConfig.from_config(encoded) == cfg
@@ -593,15 +599,44 @@ def test_from_config_roundtrip_and_rejects_legacy_backend() -> None:
         SparseMlaConfig.from_config(FrozenMapping({"num_splits": 4}))
     with pytest.raises(ValueError):
         SparseMlaConfig.from_config(
-            FrozenMapping({"num_splits": 4, "dsv4_heads_per_block": 8, "extra": 1})
+            FrozenMapping(
+                {
+                    "num_splits": 4,
+                    "dsv4_heads_per_block": 8,
+                    "use_prefill_mg": False,
+                    "extra": 1,
+                }
+            )
         )
     with pytest.raises(TypeError):
         SparseMlaConfig.from_config(
-            FrozenMapping({"num_splits": True, "dsv4_heads_per_block": None})
+            FrozenMapping(
+                {
+                    "num_splits": True,
+                    "dsv4_heads_per_block": None,
+                    "use_prefill_mg": False,
+                }
+            )
         )
     with pytest.raises(TypeError):
         SparseMlaConfig.from_config(
-            FrozenMapping({"num_splits": 4, "dsv4_heads_per_block": "16"})
+            FrozenMapping(
+                {
+                    "num_splits": 4,
+                    "dsv4_heads_per_block": "16",
+                    "use_prefill_mg": False,
+                }
+            )
+        )
+    with pytest.raises(TypeError):
+        SparseMlaConfig.from_config(
+            FrozenMapping(
+                {
+                    "num_splits": None,
+                    "dsv4_heads_per_block": None,
+                    "use_prefill_mg": 1,
+                }
+            )
         )
 
 
@@ -742,7 +777,7 @@ def test_env_num_splits_and_dsv4_h16_overrides_take_effect_on_prepared_decode(
     assert extend_decl.query.forced_num_splits_env is None
     assert extend_decl.query.dsv4_h16_native_env is None
     assert TUNING.configure(extend_decl.query, device=SM121_48).default == (
-        SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None)
+        SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None, use_prefill_mg=True)
     )
 
 
@@ -852,8 +887,8 @@ def test_glm_h8_native_env_keying_and_compile_job_isolation(monkeypatch) -> None
     (job_off,) = decl_off._compile_jobs(cfg, detected)
     assert job_on != job_off
     assert pickle.dumps(job_on) != pickle.dumps(job_off)
-    assert job_on.args[-3:] == (4, None, True)
-    assert job_off.args[-3:] == (4, None, False)
+    assert job_on.args[-4:] == (4, None, True, False)
+    assert job_off.args[-4:] == (4, None, False, False)
 
     # prepare_unified_decode_launch respects explicit native_glm_h8_override
     # regardless of current environment variable state.
@@ -1113,8 +1148,8 @@ def test_compile_jobs_pdl_key_and_offline_pickle_safety(monkeypatch) -> None:
     (job_a,) = decl._compile_jobs(cfg_a, detected)
     (job_b,) = decl._compile_jobs(cfg_b, detected)
     assert job_a != job_b
-    assert job_a.args[-3:] == (2, 8, None)
-    assert job_b.args[-3:] == (4, 16, None)
+    assert job_a.args[-4:] == (2, 8, None, False)
+    assert job_b.args[-4:] == (4, 16, None, False)
     assert pickle.loads(pickle.dumps(job_a)) == job_a
     assert decl._memory_requirements(cfg_a, detected) == decl._memory_requirements(
         cfg_b, detected
@@ -1710,7 +1745,7 @@ def test_dual_bank_decode_tuning_contract_and_env_isolation(monkeypatch) -> None
     assert cfg_env == SparseMlaConfig(num_splits=3, dsv4_heads_per_block=None)
     assert [cfg for _, cfg in TUNING.choices(decl_env.query, SM120_188)] == [cfg_env]
     (job_env,) = decl_env._compile_jobs(cfg_env, detected)
-    assert job_env.args[-3:] == (3, None, None)
+    assert job_env.args[-4:] == (3, None, None, False)
 
     # Dual-bank GLM_NSA heads=8 captures B12X_MLA_SM120_GLM_H8_NATIVE in query and CompileJob.
     monkeypatch.delenv("B12X_MLA_SM120_NUM_SPLITS", raising=False)
@@ -1727,16 +1762,18 @@ def test_dual_bank_decode_tuning_contract_and_env_isolation(monkeypatch) -> None
     cfg_h8 = TUNING.configure(decl_h8_on.query, device=SM120_188).default
     (job_h8_on,) = decl_h8_on._compile_jobs(cfg_h8, detected)
     (job_h8_off,) = decl_h8_off._compile_jobs(cfg_h8, detected)
-    assert job_h8_on.args[-3:] == (cfg_h8.num_splits, None, True)
-    assert job_h8_off.args[-3:] == (cfg_h8.num_splits, None, False)
+    assert job_h8_on.args[-4:] == (cfg_h8.num_splits, None, True, False)
+    assert job_h8_off.args[-4:] == (cfg_h8.num_splits, None, False, False)
 
-    # Dual-bank extend remains a non-decode singleton while distinguishing max_extra_width.
+    # Dual-bank extend with heads=16 remains a non-decode singleton while distinguishing max_extra_width.
     extend_128 = sparse_mla.plan(replace(caps_128, mode="extend"))
     extend_256 = sparse_mla.plan(replace(caps_256, mode="extend"))
     assert TUNING.encode_query(extend_128.query) != TUNING.encode_query(
         extend_256.query
     )
-    singleton = SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None)
+    singleton = SparseMlaConfig(
+        num_splits=None, dsv4_heads_per_block=None, use_prefill_mg=True
+    )
     assert TUNING.configure(extend_128.query, device=SM120_188).default == singleton
     assert [cfg for _, cfg in TUNING.choices(extend_128.query, SM120_188)] == [
         singleton

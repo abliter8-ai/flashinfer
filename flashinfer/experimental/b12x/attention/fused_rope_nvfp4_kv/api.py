@@ -20,6 +20,7 @@ from ._impl import (
     FusedRopeNvfp4KvKey,
     SUPPORTED_HEAD_DIMS,
     SUPPORTED_PAGE_SIZES,
+    _check_autograd_contract,
     clear_caches,
     compile_fused_rope_nvfp4_kv_write,
     dequantize_nvfp4_paged_kv,
@@ -81,6 +82,39 @@ def run(
     mscale: float = 1.0,
 ) -> None:
     """Execute a prepared fused QK-Norm + RoPE + NVFP4 KV write through its custom op."""
+    if isinstance(eps, bool) or isinstance(mscale, bool):
+        raise TypeError("eps and mscale must be real numbers, not bool")
+    _check_autograd_contract(
+        {
+            "query": query,
+            "key": key,
+            "value": value,
+            "q_out": q_out,
+            "k_cache": k_cache,
+            "k_scales": k_scales,
+            "v_cache": v_cache,
+            "v_scales": v_scales,
+            "slot_mapping": slot_mapping,
+            "positions": positions,
+            "inv_freq": inv_freq,
+            "q_norm_weight": q_norm_weight,
+            "k_norm_weight": k_norm_weight,
+        }
+    )
+    eps_arg = (
+        eps
+        if isinstance(eps, torch.SymFloat)
+        else (torch.sym_float(eps) if isinstance(eps, torch.SymInt) else float(eps))
+    )
+    mscale_arg = (
+        mscale
+        if isinstance(mscale, torch.SymFloat)
+        else (
+            torch.sym_float(mscale)
+            if isinstance(mscale, torch.SymInt)
+            else float(mscale)
+        )
+    )
     fused_rope_nvfp4_kv_write_op(
         plan.handle,
         query,
@@ -96,8 +130,8 @@ def run(
         inv_freq,
         q_norm_weight,
         k_norm_weight,
-        float(eps),
-        float(mscale),
+        eps_arg,
+        mscale_arg,
     )
 
 

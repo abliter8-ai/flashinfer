@@ -19,7 +19,7 @@ from b12x.attention._shared.mla.kernel import (
     _wave_balanced_num_splits,
     plan_unified_decode_splits,
 )
-from b12x.attention.compressed_sparse_mla._tuning import TUNING
+from b12x.attention.compressed_sparse_mla._tuning import TUNING, _split_config
 from b12x.preparation import PreparationSession, PreparedCall, detect_device
 
 from ..conftest import require_b12x
@@ -379,8 +379,20 @@ def test_compressed_sparse_mla_above_wave_ceiling_direct_output_parity_and_cudag
     )
     plan = compressed_sparse_mla.plan(caps, invocation=inv)
     default_cfg = TUNING.default_config(plan.query, identity)
-    if cache_format == "deepseek_v41" and default_cfg.v41_compute_mode != compute_mode:
-        override_cfg = replace(default_cfg, v41_compute_mode=compute_mode)
+    split = _split_config(plan.query, 256)
+    override_cfg = replace(
+        default_cfg,
+        single_pass=False,
+        max_chunks_per_row=split.num_chunks,
+        split_chunk_size=split.chunk_size,
+        v41_compute_mode=(
+            compute_mode
+            if cache_format == "deepseek_v41"
+            else default_cfg.v41_compute_mode
+        ),
+        swa32_pipe=False,
+    )
+    if override_cfg != default_cfg:
         plan = compressed_sparse_mla.plan(caps, invocation=inv, override=override_cfg)
 
     bind_args = dict(

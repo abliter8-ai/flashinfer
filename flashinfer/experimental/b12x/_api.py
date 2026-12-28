@@ -38,6 +38,7 @@ _OPS: tuple[str, ...] = (
     "attention.paged_decode",
     "attention.paged_kv_write",
     "attention.paged_nvfp4",
+    "attention.isocast",
     "attention.fused_rope_nvfp4_kv",
     "attention.dense_mla",
     "attention.sparse_mla",

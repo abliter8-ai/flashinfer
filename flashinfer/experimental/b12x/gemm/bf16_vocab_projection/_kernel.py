@@ -18,8 +18,8 @@ def _row_kernel(
     BLOCK_K: tl.constexpr,
     N: tl.constexpr,
 ):
-    vocab_row = tl.program_id(0)
-    token_row = tl.program_id(1)
+    vocab_row = tl.program_id(0).to(tl.int64)
+    token_row = tl.program_id(1).to(tl.int64)
     offsets = tl.arange(0, BLOCK_K)
     mask = offsets < K
     values = tl.load(source + token_row * K + offsets, mask=mask, other=0.0).to(
@@ -43,8 +43,8 @@ def _row_loop_kernel(
     BLOCK_K: tl.constexpr,
     N: tl.constexpr,
 ):
-    vocab_row = tl.program_id(0)
-    token_row = tl.program_id(1)
+    vocab_row = tl.program_id(0).to(tl.int64)
+    token_row = tl.program_id(1).to(tl.int64)
     offsets = tl.arange(0, BLOCK_K)
     accumulator = tl.zeros((), tl.float32)
     for start in range(0, K, BLOCK_K):

@@ -44,11 +44,22 @@ class Caps:
         if device.type != "cuda":
             raise ValueError(f"KDA prefill requires a CUDA device, got {device}")
         object.__setattr__(self, "device", device)
+        for name in (
+            "max_tokens",
+            "max_seqs",
+            "max_state_slots",
+            "heads",
+            "head_dim",
+            "chunk_tokens",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer")
         for name in ("max_tokens", "max_seqs", "max_state_slots", "heads"):
             object.__setattr__(self, name, positive(name, getattr(self, name)))
         if self.max_seqs > 4096:
             raise ValueError("max_seqs must be at most 4096")
-        if int(self.head_dim) != KDA_HEAD_DIM:
+        if self.head_dim != KDA_HEAD_DIM:
             raise ValueError(f"head_dim must be {KDA_HEAD_DIM}, got {self.head_dim}")
         object.__setattr__(self, "head_dim", KDA_HEAD_DIM)
         if self.model_dtype != torch.bfloat16:
@@ -57,13 +68,16 @@ class Caps:
             raise ValueError("state_dtype must be torch.float32")
         if self.chunk_tokens != CHUNK_TOKENS:
             raise ValueError(f"chunk_tokens must be {CHUNK_TOKENS}")
-        object.__setattr__(self, "qk_l2norm", bool(self.qk_l2norm))
-        object.__setattr__(self, "checkpoint_export", bool(self.checkpoint_export))
+        for name in ("qk_l2norm", "checkpoint_export"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a bool")
         if self.null_state_index is not None:
-            null = int(self.null_state_index)
+            null = self.null_state_index
+            if isinstance(null, bool) or not isinstance(null, int):
+                raise TypeError("null_state_index must be an integer or None")
             if null < 0 or null >= self.max_state_slots:
                 raise ValueError("null_state_index must be a valid slot index")
-            object.__setattr__(self, "null_state_index", null)
+            object.__setattr__(self, "null_state_index", int(null))
 
     @property
     def key_heads(self) -> int:
@@ -204,19 +218,56 @@ def _bind(
     )
 
 
-def _check_run_scalars(
-    lower_bound: float, scale: float | None, eps: float
-) -> tuple[float, float, float]:
+def _reject_bool_scalars(lower_bound: object, scale: object, eps: object) -> None:
+    for name, value in (
+        ("lower_bound", lower_bound),
+        ("scale", scale),
+        ("eps", eps),
+    ):
+        if isinstance(value, bool):
+            raise TypeError(f"{name} must not be a bool")
+
+
+def _check_live_bounds(max_live_tokens: object, max_live_seqs: object) -> None:
+    for name, value in (
+        ("max_live_tokens", max_live_tokens),
+        ("max_live_seqs", max_live_seqs),
+    ):
+        if value is not None and not isinstance(value, torch.SymInt):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer or None")
+
+
+def _check_lower_bound(lower_bound: float) -> float:
     lower_bound_value = float(lower_bound)
     if not math.isfinite(lower_bound_value) or not -5.0 <= lower_bound_value < 0.0:
         raise ValueError(f"lower_bound must be in [-5, 0), got {lower_bound_value}")
+    return lower_bound_value
+
+
+def _check_scale(scale: float | None) -> float:
     scale_value = KDA_HEAD_DIM**-0.5 if scale is None else float(scale)
     if not math.isfinite(scale_value) or scale_value <= 0.0:
         raise ValueError(f"scale must be finite and positive, got {scale_value}")
+    return scale_value
+
+
+def _check_eps(eps: float) -> float:
     eps_value = float(eps)
     if not math.isfinite(eps_value) or eps_value <= 0.0:
         raise ValueError(f"eps must be finite and positive, got {eps_value}")
-    return lower_bound_value, scale_value, eps_value
+    return eps_value
+
+
+def _check_run_scalars(
+    lower_bound: float, scale: float | None, eps: float
+) -> tuple[float, float, float]:
+    _reject_bool_scalars(lower_bound, scale, eps)
+    return (
+        _check_lower_bound(lower_bound),
+        _check_scale(scale),
+        _check_eps(eps),
+    )
 
 
 def run(

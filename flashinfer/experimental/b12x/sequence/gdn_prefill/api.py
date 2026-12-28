@@ -19,10 +19,12 @@ def is_supported(device=None) -> bool:
 
 def clear_caches() -> None:
     """Clear kernel and pipeline caches for both intermediate precisions."""
+    from ._parallel_kernels import _CACHE as _PARALLEL_CACHE
     from ._recurrent import _PROGRAMS
 
     _clear_chunk_caches()
     _PROGRAMS.clear()
+    _PARALLEL_CACHE.clear()
 
 
 __all__ = [

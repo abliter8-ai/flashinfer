@@ -212,7 +212,7 @@ def _graph_time_us(
             profiler.key_averages().table(sort_by="self_cuda_time_total", row_limit=40)
         )
 
-    return _event_time_us(fn, warmup=0, iters=iters, l2_flush=l2_flush)
+    return _event_time_us(graph.replay, warmup=0, iters=iters, l2_flush=l2_flush)
 
 
 def main() -> None:

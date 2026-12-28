@@ -75,6 +75,9 @@ _SM121_SMALL_STATE_BYTES_MAX = 1 << 20
 _SM121_SMALL_WINDOW_BYTES_BUDGET = 3 << 20
 _SM121_L2_STATE_BYTES_MAX = 4 << 20
 _SM121_LARGE_WINDOW_BYTES_BUDGET = 112 << 20
+_SM121_MIN_TOKENS_PER_SEQ_MULTI_WAVE = 128
+_SM121_MIN_TOKENS_PER_SEQ_UNDERFILL = 1024
+_SM121_MIN_OVERLAP_WINDOWS = 8
 
 
 def _device_sm_count(device) -> int | None:
@@ -125,38 +128,99 @@ def _window_bytes_budget(query: KdaPrefillQuery, device) -> int:
     return WINDOW_BYTES_BUDGET
 
 
-def _default_stages(query: KdaPrefillQuery, device) -> int:
+def _sm121_prefill_geometry(
+    query: KdaPrefillQuery,
+    device,
+    *,
+    window_tiles: int,
+    window_bytes_budget: int,
+) -> tuple[int, int]:
+    """Return ``(v_split, stages)`` for SM121 KDA prefill."""
     sm_count = _device_sm_count(device)
+    if sm_count is None:
+        return 64, 3
+
+    seq_heads = query.max_seqs * query.heads
+    state_bytes = seq_heads * query.head_dim * query.head_dim * 4
+    if state_bytes > _SM121_L2_STATE_BYTES_MAX:
+        # Above 4 MiB recurrent state, SM121 uses the 112 MiB window budget
+        # where prepared tiles spill L2; stages=3 hides LPDDR5X latency.
+        return 64, 3
+
+    v64_ctas = 2 * seq_heads
+    v32_ctas = 4 * seq_heads
+
+    # KDA keeps a dedicated value staging buffer (reuse_value_buffer=False).
+    # Against SM121's 99 KiB per-SM shared-memory budget:
+    # - v_split=64, stages=3 (~50.6 KiB) fits 1 CTA/SM,
+    # - v_split=64, stages=2 (~34.5 KiB) fits 2 CTAs/SM,
+    # - v_split=32, stages=2 (~31.4 KiB) fits 3 CTAs/SM.
     if (
-        getattr(device, "compute_capability", None) == (12, 1)
-        and sm_count is not None
-        and query.max_seqs == 1
-        and query.heads >= sm_count
+        v64_ctas > sm_count
+        and v32_ctas <= 3 * sm_count
+        and query.max_tokens >= _SM121_MIN_TOKENS_PER_SEQ_MULTI_WAVE * query.max_seqs
     ):
-        # KDA keeps a dedicated value staging buffer (reuse_value_buffer=False),
-        # so stages=3 uses ~50.5 KiB SMEM (1 CTA/SM) while stages=2 uses ~34.3 KiB
-        # (2 CTAs/SM). Once 2*heads >= 2*sm_count CTAs (>= 2 waves), 2-CTA
-        # residency eliminates wave-tail stalls.
-        return 2
-    return 3
+        # v_split=64 overflows one 1-CTA/SM wave and is load-imbalanced at
+        # 2 CTAs/SM (up to 128 V-rows/SM); v_split=32, stages=2 packs all
+        # 4*max_seqs*heads CTAs into one 3-CTA/SM wave (at most 96 V-rows/SM).
+        return 32, 2
+
+    if (
+        v32_ctas > 3 * sm_count
+        and query.max_tokens >= _SM121_MIN_TOKENS_PER_SEQ_MULTI_WAVE * query.max_seqs
+    ):
+        # v_split=32 exceeds one 3-CTA/SM wave; v_split=64, stages=2 doubles
+        # residency to 2 CTAs/SM while <= 9 MiB windows stay L2-resident.
+        return 64, 2
+
+    if (
+        v32_ctas <= sm_count
+        and query.max_tokens >= _SM121_MIN_TOKENS_PER_SEQ_UNDERFILL * query.max_seqs
+    ):
+        # v_split=64 leaves at least half the SMs idle; v_split=32 doubles SM
+        # utilization within one wave while preserving 3 pipeline stages.
+        return 32, 3
+
+    num_windows = -(-tiles_capacity(query.max_tokens, query.max_seqs) // window_tiles)
+    if (
+        window_bytes_budget == _SM121_SMALL_WINDOW_BYTES_BUDGET
+        and v64_ctas > sm_count // 2
+        and num_windows >= _SM121_MIN_OVERLAP_WINDOWS
+    ):
+        # In the 3 MiB multi-window regime when recurrence occupies more than
+        # half of the SMs, stages=2 leaves SMEM headroom for side-stream
+        # prepare CTAs to co-schedule alongside recurrence.
+        return 64, 2
+
+    return 64, 3
 
 
 def _default_config(query: KdaPrefillQuery, device) -> KdaPrefillConfig:
-    if getattr(device, "compute_capability", None) == (12, 0):
+    window_bytes_budget = _window_bytes_budget(query, device)
+    window_tiles = default_window_tiles(
+        query.heads,
+        query.max_tokens,
+        query.max_seqs,
+        window_bytes_budget=window_bytes_budget,
+    )
+    compute_capability = getattr(device, "compute_capability", None)
+    if compute_capability == (12, 0):
         v_split, stages = sm120_prefill_geometry(query, device, is_gdn=False)
+    elif compute_capability == (12, 1):
+        v_split, stages = _sm121_prefill_geometry(
+            query,
+            device,
+            window_tiles=window_tiles,
+            window_bytes_budget=window_bytes_budget,
+        )
     else:
-        v_split, stages = 64, _default_stages(query, device)
+        v_split, stages = 64, 3
     return KdaPrefillConfig(
         backend=BACKEND,
         v_split=v_split,
         k_split=1,
         stages=stages,
-        window_tiles=default_window_tiles(
-            query.heads,
-            query.max_tokens,
-            query.max_seqs,
-            window_bytes_budget=_window_bytes_budget(query, device),
-        ),
+        window_tiles=window_tiles,
     )
 
 
@@ -176,10 +240,18 @@ def _validate_query(query: KdaPrefillQuery, device) -> None:
         )
 
 
+def _validate_integer_fields(config: KdaPrefillConfig) -> None:
+    for name in ("v_split", "k_split", "stages", "window_tiles"):
+        value = getattr(config, name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an integer")
+
+
 def _validate_config(query: KdaPrefillQuery, config: KdaPrefillConfig, device) -> None:
     del query, device
     if config.backend != BACKEND:
         raise ValueError(f"unsupported sequence.kda_prefill backend {config.backend!r}")
+    _validate_integer_fields(config)
     if config.v_split not in V_SPLIT_CHOICES:
         raise ValueError(
             f"unsupported sequence.kda_prefill v_split {config.v_split!r}; expected one of {V_SPLIT_CHOICES}"
@@ -196,7 +268,7 @@ def _validate_config(query: KdaPrefillQuery, config: KdaPrefillConfig, device) -
         raise ValueError(
             "sequence.kda_prefill v_split x k_split exceeds the thread limit"
         )
-    if isinstance(config.window_tiles, bool) or int(config.window_tiles) < 1:
+    if config.window_tiles < 1:
         raise ValueError("sequence.kda_prefill window_tiles must be a positive integer")
     validate_shared_memory(
         config.v_split,

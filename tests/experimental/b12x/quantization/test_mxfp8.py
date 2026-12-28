@@ -254,7 +254,7 @@ def test_mxfp8_rows_mtail_and_ktail_127_poison_and_parity(m: int, subgroup_width
     ).contiguous()
     source[0, :32] = 0
     ref_values, ref_scale_rows, ref_scale_mma = _reference_mxfp8_rows_and_mma(
-        source, zero_scale_byte=0 if subgroup_width == 0 else 127
+        source, zero_scale_byte=127
     )
 
     # Direct launch covering all subgroup_width specializations (0, 4, 8).

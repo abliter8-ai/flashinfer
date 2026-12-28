@@ -14,10 +14,9 @@
 
 """CUDA device capabilities and launch geometry."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import cuda.bindings.driver as cuda
 import cutlass
-import functools
 import os
 import sys
 import threading
@@ -29,6 +28,7 @@ _CAPTURE_MIN_COMPUTE_SMS_LOCAL = threading.local()
 _ACTIVE_SM_LIMIT_LOCK = threading.RLock()
 _ACTIVE_SM_LIMIT_STACKS: dict[int | None, list[int]] = {}
 _ACTIVE_SM_LIMIT_SNAPSHOT: dict[int | None, int] = {}
+_MAX_ACTIVE_CLUSTERS_CACHE: tuple[object | None, dict[int, int]] = (None, {})
 _TORCH_CURRENT_STREAM = torch.cuda.current_stream
 _TORCH_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
 
@@ -999,30 +999,80 @@ def zero_u32_async(
 
 
 def get_hardware_info() -> "cutlass.utils.HardwareInfo":
-    """Get cached HardwareInfo singleton.
-
-    HardwareInfo queries CUDA device capabilities, which can be expensive.
-    This function caches the singleton to avoid repeated queries.
-    """
+    """Reuse HardwareInfo while the current CUDA device is unchanged."""
     global _hardware_info_cache
-    if _hardware_info_cache is None:
-        _hardware_info_cache = cutlass.utils.HardwareInfo()
-    return _hardware_info_cache
+    ordinal = torch.cuda.current_device()
+    info = _hardware_info_cache
+    if info is None or info.device_id != ordinal:
+        info = cutlass.utils.HardwareInfo(device_id=ordinal)
+        _hardware_info_cache = info
+    return info
 
 
-@functools.cache
-def get_max_active_clusters(cluster_size: int) -> int:
-    """Get max active clusters for a given cluster size (cached).
+def _physical_max_active_clusters(cluster_size: int) -> int:
+    """Return the cached unpartitioned hardware max active clusters for ``cluster_size``."""
+    global _MAX_ACTIVE_CLUSTERS_CACHE
+    with _ACTIVE_SM_LIMIT_LOCK:
+        hw_info = get_hardware_info()
+        owner, cache = _MAX_ACTIVE_CLUSTERS_CACHE
+        if owner is not hw_info:
+            cache = {}
+            _MAX_ACTIVE_CLUSTERS_CACHE = (hw_info, cache)
+        clusters = cache.get(cluster_size)
+        if clusters is None:
+            clusters = int(hw_info.get_max_active_clusters(cluster_size))
+            cache[cluster_size] = clusters
+        return clusters
+
+
+@torch._dynamo.disable
+def get_max_active_clusters(
+    cluster_size: int,
+    device: torch.device | int | str | None = None,
+    *,
+    stream: object | None = None,
+) -> int:
+    """Get max active clusters for a given cluster size, respecting active SM caps.
 
     Args:
         cluster_size: Product of cluster_shape_mn dimensions.
+        device: Target CUDA device, defaulting to the current or offline device.
+        stream: Launch stream, defaulting to the target device's current stream.
 
     Returns:
-        Maximum number of active clusters supported by hardware.
+        Maximum number of active clusters bounded by hardware capability, any
+        active CUDA Green Context partition, and any :func:`limit_active_sm_count`
+        budget.
     """
+    if (
+        isinstance(cluster_size, bool)
+        or not isinstance(cluster_size, int)
+        or cluster_size <= 0
+    ):
+        raise ValueError(
+            f"cluster_size must be a positive integer, got {cluster_size!r}"
+        )
+    if device is None:
+        ordinal = _default_cuda_ordinal()
+        if ordinal is None:
+            _, ordinal = _normalize_cuda_device(None)
+    else:
+        dev, ordinal = _normalize_cuda_device(device)
+        if dev is None or dev.type != "cuda":
+            raise ValueError(f"expected a CUDA device, got {device!r}")
+        if ordinal is None:
+            ordinal = _default_cuda_ordinal()
     if cluster_size == 1:
-        # A one-CTA cluster is bounded exactly by the SM count. Avoid the
-        # CUTLASS occupancy probe, which requires a live CUDA context only to
-        # recover that same value.
-        return get_num_sm(torch.device("cuda"))
-    return get_hardware_info().get_max_active_clusters(cluster_size)
+        # A one-CTA cluster needs no CUTLASS occupancy probe or live CUDA context.
+        sm_device = (
+            torch.device("cuda", ordinal)
+            if ordinal is not None
+            else torch.device("cuda")
+        )
+        return clamp_sm_count(ordinal, get_num_sm(sm_device), stream=stream)
+    # CUTLASS probes occupancy in the current context. Cache only the raw result.
+    with torch.cuda.device(ordinal) if device is not None else nullcontext():
+        hw_clusters = _physical_max_active_clusters(cluster_size)
+    # Clamp in SM units before counting whole clusters that fit the partition.
+    hw_sms = hw_clusters * cluster_size
+    return clamp_sm_count(ordinal, hw_sms, stream=stream) // cluster_size

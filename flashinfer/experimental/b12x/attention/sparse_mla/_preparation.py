@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import math
 import os
@@ -48,12 +49,40 @@ from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
 _LN2 = math.log(2.0)
 
 
+def _layout_for_config(caps: Caps, config: SparseMlaConfig):
+    """Build the scratch plan matching one resolved SparseMlaConfig."""
+    if config.use_prefill_mg:
+        return plan_sparse_mla_scratch(caps, split=False)
+    if caps.mode != "decode":
+        if config.num_splits is None or config.num_splits <= 1:
+            return plan_sparse_mla_scratch(caps, split=False)
+        return plan_sparse_mla_scratch(caps, split=True, split_chunks=config.num_splits)
+    return plan_sparse_mla_scratch(caps)
+
+
 def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
-def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True, *_extra):
-    del caps, prefill_mg_enabled, _extra
+def _sparse_mla_pdl_key(
+    caps,
+    ordinal,
+    prefill_mg_enabled=True,
+    sm_count=None,
+    num_splits=None,
+    dsv4_heads_per_block=None,
+    native_glm_h8_override=None,
+    use_prefill_mg=None,
+):
+    del sm_count, num_splits, dsv4_heads_per_block, native_glm_h8_override
+    if use_prefill_mg is None:
+        is_prefill = (
+            caps is not None
+            and getattr(caps, "mode", "decode") != "decode"
+            and bool(prefill_mg_enabled)
+        )
+    else:
+        is_prefill = bool(use_prefill_mg)
     return (
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
@@ -62,6 +91,11 @@ def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True, *_extra):
             ordinal, env_var="B12X_MLA_DECODE_PDL", default=False
         ),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
+        )
+        if is_prefill
+        else False,
     )
 
 
@@ -74,6 +108,7 @@ def compile_sparse_mla(
     num_splits=None,
     dsv4_heads_per_block=None,
     native_glm_h8_override=None,
+    use_prefill_mg=None,
 ):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -81,7 +116,6 @@ def compile_sparse_mla(
     from ._scratch import (
         B12XSparseMLABinding,
         _materialize_sparse_mla_scratch,
-        _sparse_mla_scratch_layout,
     )
 
     if not isinstance(caps, Caps):
@@ -95,8 +129,21 @@ def compile_sparse_mla(
         }
         | {"device": device}
     )
-    layout = _sparse_mla_scratch_layout(caps)
-    with FakeTensorMode(), compile_only_launches():
+    resolved_use_prefill_mg = (
+        (bool(prefill_mg_enabled) if caps.mode != "decode" else False)
+        if use_prefill_mg is None
+        else bool(use_prefill_mg)
+    )
+    config = SparseMlaConfig(
+        num_splits=num_splits,
+        dsv4_heads_per_block=dsv4_heads_per_block,
+        use_prefill_mg=resolved_use_prefill_mg,
+    )
+    layout = _layout_for_config(caps, config).layout
+    device_ctx = (
+        torch.cuda.device(device) if torch.cuda.is_available() else nullcontext()
+    )
+    with device_ctx, FakeTensorMode(), compile_only_launches():
 
         def empty(shape, dtype):
             return torch.empty(shape, dtype=dtype, device=device)
@@ -170,10 +217,7 @@ def compile_sparse_mla(
             )(),
             compile_query,
             resolved_sms,
-            config=SparseMlaConfig(
-                num_splits=num_splits,
-                dsv4_heads_per_block=dsv4_heads_per_block,
-            ),
+            config=config,
         )
         state.prime(
             binding,
@@ -353,17 +397,17 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
     )
 
 
-def _run_dual_glm_prefill_mg(
+def _run_glm_prefill_mg(
     caps: Caps,
     query: SparseMlaQuery,
     binding: B12XSparseMLABinding,
     *,
     kv_cache: torch.Tensor,
-    extra_kv_cache: torch.Tensor,
+    extra_kv_cache: torch.Tensor | None = None,
     attention_sink: torch.Tensor | None = None,
     prepared: object | None = None,
 ):
-    """Run partitioned MG prefill for dual-bank ModelType.GLM_NSA."""
+    """Run partitioned MG prefill for single-bank or dual-bank ModelType.GLM_NSA."""
     from b12x.attention._shared.mla.prefill import _mg_head_partitions
     from b12x.attention._shared.mla.prefill_mg import (
         PrefillMgLaunch,
@@ -371,14 +415,15 @@ def _run_dual_glm_prefill_mg(
     )
     from b12x.attention._shared.mla.traits import ModelType
 
+    bank_label = "dual-bank" if caps.has_extra_cache else "single-bank"
     if not query.prefill_mg_enabled:
         raise ValueError(
-            "dual-bank GLM_NSA extend requires multi-group prefill "
+            f"{bank_label} GLM_NSA prefill_mg requires multi-group prefill "
             "(prefill_mg_enabled=True)"
         )
     if caps.model_type != ModelType.GLM_NSA:
         raise ValueError(
-            "dual-bank sparse MLA extend requires ModelType.GLM_NSA, "
+            f"{bank_label} sparse MLA prefill_mg requires ModelType.GLM_NSA, "
             f"got {caps.model_type!r}"
         )
     traits = caps.cache_traits
@@ -387,8 +432,8 @@ def _run_dual_glm_prefill_mg(
     partitions = _mg_head_partitions(heads, hpb)
     if not partitions:
         raise ValueError(
-            f"dual-bank GLM_NSA extend requires num_q_heads divisible by {hpb // 2}, "
-            f"got {heads}"
+            f"{bank_label} GLM_NSA prefill_mg requires num_q_heads divisible by "
+            f"{hpb // 2}, got {heads}"
         )
     output = (
         binding.scratch.output_buffer[:rows]
@@ -405,7 +450,7 @@ def _run_dual_glm_prefill_mg(
         prepared_tuple = prepared if isinstance(prepared, tuple) else (prepared,)
         if len(prepared_tuple) != len(partitions):
             raise ValueError(
-                f"prepared dual-bank prefill partition count ({len(prepared_tuple)}) "
+                f"prepared {bank_label} prefill partition count ({len(prepared_tuple)}) "
                 f"does not match resolved partitions ({len(partitions)}: {partitions})"
             )
     launches = []
@@ -429,17 +474,20 @@ def _run_dual_glm_prefill_mg(
             fp8_rope=bool(traits.fp8_rope),
             latent_scale_per_token=bool(traits.latent_scale_per_token),
             traits_override=traits,
-            extra_kv_cache=extra_kv_cache,
-            extra_indices=binding.extra_selected_indices,
-            extra_topk_length=binding.extra_selected_lengths,
-            extra_page_block_size=caps.extra_page_size,
         )
+        if caps.has_extra_cache:
+            kwargs.update(
+                extra_kv_cache=extra_kv_cache,
+                extra_indices=binding.extra_selected_indices,
+                extra_topk_length=binding.extra_selected_lengths,
+                extra_page_block_size=caps.extra_page_size,
+            )
         if prepared_tuple is not None:
             part_launch = prepared_tuple[partition_index]
             actual_sig = getattr(part_launch, "_b12x_prefill_mg_partition", None)
             if actual_sig is not None and actual_sig != expected_sig:
                 raise ValueError(
-                    f"prepared dual-bank prefill partition {partition_index} "
+                    f"prepared {bank_label} prefill partition {partition_index} "
                     f"signature {actual_sig} does not match resolved {expected_sig}"
                 )
             kwargs["prepared"] = part_launch
@@ -508,6 +556,22 @@ class _SparseMlaState:
             )
         return resolved
 
+    def _uses_decode_kernel(self) -> bool:
+        if self.config.use_prefill_mg:
+            return False
+        if self.caps.mode == "decode":
+            return True
+        return (
+            self.caps.model_type == ModelType.GLM_NSA
+            and self.config.num_splits is not None
+        )
+
+    def _uses_glm_prefill_mg(self) -> bool:
+        return self.config.use_prefill_mg and self.caps.model_type == ModelType.GLM_NSA
+
+    def _effective_return_lse(self) -> bool:
+        return bool(self.caps.return_lse or self.caps.mode != "decode")
+
     def prime(
         self,
         binding: B12XSparseMLABinding,
@@ -519,110 +583,117 @@ class _SparseMlaState:
     ):
         """Resolve every declared launcher from this state's exact live ABI."""
         resolved_extra_kv = self._resolve_extra_kv_cache(binding, extra_kv_cache)
-        if self.caps.mode == "decode":
-            from b12x.attention._shared.mla.kernel import (
-                compile_unified_decode_launch,
-                prepare_unified_decode_launch,
-            )
-
-            prepared = prepare_unified_decode_launch(
-                q_all=binding.q,
-                q_alignment=q_alignment,
-                swa_k_cache=kv_cache,
-                swa_indices=binding.selected_indices,
-                indexed_k_cache=resolved_extra_kv,
-                indexed_indices=binding.extra_selected_indices,
-                indexed_page_size=(
-                    self.caps.extra_page_size if self.caps.has_extra_cache else None
-                ),
-                workspace=binding.scratch,
-                swa_page_size=self.caps.page_size,
-                sm_count=self.sm_count,
-                attn_sink=attention_sink,
-                forced_num_splits=self.config.num_splits,
-                scale_format_override=self.caps.scale_format,
-                model_type_override=self.caps.model_type,
-                fp8_rope_override=self.caps.fp8_rope,
-                latent_scale_per_token=self.caps.latent_scale_per_token,
-                dsv4_heads_per_block=self.config.dsv4_heads_per_block,
-                traits_override=self.caps.cache_traits,
-                return_lse=self.caps.return_lse,
-                latent_scale=self.caps.latent_scale,
-                controls=FrozenMapping(),
-                native_glm_h8_override=self.query.glm_h8_native_env,
-            )
-            prepared = compile_unified_decode_launch(
-                prepared=prepared,
-                q_all=binding.q,
-                swa_k_cache=kv_cache,
-                swa_indices=binding.selected_indices,
-                swa_topk_lengths=binding.nsa_cache_seqlens_int32,
-                indexed_k_cache=resolved_extra_kv,
-                indexed_indices=binding.extra_selected_indices,
-                indexed_topk_lengths=binding.extra_selected_lengths,
-                indexed_page_size=(
-                    self.caps.extra_page_size if self.caps.has_extra_cache else None
-                ),
-                workspace=binding.scratch,
-                sm_scale=self.caps.softmax_scale,
-                latent_scale=self.caps.latent_scale,
-                swa_page_size=self.caps.page_size,
-                attn_sink=attention_sink,
-                return_lse=self.caps.return_lse,
-                lse_scale=self.caps.lse_scale,
-            )
-        elif self.caps.has_extra_cache:
-            with compile_only_launches():
-                prepared = _run_dual_glm_prefill_mg(
-                    self.caps,
-                    self.query,
-                    binding,
-                    kv_cache=kv_cache,
-                    extra_kv_cache=resolved_extra_kv,
-                    attention_sink=attention_sink,
+        device_ctx = (
+            torch.cuda.device(binding.q.device)
+            if binding.q.is_cuda and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with device_ctx:
+            if self._uses_decode_kernel():
+                from b12x.attention._shared.mla.kernel import (
+                    compile_unified_decode_launch,
+                    prepare_unified_decode_launch,
                 )
-        else:
-            from b12x.attention._shared.mla.prefill import run_unified_prefill
 
-            with compile_only_launches():
-                prepared = run_unified_prefill(
-                    q=binding.q,
-                    kv_cache=kv_cache,
-                    topk_indices=binding.selected_indices,
+                effective_return_lse = self._effective_return_lse()
+                prepared = prepare_unified_decode_launch(
+                    q_all=binding.q,
+                    q_alignment=q_alignment,
+                    swa_k_cache=kv_cache,
+                    swa_indices=binding.selected_indices,
+                    indexed_k_cache=resolved_extra_kv,
+                    indexed_indices=binding.extra_selected_indices,
+                    indexed_page_size=(
+                        self.caps.extra_page_size if self.caps.has_extra_cache else None
+                    ),
+                    workspace=binding.scratch,
+                    swa_page_size=self.caps.page_size,
+                    sm_count=self.sm_count,
+                    attn_sink=attention_sink,
+                    forced_num_splits=self.config.num_splits,
+                    scale_format_override=self.caps.scale_format,
+                    model_type_override=self.caps.model_type,
+                    fp8_rope_override=self.caps.fp8_rope,
+                    latent_scale_per_token=self.caps.latent_scale_per_token,
+                    dsv4_heads_per_block=self.config.dsv4_heads_per_block,
+                    traits_override=self.caps.cache_traits,
+                    return_lse=effective_return_lse,
+                    latent_scale=self.caps.latent_scale,
+                    controls=FrozenMapping(),
+                    native_glm_h8_override=self.query.glm_h8_native_env,
+                )
+                prepared = compile_unified_decode_launch(
+                    prepared=prepared,
+                    q_all=binding.q,
+                    swa_k_cache=kv_cache,
+                    swa_indices=binding.selected_indices,
+                    swa_topk_lengths=binding.nsa_cache_seqlens_int32,
+                    indexed_k_cache=resolved_extra_kv,
+                    indexed_indices=binding.extra_selected_indices,
+                    indexed_topk_lengths=binding.extra_selected_lengths,
+                    indexed_page_size=(
+                        self.caps.extra_page_size if self.caps.has_extra_cache else None
+                    ),
+                    workspace=binding.scratch,
                     sm_scale=self.caps.softmax_scale,
                     latent_scale=self.caps.latent_scale,
-                    page_block_size=self.caps.page_size,
-                    topk_length=binding.nsa_cache_seqlens_int32,
-                    output=binding.scratch.output_buffer[: binding.q.shape[0]],
-                    lse_out=binding.scratch.final_lse[
-                        : binding.q.shape[0], : binding.q.shape[1]
-                    ],
-                    model_type=self.caps.model_type,
-                    scale_format=self.caps.scale_format,
-                    fp8_rope=self.caps.fp8_rope,
-                    latent_scale_per_token=self.caps.latent_scale_per_token,
-                    traits_override=self.caps.cache_traits,
-                    mg_enabled=self.query.prefill_mg_enabled,
-                    planned_q_rows=self.caps.max_q_rows,
-                    sm_count=self.sm_count,
+                    swa_page_size=self.caps.page_size,
+                    attn_sink=attention_sink,
+                    return_lse=effective_return_lse,
+                    lse_scale=self.caps.lse_scale,
                 )
-        if not planning() and not compile_only_launches_enabled():
-            load_programs(prepared)
-            if (
-                bool(getattr(prepared, "unified_fused_merge", False))
-                and self._split_arrive is None
-                and binding.q.is_cuda
-            ):
-                from b12x.attention._shared.mla.kernel import (
-                    shared_unified_split_arrive,
-                )
+            elif self._uses_glm_prefill_mg() or self.caps.has_extra_cache:
+                with compile_only_launches():
+                    prepared = _run_glm_prefill_mg(
+                        self.caps,
+                        self.query,
+                        binding,
+                        kv_cache=kv_cache,
+                        extra_kv_cache=resolved_extra_kv,
+                        attention_sink=attention_sink,
+                    )
+            else:
+                from b12x.attention._shared.mla.prefill import run_unified_prefill
 
-                split_arrive = shared_unified_split_arrive(
-                    binding.q.device,
-                    min_slots=self.caps.max_q_rows
-                    * int(getattr(prepared, "h_blocks", 1)),
-                )
-                object.__setattr__(self, "_split_arrive", split_arrive)
+                with compile_only_launches():
+                    prepared = run_unified_prefill(
+                        q=binding.q,
+                        kv_cache=kv_cache,
+                        topk_indices=binding.selected_indices,
+                        sm_scale=self.caps.softmax_scale,
+                        latent_scale=self.caps.latent_scale,
+                        page_block_size=self.caps.page_size,
+                        topk_length=binding.nsa_cache_seqlens_int32,
+                        output=binding.scratch.output_buffer[: binding.q.shape[0]],
+                        lse_out=binding.scratch.final_lse[
+                            : binding.q.shape[0], : binding.q.shape[1]
+                        ],
+                        model_type=self.caps.model_type,
+                        scale_format=self.caps.scale_format,
+                        fp8_rope=self.caps.fp8_rope,
+                        latent_scale_per_token=self.caps.latent_scale_per_token,
+                        traits_override=self.caps.cache_traits,
+                        mg_enabled=self.query.prefill_mg_enabled,
+                        planned_q_rows=self.caps.max_q_rows,
+                        sm_count=self.sm_count,
+                    )
+            if not planning() and not compile_only_launches_enabled():
+                load_programs(prepared)
+                if (
+                    bool(getattr(prepared, "unified_fused_merge", False))
+                    and self._split_arrive is None
+                    and binding.q.is_cuda
+                ):
+                    from b12x.attention._shared.mla.kernel import (
+                        shared_unified_split_arrive,
+                    )
+
+                    split_arrive = shared_unified_split_arrive(
+                        binding.q.device,
+                        min_slots=self.caps.max_q_rows
+                        * int(getattr(prepared, "h_blocks", 1)),
+                    )
+                    object.__setattr__(self, "_split_arrive", split_arrive)
         object.__setattr__(self, "prepared", prepared)
 
     def run(
@@ -643,79 +714,89 @@ class _SparseMlaState:
                 extra_kv_cache=resolved_extra_kv,
                 attention_sink=attention_sink,
             )
-        if self.caps.mode == "decode":
-            from b12x.attention._shared.mla.kernel import run_prepared_unified_decode
+        device_ctx = (
+            torch.cuda.device(binding.q.device)
+            if binding.q.is_cuda and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with device_ctx:
+            if self._uses_decode_kernel():
+                from b12x.attention._shared.mla.kernel import (
+                    run_prepared_unified_decode,
+                )
 
-            return run_prepared_unified_decode(
-                q_all=binding.q,
-                swa_k_cache=kv_cache,
-                swa_indices=binding.selected_indices,
-                swa_topk_lengths=binding.nsa_cache_seqlens_int32,
-                indexed_k_cache=resolved_extra_kv,
-                indexed_indices=binding.extra_selected_indices,
-                indexed_topk_lengths=binding.extra_selected_lengths,
-                indexed_page_size=(
-                    self.caps.extra_page_size if self.caps.has_extra_cache else None
-                ),
-                workspace=binding.scratch,
-                sm_scale=self.caps.softmax_scale,
-                latent_scale=self.caps.latent_scale,
-                swa_page_size=self.caps.page_size,
-                attn_sink=attention_sink,
-                return_lse=self.caps.return_lse,
-                lse_scale=self.caps.lse_scale,
-                prepared=self.prepared,
-                split_arrive=self._split_arrive,
-            )
-        if self.caps.has_extra_cache:
-            result = _run_dual_glm_prefill_mg(
-                self.caps,
-                self.query,
-                binding,
-                kv_cache=kv_cache,
-                extra_kv_cache=resolved_extra_kv,
-                attention_sink=attention_sink,
-                prepared=self.prepared,
-            )
-        else:
-            from b12x.attention._shared.mla.prefill import run_unified_prefill
+                return run_prepared_unified_decode(
+                    q_all=binding.q,
+                    swa_k_cache=kv_cache,
+                    swa_indices=binding.selected_indices,
+                    swa_topk_lengths=binding.nsa_cache_seqlens_int32,
+                    indexed_k_cache=resolved_extra_kv,
+                    indexed_indices=binding.extra_selected_indices,
+                    indexed_topk_lengths=binding.extra_selected_lengths,
+                    indexed_page_size=(
+                        self.caps.extra_page_size if self.caps.has_extra_cache else None
+                    ),
+                    workspace=binding.scratch,
+                    sm_scale=self.caps.softmax_scale,
+                    latent_scale=self.caps.latent_scale,
+                    swa_page_size=self.caps.page_size,
+                    attn_sink=attention_sink,
+                    return_lse=self._effective_return_lse(),
+                    lse_scale=self.caps.lse_scale,
+                    prepared=self.prepared,
+                    split_arrive=self._split_arrive,
+                )
+            if self._uses_glm_prefill_mg() or self.caps.has_extra_cache:
+                result = _run_glm_prefill_mg(
+                    self.caps,
+                    self.query,
+                    binding,
+                    kv_cache=kv_cache,
+                    extra_kv_cache=resolved_extra_kv,
+                    attention_sink=attention_sink,
+                    prepared=self.prepared,
+                )
+            else:
+                from b12x.attention._shared.mla.prefill import run_unified_prefill
 
-            result = run_unified_prefill(
-                q=binding.q,
-                kv_cache=kv_cache,
-                topk_indices=binding.selected_indices,
-                sm_scale=self.caps.softmax_scale,
-                latent_scale=self.caps.latent_scale,
-                page_block_size=self.caps.page_size,
-                topk_length=binding.nsa_cache_seqlens_int32,
-                output=(
-                    binding.scratch.output_buffer[: binding.q.shape[0]]
-                    if getattr(binding.scratch, "output_buffer", None) is not None
-                    else None
-                ),
-                lse_out=(
-                    binding.scratch.final_lse[
-                        : binding.q.shape[0], : binding.q.shape[1]
-                    ]
-                    if getattr(binding.scratch, "final_lse", None) is not None
-                    else None
-                ),
-                model_type=self.caps.model_type,
-                scale_format=self.caps.scale_format,
-                fp8_rope=self.caps.fp8_rope,
-                latent_scale_per_token=self.caps.latent_scale_per_token,
-                traits_override=self.caps.cache_traits,
-                prepared=self.prepared,
-                mg_enabled=self.query.prefill_mg_enabled,
-                planned_q_rows=self.caps.max_q_rows,
-                sm_count=self.sm_count,
-            )
-        if compile_only_launches_enabled():
-            return result
-        output, lse_out = result
-        if lse_out is not None and self.caps.lse_scale == "natural":
-            lse_out.mul_(_LN2)
-        return output, lse_out
+                result = run_unified_prefill(
+                    q=binding.q,
+                    kv_cache=kv_cache,
+                    topk_indices=binding.selected_indices,
+                    sm_scale=self.caps.softmax_scale,
+                    latent_scale=self.caps.latent_scale,
+                    page_block_size=self.caps.page_size,
+                    topk_length=binding.nsa_cache_seqlens_int32,
+                    output=(
+                        binding.scratch.output_buffer[: binding.q.shape[0]]
+                        if getattr(binding.scratch, "output_buffer", None) is not None
+                        else None
+                    ),
+                    lse_out=(
+                        binding.scratch.final_lse[
+                            : binding.q.shape[0], : binding.q.shape[1]
+                        ]
+                        if getattr(binding.scratch, "final_lse", None) is not None
+                        else None
+                    ),
+                    model_type=self.caps.model_type,
+                    scale_format=self.caps.scale_format,
+                    fp8_rope=self.caps.fp8_rope,
+                    latent_scale_per_token=self.caps.latent_scale_per_token,
+                    traits_override=self.caps.cache_traits,
+                    prepared=self.prepared,
+                    mg_enabled=self.query.prefill_mg_enabled,
+                    planned_q_rows=self.caps.max_q_rows,
+                    sm_count=self.sm_count,
+                )
+            if compile_only_launches_enabled():
+                return result
+            output, lse_out = result
+            if self.caps.mode == "decode" and not self.caps.return_lse:
+                return output
+            if lse_out is not None and self.caps.lse_scale == "natural":
+                lse_out.mul_(_LN2)
+            return output, lse_out
 
 
 class _SparseMlaBenchmarkFixture:
@@ -1010,7 +1091,7 @@ def _make_sparse_mla_benchmark_fixture(
         extra_selected_lengths = None
     attention_sink = (
         torch.zeros((caps.num_q_heads,), dtype=torch.float32, device=device)
-        if caps.has_attention_sink and caps.mode == "decode"
+        if caps.has_attention_sink
         else None
     )
     scratch = tuple(
@@ -1044,12 +1125,12 @@ def plan(
         raise TypeError("plan requires sparse MLA Caps")
     invocation = FrozenMapping(invocation)
     query = _query_from_caps(caps, invocation)
-    layout = plan_sparse_mla_scratch(caps)
 
     def materialize(selection, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
         config = selection.config
+        state_layout = _layout_for_config(caps, config)
         sm_count = resolve_active_sm_count(device)
         compiled = compile_sparse_mla(
             caps,
@@ -1059,6 +1140,7 @@ def plan(
             config.num_splits,
             config.dsv4_heads_per_block,
             query.glm_h8_native_env,
+            config.use_prefill_mg,
         )
         load_programs(compiled)
         split_arrive = None
@@ -1073,7 +1155,7 @@ def plan(
             )
         return _SparseMlaState(
             caps,
-            layout,
+            state_layout,
             query,
             sm_count if sm_count is not None else device.identity.sm_count,
             config=config,
@@ -1094,26 +1176,33 @@ def plan(
                 config.num_splits,
                 config.dsv4_heads_per_block,
                 query.glm_h8_native_env,
+                config.use_prefill_mg,
             ),
         )
 
     shared_fixtures: weakref.WeakValueDictionary[
-        tuple[object, ...], _SparseMlaBenchmarkFixture
+        torch.device, _SparseMlaBenchmarkFixture
     ] = weakref.WeakValueDictionary()
 
     def benchmark_call(state: _SparseMlaState) -> PreparedCall:
         device = torch.device(state.caps.device)
         specs = tuple(state.scratch_specs())
-        scratch_key = tuple((tuple(spec.shape), spec.dtype) for spec in specs)
-        fixture_key = (device, scratch_key)
-        fixture: _SparseMlaBenchmarkFixture | None = shared_fixtures.get(fixture_key)
+        fixture: _SparseMlaBenchmarkFixture | None = shared_fixtures.get(device)
         if fixture is None:
             fixture = _make_sparse_mla_benchmark_fixture(
                 caps,
                 device=device,
                 scratch_specs=specs,
             )
-            shared_fixtures[fixture_key] = fixture
+            shared_fixtures[device] = fixture
+        elif len(fixture.scratch) != len(specs) or any(
+            buf.dtype != spec.dtype or int(buf.numel()) < int(spec.shape[0])
+            for buf, spec in zip(fixture.scratch, specs)
+        ):
+            fixture.scratch = tuple(
+                torch.zeros(spec.shape, dtype=spec.dtype, device=device)
+                for spec in specs
+            )
 
         scratch_arg = (
             fixture.scratch[0] if len(fixture.scratch) == 1 else fixture.scratch
@@ -1198,7 +1287,7 @@ def plan(
         override=override,
         _compile_jobs=compile_jobs,
         _memory_requirements=lambda config, device: MemoryRequirements(
-            scratch=layout.scratch_specs()
+            scratch=_layout_for_config(caps, config).scratch_specs()
         ),
         _materialize=materialize,
         _benchmark_call=benchmark_call,

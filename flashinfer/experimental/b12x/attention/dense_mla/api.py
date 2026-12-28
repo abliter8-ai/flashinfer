@@ -18,7 +18,12 @@ from ._preparation import (
     state as _state,
 )
 from ._reference import dense_mla_reference
-from ._scratch import Binding as _RuntimeBinding, Caps, Scratch
+from ._scratch import (
+    Binding as _RuntimeBinding,
+    Caps,
+    Scratch,
+    _canonical_device,
+)
 from ._tuning import DenseMlaConfig, DenseMlaQuery
 from .planner import Budget, infer_dense_mla_mode
 
@@ -71,8 +76,16 @@ def run(
     """Run only native entries retained by the prepared plan."""
     if not isinstance(binding, Binding):
         raise TypeError("binding must be dense_mla.Binding")
+    if not isinstance(binding.plan, Plan):
+        raise TypeError("binding.plan must be a Plan")
+    if not isinstance(binding.runtime, _RuntimeBinding):
+        raise TypeError("binding.runtime must be dense_mla._scratch.Binding")
+    if not isinstance(binding.runtime.q, torch.Tensor):
+        raise TypeError("binding.runtime.q must be a torch.Tensor")
     if plan is None:
         plan = binding.plan
+    if not isinstance(plan, Plan):
+        raise TypeError("plan must be a Plan")
     if plan is not binding.plan:
         raise ValueError("plan must match binding.plan")
     return _state(plan, device=binding.runtime.q.device).run(binding.runtime)
@@ -87,13 +100,19 @@ def infer_mode(cu_seqlens_q):
 
 
 def is_supported(device=None) -> bool:
-    if not default_is_supported(device, requires=META.requires):
+    try:
+        if not torch.cuda.is_available():
+            return False
+        resolved = (
+            _canonical_device("cuda", allow_cpu=False, check_available=True)
+            if device is None
+            else _canonical_device(device, allow_cpu=False, check_available=True)
+        )
+        if not default_is_supported(resolved, requires=META.requires):
+            return False
+        return tuple(torch.cuda.get_device_capability(resolved)) in ((12, 0), (12, 1))
+    except (TypeError, ValueError, RuntimeError, AssertionError):
         return False
-    if device is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    else:
-        device = torch.device(device)
-    return tuple(torch.cuda.get_device_capability(device)) in ((12, 0), (12, 1))
 
 
 def clear_caches() -> None:

@@ -581,7 +581,8 @@ def _sm121_prefill_128x256_streamk_default(query: DenseGemmQuery, device) -> boo
     On GB10 (48 SMs), Prefill128x256 pure data-parallel launches suffer a large
     final-wave bubble whenever ``0 < tiles_256 % sm_count <= sm_count // 2``
     (1..24 orphan tiles leaving at least half of the 48 SMs idle). For
-    ``gemm.mm`` callers that provide transient workspace at ``expected_m >= 1536``
+    ``gemm.mm`` and pre-encoded ``gemm.blockscaled.mm`` callers that provide
+    transient workspace at ``expected_m >= 1536``
     and ``in_features >= 3072`` (>= 48 BK64 iterations to amortize FP32 partial
     reduction), 2-wave Stream-K removes that tail without regressing ``rem > 24``
     or shorter-K shapes.
@@ -589,7 +590,7 @@ def _sm121_prefill_128x256_streamk_default(query: DenseGemmQuery, device) -> boo
     if (
         not _is_sm121_device(device)
         or query.recipe != "mxfp8"
-        or query.entry_point != "gemm.mm"
+        or query.entry_point not in ("gemm.mm", "gemm.blockscaled.mm")
         or query.workspace_form != "provided"
         or query.batch != 1
         or query.output_dtype != "bfloat16"
@@ -1108,7 +1109,11 @@ def default_config(query, device):
             programmatic_serialization=False,
             evict_first=False,
             preserve_raster=query.expected_m >= 3072,
-            prefill_variant=("v15_241_dp" if query.entry_point == "gemm.mm" else None),
+            prefill_variant=(
+                "v15_241_dp"
+                if query.entry_point in ("gemm.mm", "gemm.blockscaled.mm")
+                else None
+            ),
         )
     sm121_mxfp8 = _sm121_midbatch_or_shortk_mxfp8_default(query, device)
     if sm121_mxfp8 is not None:
@@ -1150,7 +1155,13 @@ def default_config(query, device):
         target_occupancy=occupancy,
         programmatic_serialization=False,
         evict_first=(
-            (
+            _is_single_m_tile_unswapped_tma(
+                query,
+                tile_m=p.mma_tiler_mn[0],
+                load_path=p.load_path,
+                swap_ab=p.swap_ab,
+            )
+            and (
                 p.sm_count <= 64
                 or (
                     query.recipe == "nvfp4"
@@ -1158,17 +1169,28 @@ def default_config(query, device):
                     and 48 <= query.max_rows <= 128
                 )
             )
-            and not query.rhs_prefetch_ready
-            and query.max_rows <= 128
-            and query.max_rows <= p.mma_tiler_mn[0]
-            and p.load_path == "tma"
-            and not p.swap_ab
         ),
         preserve_raster=(
             bool(p.policy.preserve_raster)
             if (query.recipe == "mxfp8" and query.max_rows >= 512)
             else None
         ),
+    )
+
+
+def _is_single_m_tile_unswapped_tma(
+    query: DenseGemmQuery,
+    *,
+    tile_m: int,
+    load_path: str,
+    swap_ab: bool,
+) -> bool:
+    return (
+        not query.rhs_prefetch_ready
+        and query.max_rows <= 128
+        and query.max_rows <= tile_m
+        and load_path == "tma"
+        and not swap_ab
     )
 
 
@@ -1391,6 +1413,36 @@ def _parameters(query, device):
             return p["large_m_unroll"] is True
         return True
 
+    weight_elems = int(query.out_features) * int(query.in_features)
+    dense_weight_bytes = (
+        (weight_elems * 9) // 16
+        if query.recipe == "nvfp4"
+        else (weight_elems * 17) // 32
+        if query.recipe == "mxfp4"
+        else (weight_elems * 33) // 32
+    )
+
+    def sm121_single_m_tile_evict_first(p):
+        # On SM121 (<= 64 SMs, 24 MiB L2), single-M-tile unswapped TMA GEMMs
+        # read every weight block strictly once per call. For weights >= 12 MiB,
+        # leaving evict_first=False in the default race allows L2-warm
+        # microbenchmarks to select non-streaming loads that regress cold-DRAM
+        # latency by 4.5%-20.5% across measured NVFP4/MXFP8 shapes (M=1..128).
+        # Audit effort lifts all efficiency predicates.
+        if (
+            not _is_sm121_device(device)
+            or dense_weight_bytes < (12 << 20)
+            or (effective_sm_count is not None and effective_sm_count > 64)
+            or not _is_single_m_tile_unswapped_tma(
+                query,
+                tile_m=p["tile_m"],
+                load_path=p["load_path"],
+                swap_ab=p["swap_ab"],
+            )
+        ):
+            return True
+        return p["evict_first"] is True
+
     def sm121_tile_256_efficiency(p):
         if p["tile_n"] != 256 or not _is_sm121_device(device):
             return True
@@ -1401,7 +1453,10 @@ def _parameters(query, device):
             or p["large_m_unroll"] is not True
         ):
             return False
-        if query.entry_point == "gemm.mm" and p["prefill_variant"] is None:
+        if (
+            query.entry_point in ("gemm.mm", "gemm.blockscaled.mm")
+            and p["prefill_variant"] is None
+        ):
             return False
         return True
 
@@ -1460,6 +1515,7 @@ def _parameters(query, device):
             narrow_output_swap,
             reuse_rows,
             bk64_force_unroll,
+            sm121_single_m_tile_evict_first,
             sm121_tile_256_efficiency,
         )
         if constrained
@@ -1499,7 +1555,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=55,
+    candidate_contract_version=57,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

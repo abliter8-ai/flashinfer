@@ -55,12 +55,17 @@ from b12x.attention.paged.forward_paged import (
     _max_nan_f32,
 )
 from .._shared.nvfp4 import LOG2_E, _extract_e4m3_broadcast, offset_v, value_tile
-from .._shared.nvfp4_geometry import PREFILL_HEAD_DIMS, vo_tile_width
+from .._shared.nvfp4_geometry import (
+    MSA_TOPK,
+    PREFILL_HEAD_DIMS,
+    WARP_Q_ROWS,
+    msa_max_union_blocks,
+    prefill_grid_geometry,
+    vo_tile_width,
+)
 
-WARP_Q_ROWS = 16
 REL_RANK = 16
 MSA_BLOCK_TOKENS = 128
-MSA_TOPK = 16
 # Bounded so FP16 MMA accumulators cannot overflow for any finite E4M3 K/V (|K|,|V| <= 448):
 #   QK (D=128): 128 * 1.0 * 448 = 57,344 < 65,504
 #   QK (D=256): 256 * 0.5 * 448 = 57,344 < 65,504
@@ -72,11 +77,6 @@ Q_FP8_MAX_D256 = 0.5
 Q_FP8_MAX_D512 = 0.25
 P_FP8_SCALE = 4.0
 _SUBTILE_BYTES_16x128 = 16 * 128  # 2048 B per [16, 128] XOR-swizzled E4M3 subtile
-
-
-def msa_max_union_blocks(q_tokens_per_cta: int) -> int:
-    """Return the exact worst-case distinct MSA block count for one prefill CTA."""
-    return int(q_tokens_per_cta) * MSA_TOPK
 
 
 def _make_prefill_e4m3_shared_storage_cls(
@@ -669,29 +669,6 @@ def _update_mdo_pack_p_fp8(
         d_loc = d_loc + cute.arch.shuffle_sync_bfly(d_loc, offset=1)
         d_frag[row_slot] = d_frag[row_slot] + d_loc
         m_frag[row_slot] = m_new
-
-
-def prefill_grid_geometry(
-    group_size: int,
-    num_kv_heads: int,
-    *,
-    head_dim_qk: int = 128,
-    head_dim_vo: int = 128,
-) -> tuple[int, int, int]:
-    """Return heads, tokens and head groups per value tile for NVFP4 prefill."""
-    # QK512 uses five producer warps. Stay below nine total warps so the
-    # compiler can allocate the full register file needed for Q and O.
-    num_q_warps = 2 if head_dim_qk == 512 else 4 if head_dim_vo >= 256 else 8
-    q_heads_per_cta = max(
-        h
-        for h in (1, 2, 4, 8)
-        if h <= num_q_warps and group_size % h == 0 and num_q_warps % h == 0
-    )
-    warps_per_head = num_q_warps // q_heads_per_cta
-    q_tokens_per_cta = warps_per_head * WARP_Q_ROWS
-    head_groups_per_kv = group_size // q_heads_per_cta
-    grid_y = num_kv_heads * head_groups_per_kv
-    return q_heads_per_cta, q_tokens_per_cta, grid_y
 
 
 @cute.jit

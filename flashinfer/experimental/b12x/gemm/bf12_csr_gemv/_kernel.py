@@ -6,6 +6,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint8
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -24,11 +25,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import (
-    cuda_stream_from_int_or_current,
-    cuda_stream_to_int,
-    current_cuda_stream,
-)
+from b12x._lib.utils.device import _offline_compile_active
 from b12x._lib.utils.pointers import make_ptr
 
 from ._weight import (
@@ -40,6 +37,12 @@ from ._weight import (
     BF12_TILE_N,
     BF12CSRWeight,
     MAX_SINGLE_LAUNCH_M,
+    _MAX_INT32,
+    _ensure_csr_validated_raw,
+    _normalize_and_validate_cuda_stream,
+    _parse_cuda_device_string_ordinal,
+    _require_exact_int,
+    _resolve_validated_stream_int,
     effective_schedule,
     pack_exp_lut_u32,
     schedule_smem_bytes,
@@ -197,14 +200,268 @@ def normalize_output_dtype(dtype: torch.dtype | str | None) -> tuple[str, torch.
     return key, _SUPPORTED_OUTPUT_DTYPES[key][0]
 
 
+def _check_no_neg_views(
+    x: torch.Tensor,
+    packed_dense: torch.Tensor,
+    csr_row_ptr: torch.Tensor,
+    csr_col_val: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> None:
+    if x.is_neg():
+        raise ValueError("x must not be a lazy negative view")
+    if packed_dense.is_neg():
+        raise ValueError("packed_dense must not be a lazy negative view")
+    if csr_row_ptr.is_neg():
+        raise ValueError("csr_row_ptr must not be a lazy negative view")
+    if csr_col_val.is_neg():
+        raise ValueError("csr_col_val must not be a lazy negative view")
+    if out is not None and out.is_neg():
+        raise ValueError("out must not be a lazy negative view")
+
+
+_FORWARD_AD_UNMASK_KEYS = torch._C.DispatchKeySet(
+    torch._C.DispatchKey.Autograd
+) | torch._C.DispatchKeySet(torch._C.DispatchKey.ADInplaceOrView)
+
+
+def _has_forward_tangent(tensor: torch.Tensor) -> bool:
+    if torch.compiler.is_compiling():
+        return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+    if torch.autograd.forward_ad._current_level < 0:
+        return False
+    inc = torch._C._dispatch_tls_local_include_set()
+    exc = torch._C._dispatch_tls_local_exclude_set()
+    new_exc = exc - _FORWARD_AD_UNMASK_KEYS
+    if new_exc != exc:
+        with torch._C._ForceDispatchKeyGuard(inc, new_exc):
+            return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+    return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+
+
+def _check_autograd_contract(
+    x: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> None:
+    if (
+        out is not None
+        and not torch.compiler.is_compiling()
+        and not statically_known_true(out.numel() == 0)
+        and out.is_inference()
+        and not torch.is_inference_mode_enabled()
+    ):
+        raise RuntimeError("Cannot mutate an inference tensor outside inference_mode")
+    if _has_forward_tangent(x) or (out is not None and _has_forward_tangent(out)):
+        raise RuntimeError(
+            "bf12_csr_gemv does not support forward-mode autograd; "
+            "pass primal tensors outside dual_level or detach duals"
+        )
+    if not torch.is_grad_enabled():
+        return
+    if x.requires_grad or (out is not None and out.requires_grad):
+        raise RuntimeError(
+            "bf12_csr_gemv does not support autograd; wrap calls in "
+            "torch.no_grad() or torch.inference_mode(), or pass detached tensors"
+        )
+
+
+def _check_output_disjoint(
+    out: torch.Tensor,
+    inputs: tuple[tuple[str, torch.Tensor], ...],
+) -> None:
+    out_numel = int(out.numel())
+    if out_numel == 0:
+        return
+    out_start = int(out.data_ptr())
+    out_end = out_start + out_numel * int(out.element_size())
+    for name, tensor in inputs:
+        if tensor.device != out.device:
+            continue
+        t_numel = int(tensor.numel())
+        if t_numel == 0:
+            continue
+        t_start = int(tensor.data_ptr())
+        t_end = t_start + t_numel * int(tensor.element_size())
+        if out_start < t_end and t_start < out_end:
+            raise ValueError(f"out must not overlap read-only tensor {name}")
+
+
+def _validate_cuda_ordinal(ordinal: object, *, name: str = "device") -> int:
+    idx = _require_exact_int(name, ordinal)
+    if idx < 0 or idx > 127:
+        raise ValueError(f"{name} must be a valid CUDA ordinal in [0, 127], got {idx}")
+    if (
+        torch.cuda.is_available()
+        and not _offline_compile_active()
+        and idx >= torch.cuda.device_count()
+    ):
+        raise ValueError(
+            f"{name} ordinal {idx} out of range for {torch.cuda.device_count()} CUDA device(s)"
+        )
+    return idx
+
+
+def _validate_lut_word(name: str, value: object) -> int:
+    word = _require_exact_int(name, value)
+    if not 0 <= word <= 0xFFFFFFFF:
+        raise ValueError(f"{name} must fit uint32 [0, 0xFFFFFFFF], got {word}")
+    return word
+
+
+def _validate_lut_outlier_slot(name: str, word: int) -> None:
+    if (word >> 24) != 0:
+        raise ValueError(
+            f"{name} top byte (exp_lut[15]) must be 0 for zero/outlier slot decoding, "
+            f"got {word >> 24}"
+        )
+
+
+def _validate_raw_operands(
+    x: torch.Tensor,
+    packed_dense: torch.Tensor,
+    csr_row_ptr: torch.Tensor,
+    csr_col_val: torch.Tensor,
+    out: torch.Tensor | None,
+    lut0: int,
+    lut1: int,
+    lut2: int,
+    lut3: int,
+    *,
+    expected_n: int,
+    expected_k: int,
+    expected_output_dtype: torch.dtype,
+    expected_device: torch.device,
+    expected_max_rows: int | None = None,
+    expected_lut_u32: tuple[int, int, int, int] | None = None,
+    cuda_stream: object | None = None,
+    check_autograd: bool = True,
+) -> tuple[tuple[int, int, int, int], int]:
+    if not isinstance(x, torch.Tensor):
+        raise TypeError("x must be a torch.Tensor")
+    if not isinstance(packed_dense, torch.Tensor):
+        raise TypeError("packed_dense must be a torch.Tensor")
+    if not isinstance(csr_row_ptr, torch.Tensor):
+        raise TypeError("csr_row_ptr must be a torch.Tensor")
+    if not isinstance(csr_col_val, torch.Tensor):
+        raise TypeError("csr_col_val must be a torch.Tensor")
+    if out is not None and not isinstance(out, torch.Tensor):
+        raise TypeError("out must be a torch.Tensor")
+
+    luts = (
+        _validate_lut_word("lut0", lut0),
+        _validate_lut_word("lut1", lut1),
+        _validate_lut_word("lut2", lut2),
+        _validate_lut_word("lut3", lut3),
+    )
+    _validate_lut_outlier_slot("lut3", luts[3])
+    if expected_lut_u32 is not None and luts != expected_lut_u32:
+        raise ValueError("weight exp_lut differs from LUT-specialized preparation")
+
+    if x.device != expected_device:
+        raise ValueError("x device differs from the prepared device")
+    if (
+        packed_dense.device != expected_device
+        or csr_row_ptr.device != expected_device
+        or csr_col_val.device != expected_device
+    ):
+        raise ValueError("weight tensors differ from the prepared device")
+    if x.dtype != torch.bfloat16 or x.ndim != 2 or not x.is_contiguous():
+        raise ValueError("x must be contiguous 2-D bfloat16")
+    if x.is_neg():
+        raise ValueError("x must not be a lazy negative view")
+    if x.shape[1] != expected_k:
+        raise ValueError("x shape exceeds its declared preparation geometry")
+    if expected_max_rows is not None and x.shape[0] > expected_max_rows:
+        raise ValueError("x shape exceeds its declared preparation geometry")
+    if x.numel() > 0 and x.data_ptr() % 16 != 0:
+        raise ValueError("x must be 16-byte aligned")
+
+    expected_packed = (
+        expected_n // BF12_TILE_N,
+        expected_k // BF12_CHUNK_K,
+        BF12_CHUNK_BYTES,
+    )
+    if (
+        packed_dense.dtype != torch.uint8
+        or tuple(packed_dense.shape) != expected_packed
+        or not packed_dense.is_contiguous()
+        or packed_dense.is_neg()
+        or packed_dense.data_ptr() % 32 != 0
+    ):
+        raise ValueError(
+            "packed_dense must be contiguous 32-byte-aligned uint8 matching preparation"
+        )
+    if (
+        csr_row_ptr.dtype != torch.int32
+        or tuple(csr_row_ptr.shape) != (expected_n + 1,)
+        or not csr_row_ptr.is_contiguous()
+        or csr_row_ptr.is_neg()
+        or csr_row_ptr.data_ptr() % 4 != 0
+    ):
+        raise ValueError(
+            "csr_row_ptr must be contiguous int32 [N + 1] matching preparation"
+        )
+    if (
+        csr_col_val.dtype != torch.uint32
+        or csr_col_val.ndim != 1
+        or not csr_col_val.is_contiguous()
+        or csr_col_val.is_neg()
+        or (csr_col_val.numel() > 0 and csr_col_val.data_ptr() % 4 != 0)
+    ):
+        raise ValueError("csr_col_val must be contiguous 1-D uint32")
+    if csr_col_val.numel() > _MAX_INT32:
+        raise ValueError(
+            f"csr_col_val length {csr_col_val.numel()} exceeds int32 capacity"
+        )
+
+    if out is not None:
+        if (
+            out.device != expected_device
+            or out.dtype != expected_output_dtype
+            or tuple(out.shape) != (x.shape[0], expected_n)
+            or not out.is_contiguous()
+            or out.is_neg()
+            or (out.numel() > 0 and out.data_ptr() % 16 != 0)
+        ):
+            raise ValueError(
+                "out must be contiguous 16-byte-aligned storage matching preparation"
+            )
+        _check_output_disjoint(
+            out,
+            (
+                ("x", x),
+                ("packed_dense", packed_dense),
+                ("csr_row_ptr", csr_row_ptr),
+                ("csr_col_val", csr_col_val),
+            ),
+        )
+
+    if check_autograd:
+        _check_autograd_contract(x, out)
+    stream_int = _resolve_validated_stream_int(
+        expected_device, cuda_stream, cuda_driver=cuda
+    )
+    _ensure_csr_validated_raw(
+        packed_dense,
+        csr_row_ptr,
+        csr_col_val,
+        expected_n,
+        expected_k,
+        _stream_int=stream_int,
+        _explicit_stream=cuda_stream is not None,
+    )
+    return luts, stream_int
+
+
 def validate_schedule(
     schedule: tuple[int, int, int],
 ) -> tuple[int, int, int]:
-    if len(schedule) != 3:
+    if isinstance(schedule, (str, bytes, bytearray)) or len(schedule) != 3:
         raise ValueError(
             f"schedule must be (warps_per_n, n_groups, smem_m_tiles), got {schedule!r}"
         )
-    warps_per_n, n_groups, smem_m_tiles = (int(v) for v in schedule)
+    warps_per_n = _require_exact_int("warps_per_n", schedule[0])
+    n_groups = _require_exact_int("n_groups", schedule[1])
+    smem_m_tiles = _require_exact_int("smem_m_tiles", schedule[2])
     if warps_per_n <= 0 or n_groups <= 0 or smem_m_tiles <= 0:
         raise ValueError(f"schedule entries must be positive, got {schedule!r}")
     if warps_per_n * n_groups > _MAX_WARPS_PER_CTA:
@@ -214,17 +471,20 @@ def validate_schedule(
     return warps_per_n, n_groups, smem_m_tiles
 
 
-def validate_gemv_inputs(
+def _validate_gemv_inputs_with_stream(
     x: torch.Tensor,
     weight: BF12CSRWeight,
     out: torch.Tensor | None = None,
     output_dtype: torch.dtype | None = None,
-) -> tuple[torch.dtype, str]:
-    """Validate operand devices, dtypes, shapes, contiguity, and alignment."""
+    *,
+    cuda_stream: object | None = None,
+) -> tuple[torch.dtype, str, int]:
+    """Validate operand contracts and resolve the canonical CUDA stream handle once."""
     if not isinstance(x, torch.Tensor):
         raise TypeError("x must be a torch.Tensor")
     if not isinstance(weight, BF12CSRWeight):
         raise TypeError("weight must be a BF12CSRWeight")
+    weight._validate_structure()
     if x.device.type != "cuda":
         raise ValueError(f"x must reside on a CUDA device, got {x.device}")
     if weight.device != x.device:
@@ -237,16 +497,24 @@ def validate_gemv_inputs(
         raise ValueError(f"x must be 2-D [M, K], got shape {tuple(x.shape)}")
     if not x.is_contiguous():
         raise ValueError("x must be contiguous")
+    if x.is_neg():
+        raise ValueError("x must not be a lazy negative view")
     if x.shape[1] != weight.in_features:
         raise ValueError(
             f"x K dimension {x.shape[1]} disagrees with weight in_features {weight.in_features}"
         )
     if x.numel() > 0 and x.data_ptr() % 16 != 0:
         raise ValueError("x must be 16-byte aligned")
+    if weight.packed_dense.is_neg():
+        raise ValueError("weight.packed_dense must not be a lazy negative view")
     if weight.packed_dense.data_ptr() % 32 != 0:
         raise ValueError("weight.packed_dense must be 32-byte aligned")
+    if weight.csr_row_ptr.is_neg():
+        raise ValueError("weight.csr_row_ptr must not be a lazy negative view")
     if weight.csr_row_ptr.data_ptr() % 4 != 0:
         raise ValueError("weight.csr_row_ptr must be 4-byte aligned")
+    if weight.csr_col_val.is_neg():
+        raise ValueError("weight.csr_col_val must not be a lazy negative view")
     if weight.nnz > 0 and weight.csr_col_val.data_ptr() % 4 != 0:
         raise ValueError("weight.csr_col_val must be 4-byte aligned")
 
@@ -269,11 +537,48 @@ def validate_gemv_inputs(
             )
         if not out.is_contiguous():
             raise ValueError("out must be contiguous")
+        if out.is_neg():
+            raise ValueError("out must not be a lazy negative view")
         if out.numel() > 0 and out.data_ptr() % 16 != 0:
             raise ValueError("out must be 16-byte aligned")
-        return resolved_dtype, dtype_name
+        _check_output_disjoint(
+            out,
+            (
+                ("x", x),
+                ("packed_dense", weight.packed_dense),
+                ("csr_row_ptr", weight.csr_row_ptr),
+                ("csr_col_val", weight.csr_col_val),
+            ),
+        )
+        _check_autograd_contract(x, out)
+    else:
+        dtype_name, resolved_dtype = normalize_output_dtype(output_dtype)
+        _check_autograd_contract(x)
 
-    dtype_name, resolved_dtype = normalize_output_dtype(output_dtype)
+    stream_int = _resolve_validated_stream_int(x.device, cuda_stream, cuda_driver=cuda)
+    weight._ensure_validated_for_execution(
+        _stream_int=stream_int,
+        _explicit_stream=cuda_stream is not None,
+    )
+    return resolved_dtype, dtype_name, stream_int
+
+
+def validate_gemv_inputs(
+    x: torch.Tensor,
+    weight: BF12CSRWeight,
+    out: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+    *,
+    cuda_stream: object | None = None,
+) -> tuple[torch.dtype, str]:
+    """Validate operand devices, dtypes, shapes, contiguity, alignment, and aliasing."""
+    resolved_dtype, dtype_name, _ = _validate_gemv_inputs_with_stream(
+        x,
+        weight,
+        out=out,
+        output_dtype=output_dtype,
+        cuda_stream=cuda_stream,
+    )
     return resolved_dtype, dtype_name
 
 
@@ -302,14 +607,17 @@ class BF12CSRGemvKernel:
         const_lut: tuple[int, int, int, int] | None = None,
     ):
         n, k = validate_weight_geometry(n, k)
-        if int(max_rows) <= 0:
-            raise ValueError(f"max_rows must be positive, got {max_rows}")
+        max_rows = _require_exact_int("max_rows", max_rows)
+        if max_rows <= 0 or max_rows > MAX_SINGLE_LAUNCH_M:
+            raise ValueError(
+                f"max_rows must be in [1, {MAX_SINGLE_LAUNCH_M}], got {max_rows}"
+            )
         warps_per_n, n_groups, smem_m_tiles = validate_schedule(
             (warps_per_n, n_groups, smem_m_tiles)
         )
         self.n = n
         self.k = k
-        self.max_rows = int(max_rows)
+        self.max_rows = max_rows
         self.max_m_tiles = (self.max_rows + 7) // 8
         self.chunks = self.k // BF12_CHUNK_K
         self.warps_per_n = min(warps_per_n, self.chunks)
@@ -326,9 +634,16 @@ class BF12CSRGemvKernel:
                 f"schedule {(warps_per_n, n_groups, smem_m_tiles)!r} requires "
                 f"{smem_bytes} bytes of static SMEM, exceeding {BF12_MAX_STATIC_SMEM_BYTES}"
             )
-        self.const_lut = (
-            None if const_lut is None else tuple(int(v) & 0xFFFFFFFF for v in const_lut)
-        )
+        if const_lut is None:
+            self.const_lut = None
+        else:
+            if isinstance(const_lut, (str, bytes, bytearray)) or len(const_lut) != 4:
+                raise ValueError("const_lut must be a 4-tuple of uint32 words")
+            self.const_lut = tuple(
+                _validate_lut_word(f"const_lut[{idx}]", word)
+                for idx, word in enumerate(const_lut)
+            )
+            _validate_lut_outlier_slot("const_lut[3]", self.const_lut[3])
 
     def _shared_storage_cls(self):
         class SharedStorage:
@@ -909,12 +1224,24 @@ class BF12CSRGemvKernel:
                     cute.arch.sync_threads()
 
 
-def _resolve_stream(cuda_stream: object | None) -> cuda.CUstream:
+def _resolve_stream(
+    cuda_stream: object | None,
+    ordinal: int,
+) -> cuda.CUstream:
     if cuda_stream is None:
-        return current_cuda_stream()
-    if isinstance(cuda_stream, cuda.CUstream):
-        return cuda_stream
-    return cuda_stream_from_int_or_current(cuda_stream_to_int(cuda_stream))
+        stream_obj = torch.cuda.current_stream(torch.device("cuda", ordinal))
+        raw_int = _normalize_and_validate_cuda_stream(
+            stream_obj, ordinal, cuda_driver=cuda
+        )
+        return cuda.CUstream(raw_int)
+    raw_int = _normalize_and_validate_cuda_stream(
+        cuda_stream, ordinal, cuda_driver=cuda
+    )
+    return (
+        cuda_stream
+        if isinstance(cuda_stream, cuda.CUstream)
+        else cuda.CUstream(raw_int)
+    )
 
 
 @program_cache
@@ -929,8 +1256,9 @@ def _compile_bf12_csr_gemv_cached(
     smem_m_tiles: int,
     const_lut: tuple[int, int, int, int] | None,
 ):
-    _, out_ctype, out_elem_size = _SUPPORTED_OUTPUT_DTYPES[output_dtype]
+    out_torch_dtype, out_ctype, out_elem_size = _SUPPORTED_OUTPUT_DTYPES[output_dtype]
     chunk_cap = int(max_m_tiles) * 8
+    target_device = torch.device("cuda", ordinal)
 
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_packed = make_ptr(Uint8, 32, cute.AddressSpace.gmem, assumed_align=32)
@@ -962,7 +1290,7 @@ def _compile_bf12_csr_gemv_cached(
             Uint32(0),
             Uint32(0),
             Uint32(0),
-            current_cuda_stream(),
+            cuda.CUstream(0),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.bf12_csr_gemv",
                 4,
@@ -979,7 +1307,7 @@ def _compile_bf12_csr_gemv_cached(
             ),
         )
 
-    def run(
+    def _run_unchecked(
         x: torch.Tensor,
         packed_dense: torch.Tensor,
         csr_row_ptr: torch.Tensor,
@@ -991,6 +1319,8 @@ def _compile_bf12_csr_gemv_cached(
         lut3: int,
         *,
         cuda_stream: object | None = None,
+        _stream_int: int | None = None,
+        bump_version: bool = False,
     ) -> torch.Tensor:
         rows = int(x.shape[0])
         if rows == 0:
@@ -1008,15 +1338,19 @@ def _compile_bf12_csr_gemv_cached(
         col_val_ptr = make_ptr(
             Uint32, csr_col_val.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
         )
-        u_lut0 = Uint32(int(lut0) & 0xFFFFFFFF)
-        u_lut1 = Uint32(int(lut1) & 0xFFFFFFFF)
-        u_lut2 = Uint32(int(lut2) & 0xFFFFFFFF)
-        u_lut3 = Uint32(int(lut3) & 0xFFFFFFFF)
+        u_lut0 = Uint32(lut0)
+        u_lut1 = Uint32(lut1)
+        u_lut2 = Uint32(lut2)
+        u_lut3 = Uint32(lut3)
         i_x_stride = Int64(x_stride)
         i_out_stride = Int64(out_stride)
 
         with torch.cuda.device(ordinal):
-            cu_stream = _resolve_stream(cuda_stream)
+            cu_stream = (
+                cuda.CUstream(_stream_int)
+                if _stream_int is not None
+                else _resolve_stream(cuda_stream, ordinal)
+            )
             if rows <= chunk_cap:
                 run_compiled(
                     raw,
@@ -1084,8 +1418,57 @@ def _compile_bf12_csr_gemv_cached(
                         ),
                     )
                     offset += chunk_rows
+        if bump_version:
+            torch.autograd.graph.increment_version(out)
         return out
 
+    def run(
+        x: torch.Tensor,
+        packed_dense: torch.Tensor,
+        csr_row_ptr: torch.Tensor,
+        csr_col_val: torch.Tensor,
+        out: torch.Tensor,
+        lut0: int,
+        lut1: int,
+        lut2: int,
+        lut3: int,
+        *,
+        cuda_stream: object | None = None,
+    ) -> torch.Tensor:
+        if out is None:
+            raise TypeError("out must be a torch.Tensor")
+        luts, stream_int = _validate_raw_operands(
+            x,
+            packed_dense,
+            csr_row_ptr,
+            csr_col_val,
+            out,
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            expected_n=n,
+            expected_k=k,
+            expected_output_dtype=out_torch_dtype,
+            expected_device=target_device,
+            expected_lut_u32=const_lut,
+            cuda_stream=cuda_stream,
+        )
+        return _run_unchecked(
+            x,
+            packed_dense,
+            csr_row_ptr,
+            csr_col_val,
+            out,
+            luts[0],
+            luts[1],
+            luts[2],
+            luts[3],
+            _stream_int=stream_int,
+            bump_version=True,
+        )
+
+    run._run_unchecked = _run_unchecked
     return attach_programs(run, raw)
 
 
@@ -1105,11 +1488,15 @@ def compile_bf12_csr_gemv(
     compile-time immediate operands in PTX ``prmt.b32`` instructions for peak
     throughput.  When ``exp_lut`` is ``None``, a single LUT-agnostic binary is
     compiled that reads the table from runtime kernel arguments.
+
+    Callers must pass finite activations ``x``; dense MMA multiplies outlier
+    slots by ``0.0`` before the CSR outlier pass adds the exact outlier terms,
+    so non-finite activations at CSR outlier coordinates can produce ``NaN``.
     """
     n, k = validate_weight_geometry(out_features, in_features)
-    rows = int(max_rows)
-    if rows <= 0:
-        raise ValueError(f"max_rows must be positive, got {rows}")
+    rows = _require_exact_int("max_rows", max_rows)
+    if not 0 < rows < (1 << 31):
+        raise ValueError(f"max_rows must be positive and fit Int32, got {rows}")
     dtype_name, _ = normalize_output_dtype(output_dtype)
     const_lut = None if exp_lut is None else pack_exp_lut_u32(exp_lut)
     capped_rows = min(rows, MAX_SINGLE_LAUNCH_M)
@@ -1129,14 +1516,21 @@ def compile_bf12_csr_gemv(
             f"{smem_bytes} bytes of static SMEM, exceeding {BF12_MAX_STATIC_SMEM_BYTES}"
         )
     if device is None:
-        ordinal = torch.cuda.current_device()
+        ordinal = _validate_cuda_ordinal(torch.cuda.current_device(), name="device")
+    elif isinstance(device, bool):
+        raise TypeError("device must be a CUDA device, int ordinal, str, or None")
     elif isinstance(device, int):
-        ordinal = device
+        ordinal = _validate_cuda_ordinal(device, name="device")
+    elif isinstance(device, str):
+        parsed = _parse_cuda_device_string_ordinal(device, name="device")
+        raw_ordinal = torch.cuda.current_device() if parsed is None else parsed
+        ordinal = _validate_cuda_ordinal(raw_ordinal, name="device")
     else:
         dev = torch.device(device)
         if dev.type != "cuda":
             raise ValueError(f"device must be a CUDA device, got {dev}")
-        ordinal = torch.cuda.current_device() if dev.index is None else dev.index
+        raw_ordinal = torch.cuda.current_device() if dev.index is None else dev.index
+        ordinal = _validate_cuda_ordinal(raw_ordinal, name="device")
     return _compile_bf12_csr_gemv_cached(
         ordinal,
         n,

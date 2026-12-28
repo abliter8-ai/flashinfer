@@ -64,11 +64,21 @@ from b12x.attention.paged.forward_paged import (
     _make_payload_memrange,
     _mask_pv_bf16_pair_windowed,
     _max_nan_f32,
-    _paged_kv_tma_plane_layout,
-    _paged_kv_tma_plane_stage_layout,
 )
 
 from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
+from .._shared._relative_prep import (
+    fixed_kv_tma_plane_layout as _relative_kv_tma_plane_layout,
+    fixed_kv_tma_plane_stage_layout as _relative_kv_tma_plane_stage_layout,
+)
+from ._tuning import (
+    MAX_Q_PER_REQ,
+    _MAX_GRID_YZ,
+    _MAX_INT32,
+    _MAX_MIN_TILES_PER_SPLIT,
+    _require_exact_bool,
+    _require_exact_int,
+)
 
 LOG2_E = 1.4426950408889634
 LN_2 = 0.6931471805599453
@@ -77,6 +87,20 @@ LN_2 = 0.6931471805599453
 @cute.jit
 def _sigmoid_f32(x: Float32) -> Float32:
     return Float32(1.0) / (Float32(1.0) + _exp2_approx_ftz_f32(-x * Float32(LOG2_E)))
+
+
+@cute.jit
+def _load_sink_f32(mSink: cute.Tensor, q_row: Int32, head: Int32) -> Float32:
+    mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
+    sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
+    s_u32 = ld_global_nc_u16_zext_u32(
+        get_ptr_as_int64(
+            mSinkBytes,
+            Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
+            + Int64(head) * Int64(2),
+        )
+    )
+    return u32_as_f32(s_u32 << Uint32(16))
 
 
 def _make_4d_kv_tma_source(t: cute.Tensor):
@@ -353,33 +377,75 @@ class RelativeDecodeKernel:
         num_consumer_warps: int = 4,
         min_tiles_per_split: int = 2,
     ):
+        group_size = _require_exact_int("group_size", group_size)
+        max_q_per_req = _require_exact_int("max_q_per_req", max_q_per_req)
+        head_dim = _require_exact_int("head_dim", head_dim)
+        is_window = _require_exact_bool("is_window", is_window)
+        commit_ring = _require_exact_bool("commit_ring", commit_ring)
+        page_or_window = _require_exact_int("page_or_window", page_or_window)
+        window_left = _require_exact_int("window_left", window_left)
+        rel_extent = _require_exact_int("rel_extent", rel_extent)
+        split_kv = _require_exact_bool("split_kv", split_kv)
+        stage_rows = _require_exact_int("stage_rows", stage_rows)
+        num_stages = _require_exact_int("num_stages", num_stages)
+        num_consumer_warps = _require_exact_int(
+            "num_consumer_warps", num_consumer_warps
+        )
+        min_tiles_per_split = _require_exact_int(
+            "min_tiles_per_split", min_tiles_per_split
+        )
         if head_dim != 128:
             raise ValueError("RelativeDecodeKernel requires head_dim == 128")
+        if not 1 <= group_size <= _MAX_GRID_YZ:
+            raise ValueError(f"group_size must be in [1, {_MAX_GRID_YZ}]")
+        if page_or_window <= 0 or page_or_window > _MAX_INT32:
+            raise ValueError(f"page_or_window must be in [1, {_MAX_INT32}]")
         if stage_rows != 16 or page_or_window % stage_rows != 0:
             raise ValueError(
                 f"unsupported stage_rows={stage_rows} for page_or_window={page_or_window}"
             )
-        if max_q_per_req < 1 or max_q_per_req > 16:
-            raise ValueError("max_q_per_req must be in 1..16")
+        if not 1 <= max_q_per_req <= MAX_Q_PER_REQ:
+            raise ValueError(f"max_q_per_req must be in 1..{MAX_Q_PER_REQ}")
+        if not 1 <= rel_extent <= _MAX_INT32:
+            raise ValueError(f"rel_extent must be in [1, {_MAX_INT32}]")
+        if is_window:
+            if window_left < 0 or window_left >= page_or_window:
+                raise ValueError(
+                    "window_left must be in [0, page_or_window) for windowed layers"
+                )
+            if commit_ring and window_left + max_q_per_req > page_or_window:
+                raise ValueError(
+                    "windowed ring commit requires window_left + max_q_per_req <= page_or_window"
+                )
+        elif window_left != -1:
+            raise ValueError("window_left must be -1 for paged full-attention layers")
+        if num_stages < 1:
+            raise ValueError("num_stages must be >= 1")
+        if not 1 <= num_consumer_warps <= 8:
+            raise ValueError("num_consumer_warps must be in [1, 8]")
+        if not 1 <= min_tiles_per_split <= _MAX_MIN_TILES_PER_SPLIT:
+            raise ValueError(
+                f"min_tiles_per_split must be in [1, {_MAX_MIN_TILES_PER_SPLIT}]"
+            )
         rows_cap = group_size * max_q_per_req
         if (rows_cap + 15) // 16 > num_consumer_warps:
             raise ValueError(
                 f"row capacity {rows_cap} exceeds {num_consumer_warps} consumer warps"
             )
-        self.group_size = int(group_size)
-        self.max_q_per_req = int(max_q_per_req)
-        self.head_dim = int(head_dim)
-        self.is_window = bool(is_window)
-        self.commit_ring = bool(commit_ring)
-        self.page_or_window = int(page_or_window)
-        self.window_left = int(window_left)
-        self.rel_extent = int(rel_extent)
-        self.split_kv = bool(split_kv)
-        self.stage_rows = int(stage_rows)
-        self.num_stages = int(num_stages)
-        self.ncw = int(num_consumer_warps)
+        self.group_size = group_size
+        self.max_q_per_req = max_q_per_req
+        self.head_dim = head_dim
+        self.is_window = is_window
+        self.commit_ring = commit_ring
+        self.page_or_window = page_or_window
+        self.window_left = window_left
+        self.rel_extent = rel_extent
+        self.split_kv = split_kv
+        self.stage_rows = stage_rows
+        self.num_stages = num_stages
+        self.ncw = num_consumer_warps
         self.num_warps = self.ncw + 1
-        self.min_tiles_per_split = int(min_tiles_per_split)
+        self.min_tiles_per_split = min_tiles_per_split
         self.kv_plane_stage_bytes = self.stage_rows * 128
         self.kv_plane_total_bytes = self.num_stages * self.kv_plane_stage_bytes
         self.k_bytes = self.kv_plane_total_bytes
@@ -437,7 +503,7 @@ class RelativeDecodeKernel:
         mQ = _assume_tensor_aligned(mQ)
         mKCacheT = _make_4d_kv_tma_source(mKCache)
         mVCacheT = _make_4d_kv_tma_source(mVCache)
-        plane_layout = _paged_kv_tma_plane_layout(self.stage_rows, 128)
+        plane_layout = _relative_kv_tma_plane_layout(self.stage_rows, 128)
         tma_op = cpasync.CopyBulkTensorTileG2SOp()
         tma_atom_K, tma_tensor_K = cpasync.make_tiled_tma_atom(
             tma_op, mKCacheT, plane_layout, (self.stage_rows, 128), 1
@@ -589,28 +655,54 @@ class RelativeDecodeKernel:
         tile_begin = first_key // Int32(STAGE)
         tile_end = (start + Int32(STAGE - 1)) // Int32(STAGE)
         num_hist_tiles = cutlass.select_(
-            tile_end > tile_begin, tile_end - tile_begin, Int32(0)
+            (start > first_key) and (tile_end > tile_begin),
+            tile_end - tile_begin,
+            Int32(0),
         )
+        tile_end = tile_begin + num_hist_tiles
+        ring_overlap = False
+        if const_expr(self.is_window and self.commit_ring):
+            ring_overlap = (num_hist_tiles > Int32(0)) and (
+                (start + qo_len - tile_begin * Int32(STAGE))
+                > Int32(self.page_or_window)
+            )
 
         active_splits = Int32(1)
         my_tile_lo = tile_begin
         my_tile_hi = tile_end
+        route_boundary_tile = False
         if const_expr(self.split_kv):
             if num_hist_tiles <= Int32(0):
                 active_splits = Int32(1)
                 my_tile_lo = Int32(0)
                 my_tile_hi = Int32(0)
             else:
-                tiles_per_split = (num_hist_tiles + num_splits - Int32(1)) // num_splits
+                # Because window_left + max_q_per_req <= page_or_window, at most the
+                # oldest historical tile (tile_begin) can wrap onto new committed
+                # ring slots (tile_end - 1 is already owned by owns_new). Partition
+                # [tile_begin + 1, tile_end) across all splits and route only
+                # tile_begin to owns_new before sync_threads().
+                split_tile_begin = tile_begin
+                if const_expr(self.is_window and self.commit_ring):
+                    route_boundary_tile = ring_overlap and (num_hist_tiles > Int32(1))
+                    split_tile_begin = cutlass.select_(
+                        route_boundary_tile,
+                        tile_begin + Int32(1),
+                        tile_begin,
+                    )
+                split_hist_tiles = tile_end - split_tile_begin
+                tiles_per_split = (
+                    split_hist_tiles + num_splits - Int32(1)
+                ) // num_splits
                 tiles_per_split = cutlass.select_(
                     tiles_per_split < Int32(self.min_tiles_per_split),
                     Int32(self.min_tiles_per_split),
                     tiles_per_split,
                 )
                 active_splits = (
-                    num_hist_tiles + tiles_per_split - Int32(1)
+                    split_hist_tiles + tiles_per_split - Int32(1)
                 ) // tiles_per_split
-                my_tile_lo = tile_begin + split_idx * tiles_per_split
+                my_tile_lo = split_tile_begin + split_idx * tiles_per_split
                 my_tile_hi = cutlass.select_(
                     my_tile_lo + tiles_per_split < tile_end,
                     my_tile_lo + tiles_per_split,
@@ -619,10 +711,15 @@ class RelativeDecodeKernel:
             if split_idx >= active_splits:
                 _exit_thread()
 
-        ntiles = cutlass.select_(
+        owns_new = split_idx == active_splits - Int32(1)
+        base_ntiles = cutlass.select_(
             my_tile_hi > my_tile_lo, my_tile_hi - my_tile_lo, Int32(0)
         )
-        owns_new = split_idx == active_splits - Int32(1)
+        has_extra_tile = False
+        ntiles = base_ntiles
+        if const_expr(self.is_window and self.commit_ring and self.split_kv):
+            has_extra_tile = route_boundary_tile and owns_new
+            ntiles = base_ntiles + cutlass.select_(has_extra_tile, Int32(1), Int32(0))
 
         group_size = Int32(self.group_size)
         head_base = kv_head_idx * group_size
@@ -691,7 +788,7 @@ class RelativeDecodeKernel:
             state_row_i32 = Int32(mStateRows[request_idx])
 
         if is_producer:
-            plane_stage_layout = _paged_kv_tma_plane_stage_layout(STAGE, 128, S)
+            plane_stage_layout = _relative_kv_tma_plane_stage_layout(STAGE, 128, S)
             plane_elems = S * STAGE * 128
             # Slice 4D TMA tensor [P, 128, Hkv, N] at kv_head_idx -> [P, 128, N]
             mKHead = mKCacheT[None, None, kv_head_idx, None]
@@ -747,7 +844,14 @@ class RelativeDecodeKernel:
                     cute.arch.mbarrier_wait(
                         empty + buf, phase=(use - Int32(1)) & Int32(1)
                     )
-                token_base = (my_tile_lo + t) * Int32(STAGE)
+                tile_id = my_tile_lo + t
+                if const_expr(self.is_window and self.commit_ring and self.split_kv):
+                    tile_id = cutlass.select_(
+                        has_extra_tile and (t == base_ntiles),
+                        tile_begin,
+                        tile_id,
+                    )
+                token_base = tile_id * Int32(STAGE)
                 tile_in_block = Int32(0)
                 block_id = state_row_i32
                 if const_expr(self.is_window):
@@ -856,7 +960,14 @@ class RelativeDecodeKernel:
                 use = j // stages_per_group
                 cute.arch.mbarrier_wait(full_K + buf, phase=use & Int32(1))
                 cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
-                tile_base = (my_tile_lo + t) * Int32(STAGE)
+                tile_id = my_tile_lo + t
+                if const_expr(self.is_window and self.commit_ring and self.split_kv):
+                    tile_id = cutlass.select_(
+                        has_extra_tile and (t == base_ntiles),
+                        tile_begin,
+                        tile_id,
+                    )
+                tile_base = tile_id * Int32(STAGE)
                 tile_tokens = cutlass.select_(
                     tile_base + Int32(STAGE) <= start, Int32(STAGE), start - tile_base
                 )
@@ -1143,31 +1254,16 @@ class RelativeDecodeKernel:
                             mGateBytes = cute.flatten(
                                 cute.recast_tensor(mGate, cutlass.Uint8)
                             )
-                            mSinkBytes = cute.flatten(
-                                cute.recast_tensor(mSink, cutlass.Uint8)
-                            )
                             mGatedBytes = cute.flatten(
                                 cute.recast_tensor(mGated, cutlass.Uint8)
                             )
                             sink_sig = Float32(0.0)
                             if has_mass and d_star > Float32(0.0):
-                                lse_val = m_star + cute.math.log2(
-                                    d_star, fastmath=True
-                                ) * Float32(LN_2)
-                                sink_row = cutlass.select_(
-                                    mSink.shape[0] > Int32(1), q_row, Int32(0)
-                                )
-                                s_u32 = ld_global_nc_u16_zext_u32(
-                                    get_ptr_as_int64(
-                                        mSinkBytes,
-                                        Int64(sink_row)
-                                        * Int64(mSink.stride[0])
-                                        * Int64(2)
-                                        + Int64(head) * Int64(2),
-                                    )
-                                )
+                                sink_val = _load_sink_f32(mSink, q_row, head)
                                 sink_sig = _sigmoid_f32(
-                                    lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                    (m_star - sink_val)
+                                    + cute.math.log2(d_star, fastmath=True)
+                                    * Float32(LN_2)
                                 )
                             gate_row = (
                                 Int64(q_row) * Int64(mGate.stride[0])
@@ -1273,31 +1369,16 @@ class RelativeDecodeKernel:
                                 mGateBytes = cute.flatten(
                                     cute.recast_tensor(mGate, cutlass.Uint8)
                                 )
-                                mSinkBytes = cute.flatten(
-                                    cute.recast_tensor(mSink, cutlass.Uint8)
-                                )
                                 mGatedBytes = cute.flatten(
                                     cute.recast_tensor(mGated, cutlass.Uint8)
                                 )
                                 sink_sig = Float32(0.0)
                                 if has_mass and d_star > Float32(0.0):
-                                    lse_val = m_star + cute.math.log2(
-                                        d_star, fastmath=True
-                                    ) * Float32(LN_2)
-                                    sink_row = cutlass.select_(
-                                        mSink.shape[0] > Int32(1), q_row, Int32(0)
-                                    )
-                                    s_u32 = ld_global_nc_u16_zext_u32(
-                                        get_ptr_as_int64(
-                                            mSinkBytes,
-                                            Int64(sink_row)
-                                            * Int64(mSink.stride[0])
-                                            * Int64(2)
-                                            + Int64(head) * Int64(2),
-                                        )
-                                    )
+                                    sink_val = _load_sink_f32(mSink, q_row, head)
                                     sink_sig = _sigmoid_f32(
-                                        lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                        (m_star - sink_val)
+                                        + cute.math.log2(d_star, fastmath=True)
+                                        * Float32(LN_2)
                                     )
                                 gate_row = (
                                     Int64(q_row) * Int64(mGate.stride[0])
@@ -1436,27 +1517,12 @@ class RelativeDecodeKernel:
                                     + Int64(split_idx) * Int64(mOPart.stride[2])
                                 ) * Int64(4)
                             else:
-                                mSinkBytes = cute.flatten(
-                                    cute.recast_tensor(mSink, cutlass.Uint8)
-                                )
                                 if has_mass and d_star > Float32(0.0):
-                                    lse_val = m_star + cute.math.log2(
-                                        d_star, fastmath=True
-                                    ) * Float32(LN_2)
-                                    sink_row = cutlass.select_(
-                                        mSink.shape[0] > Int32(1), q_row, Int32(0)
-                                    )
-                                    s_u32 = ld_global_nc_u16_zext_u32(
-                                        get_ptr_as_int64(
-                                            mSinkBytes,
-                                            Int64(sink_row)
-                                            * Int64(mSink.stride[0])
-                                            * Int64(2)
-                                            + Int64(head) * Int64(2),
-                                        )
-                                    )
+                                    sink_val = _load_sink_f32(mSink, q_row, head)
                                     sink_sig = _sigmoid_f32(
-                                        lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                        (m_star - sink_val)
+                                        + cute.math.log2(d_star, fastmath=True)
+                                        * Float32(LN_2)
                                     )
                                 gate_row = (
                                     Int64(q_row) * Int64(mGate.stride[0])
@@ -1592,18 +1658,60 @@ class RelativeDecodeMergeKernel:
         num_q_heads: int = 24,
         max_q_per_req: int = 1,
         is_window: bool = True,
+        commit_ring: bool = True,
+        page_or_window: int = 1024,
         window_left: int = 1023,
         stage_rows: int = 16,
         min_tiles_per_split: int = 2,
         warps_per_row: int = 4,
     ):
-        self.num_q_heads = int(num_q_heads)
-        self.max_q_per_req = int(max_q_per_req)
-        self.is_window = bool(is_window)
-        self.window_left = int(window_left)
-        self.stage_rows = int(stage_rows)
-        self.min_tiles_per_split = int(min_tiles_per_split)
-        self.warps_per_row = int(warps_per_row)
+        num_q_heads = _require_exact_int("num_q_heads", num_q_heads)
+        max_q_per_req = _require_exact_int("max_q_per_req", max_q_per_req)
+        is_window = _require_exact_bool("is_window", is_window)
+        commit_ring = _require_exact_bool("commit_ring", commit_ring)
+        page_or_window = _require_exact_int("page_or_window", page_or_window)
+        window_left = _require_exact_int("window_left", window_left)
+        stage_rows = _require_exact_int("stage_rows", stage_rows)
+        min_tiles_per_split = _require_exact_int(
+            "min_tiles_per_split", min_tiles_per_split
+        )
+        warps_per_row = _require_exact_int("warps_per_row", warps_per_row)
+        if not 1 <= num_q_heads <= _MAX_GRID_YZ:
+            raise ValueError(f"num_q_heads must be in [1, {_MAX_GRID_YZ}]")
+        if not 1 <= max_q_per_req <= MAX_Q_PER_REQ:
+            raise ValueError(f"max_q_per_req must be in 1..{MAX_Q_PER_REQ}")
+        if page_or_window <= 0 or page_or_window > _MAX_INT32:
+            raise ValueError(f"page_or_window must be in [1, {_MAX_INT32}]")
+        if stage_rows != 16 or page_or_window % stage_rows != 0:
+            raise ValueError(
+                f"unsupported stage_rows={stage_rows} for page_or_window={page_or_window}"
+            )
+        if is_window:
+            if window_left < 0 or window_left >= page_or_window:
+                raise ValueError(
+                    "window_left must be in [0, page_or_window) for windowed layers"
+                )
+            if commit_ring and window_left + max_q_per_req > page_or_window:
+                raise ValueError(
+                    "windowed ring commit requires window_left + max_q_per_req <= page_or_window"
+                )
+        elif window_left != -1:
+            raise ValueError("window_left must be -1 for paged full-attention layers")
+        if not 1 <= min_tiles_per_split <= _MAX_MIN_TILES_PER_SPLIT:
+            raise ValueError(
+                f"min_tiles_per_split must be in [1, {_MAX_MIN_TILES_PER_SPLIT}]"
+            )
+        if not 1 <= warps_per_row <= 32:
+            raise ValueError("warps_per_row must be in [1, 32]")
+        self.num_q_heads = num_q_heads
+        self.max_q_per_req = max_q_per_req
+        self.is_window = is_window
+        self.commit_ring = commit_ring
+        self.page_or_window = page_or_window
+        self.window_left = window_left
+        self.stage_rows = stage_rows
+        self.min_tiles_per_split = min_tiles_per_split
+        self.warps_per_row = warps_per_row
 
     def _get_shared_storage_cls(self):
         class SharedStorage:
@@ -1688,17 +1796,34 @@ class RelativeDecodeMergeKernel:
         tile_begin = first_key // Int32(STAGE)
         tile_end = (start + Int32(STAGE - 1)) // Int32(STAGE)
         num_hist_tiles = cutlass.select_(
-            tile_end > tile_begin, tile_end - tile_begin, Int32(0)
+            (start > first_key) and (tile_end > tile_begin),
+            tile_end - tile_begin,
+            Int32(0),
         )
+        tile_end = tile_begin + num_hist_tiles
+        ring_overlap = False
+        if const_expr(self.is_window and self.commit_ring):
+            ring_overlap = (num_hist_tiles > Int32(0)) and (
+                (start + qo_len - tile_begin * Int32(STAGE))
+                > Int32(self.page_or_window)
+            )
         active = Int32(1)
         if num_hist_tiles > Int32(0):
-            tiles_per_split = (num_hist_tiles + num_splits - Int32(1)) // num_splits
+            split_tile_begin = tile_begin
+            if const_expr(self.is_window and self.commit_ring):
+                split_tile_begin = cutlass.select_(
+                    ring_overlap and (num_hist_tiles > Int32(1)),
+                    tile_begin + Int32(1),
+                    tile_begin,
+                )
+            split_hist_tiles = tile_end - split_tile_begin
+            tiles_per_split = (split_hist_tiles + num_splits - Int32(1)) // num_splits
             tiles_per_split = cutlass.select_(
                 tiles_per_split < Int32(self.min_tiles_per_split),
                 Int32(self.min_tiles_per_split),
                 tiles_per_split,
             )
-            active = (num_hist_tiles + tiles_per_split - Int32(1)) // tiles_per_split
+            active = (split_hist_tiles + tiles_per_split - Int32(1)) // tiles_per_split
         q_row = q_start + token_local
         log2_e = Float32(LOG2_E)
 
@@ -1828,16 +1953,7 @@ class RelativeDecodeMergeKernel:
             if m_row != -Float32.inf and s_row > Float32(0.0):
                 inv_s = Float32(1.0) / s_row
                 lse = m_row + cute.math.log2(s_row, fastmath=True) * Float32(LN_2)
-                mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
-                sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-                s_u32 = ld_global_nc_u16_zext_u32(
-                    get_ptr_as_int64(
-                        mSinkBytes,
-                        Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
-                        + Int64(head) * Int64(2),
-                    )
-                )
-                sink_sig = _sigmoid_f32(lse - u32_as_f32(s_u32 << Uint32(16)))
+                sink_sig = _sigmoid_f32(lse - _load_sink_f32(mSink, q_row, head))
             mGateBytes = cute.flatten(cute.recast_tensor(mGate, cutlass.Uint8))
             mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
             gate_ptr = get_ptr_as_int64(

@@ -6,6 +6,7 @@ import torch
 
 from b12x._lib.gating import default_is_supported
 from b12x.preparation import Plan
+from b12x.preparation._tracing import resolve_fake_plan_handle
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from . import META
@@ -56,12 +57,17 @@ def run(
     ``[pages, page_size, Hkv, Dk//2 or Dv//2]`` (8-byte aligned) paired with
     ``k_scales``/``v_scales`` block-16 E4M3 scales
     ``[pages, page_size, Hkv, Dk//16 or Dv//16]`` (byte-aligned, ``uint8``
-    or ``float8_e4m3fn``). Nonoverlapping strided views are supported.
+    or ``float8_e4m3fn``). Nonoverlapping strided views and page-disjoint
+    interleaved circular cache views (such as ``window_pages()`` /
+    ``ring_pages()`` over shared continuation backing) are supported.
     ``slot_mapping`` is contiguous int64 ``[T]`` containing
     ``page * page_size + offset``. Negative and out-of-capacity destinations
     are skipped; live destinations must be distinct. Padded source rows must
     still have valid storage. Source and destination storage must not overlap,
-    and K/V destination elements must be disjoint.
+    and same-page K/V destination elements must be disjoint. When circular
+    views alias across distinct page indices (e.g., ``k_cache[p + window_pages]``
+    aliasing ``v_cache[p]``), live ``slot_mapping`` pages in a single call must
+    not cross-alias K and V across tokens.
 
     FP8 caches store saturating E4M3 ``x / scale`` with one device float32
     scale per K/V cache. Scales must be finite and positive. Their values and
@@ -130,19 +136,18 @@ def run(
     )
 
 
-def _resolve_fake_plan(plan_handle: int, *, scaled: bool):
-    plan = plan_from_handle(int(plan_handle))
-    if not isinstance(plan, Plan):
-        raise TypeError(
-            f"attention.paged_kv_write requires a Plan, got {type(plan).__name__}"
-        )
-    if plan.component_id != "attention.paged_kv_write":
-        raise ValueError(
-            f"plan belongs to {plan.component_id}, not attention.paged_kv_write"
-        )
+def _resolve_fake_plan(plan_handle: int, *, scaled: bool, key: torch.Tensor):
+    plan = resolve_fake_plan_handle(
+        plan_handle, component_id="attention.paged_kv_write"
+    )
+    if plan is None:
+        if not isinstance(key, torch.Tensor):
+            raise TypeError(f"key must be a torch.Tensor, got {type(key).__name__}")
+        device = key.device
+        if device.type not in ("cuda", "meta"):
+            raise ValueError("paged KV writes require a CUDA device")
+        return None, device, True, False
     prepared = plan._prepared
-    if prepared is not None and prepared.closed:
-        raise RuntimeError("attention.paged_kv_write plan resources have been released")
     if prepared is not None:
         device = prepared.state.device
         dummy = prepared.state.dummy_scale
@@ -210,10 +215,10 @@ def _write_fake(
     from ._preparation import validate_static_operands
 
     plan, device, has_fallback_dummy, fallback_dummy_requires_grad = _resolve_fake_plan(
-        plan_handle, scaled=False
+        plan_handle, scaled=False, key=key
     )
     validate_static_operands(
-        plan.query,
+        None if plan is None else plan.query,
         device,
         key=key,
         value=value,
@@ -269,9 +274,9 @@ def _write_scaled_fake(
 ) -> None:
     from ._preparation import validate_static_operands
 
-    plan, device, _, _ = _resolve_fake_plan(plan_handle, scaled=True)
+    plan, device, _, _ = _resolve_fake_plan(plan_handle, scaled=True, key=key)
     validate_static_operands(
-        plan.query,
+        None if plan is None else plan.query,
         device,
         key=key,
         value=value,

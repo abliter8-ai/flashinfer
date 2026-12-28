@@ -1228,6 +1228,7 @@ def test_paged_forward_merge_output_alignment_and_prepared_replay(monkeypatch):
             relative_attention_bias=None,
             relative_bias_factors=None,
             relative_bias_projection=None,
+            plan=None,
         )
 
     recorded_aligns: list[tuple[int, int]] = []
@@ -1246,7 +1247,7 @@ def test_paged_forward_merge_output_alignment_and_prepared_replay(monkeypatch):
     monkeypatch.setattr(
         pf,
         "select_paged_forward_traits_from_plan",
-        lambda plan: SimpleNamespace(
+        lambda plan, **kw: SimpleNamespace(
             cta_tile_q=16,
             cta_tile_kv=64,
             num_mma_q=1,

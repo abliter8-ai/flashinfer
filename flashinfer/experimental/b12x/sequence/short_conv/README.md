@@ -22,13 +22,15 @@ For kernel size `K`, dilation `d`, and speculative capacity `S`, history has
 shape `[slots, channels, d * (K - 1) + S]` in chronological order. Prefill
 commits every query row. Decode commits its first row and retains the remaining
 speculative inputs in the tail. The next call reads a history window beginning
-at `num_accepted_tokens - 1`; ordinary decode uses one. Fresh flags ignore dirty
-history. Negative slots produce zero output and never mutate state; zero-token
-requests leave their entire state untouched. Padded output rows are zeroed.
+at `max(num_accepted_tokens - 1, 0)` (values `<= 1` clamp to zero rollback);
+ordinary decode uses one. Fresh flags ignore dirty history. Negative slots
+produce zero output and never mutate state; zero-token requests leave their
+entire state untouched. Padded output rows are zeroed.
 
 The caller guarantees bounded device counts, monotone query boundaries spanning
-the live token range, valid accepted counts, and unique in-range nonnegative
-state slots. Inactive metadata may contain arbitrary values. Input, output,
+the live token range, valid accepted counts (values `<= 1` clamp to zero
+rollback), and unique in-range nonnegative state slots. Inactive metadata may
+contain arbitrary values. Input, output,
 history, and scratch must not alias. Prepared plans, graph operands, and scratch
 must remain alive until replay has drained.
 

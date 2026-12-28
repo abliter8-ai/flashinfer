@@ -25,6 +25,7 @@ from ._layout import (
     MATH_WARPS_PER_QUERY,
     SmemLayout,
     get_shared_storage_cls,
+    make_smem_layout,
 )
 from ._math import (
     mask_and_scale,
@@ -36,6 +37,7 @@ from ._math import (
     stage_absorbed_query,
     write_partial_or_final,
 )
+from .planner import _MAX_GRID_YZ, _MAX_INT32, _require_exact_bool, _require_exact_int
 
 
 @dsl_user_op
@@ -71,18 +73,56 @@ class DenseMlaForwardKernel:
         window_size: int | None,
         causal: bool = True,
     ):
+        if not isinstance(layout, SmemLayout):
+            raise TypeError("layout must be SmemLayout")
+        page_size = _require_exact_int("page_size", page_size)
+        num_heads = _require_exact_int("num_heads", num_heads)
+        num_splits = _require_exact_int("num_splits", num_splits)
+        chunks_per_split = _require_exact_int("chunks_per_split", chunks_per_split)
+        query_tile = _require_exact_int("query_tile", query_tile)
+        fp8 = _require_exact_bool("fp8", fp8)
+        qk_dim = _require_exact_int("qk_dim", qk_dim)
+        value_dim = _require_exact_int("value_dim", value_dim)
+        causal = _require_exact_bool("causal", causal)
+        if window_size is not None:
+            window_size = _require_exact_int("window_size", window_size)
+            if window_size <= 0 or window_size > _MAX_INT32:
+                raise ValueError("window_size must be positive or None")
+        if (
+            page_size <= 0
+            or page_size > _MAX_INT32
+            or (page_size != 1 and page_size % 16)
+        ):
+            raise ValueError("page_size must be 1 or a positive multiple of 16")
+        if not 1 <= num_heads <= _MAX_GRID_YZ:
+            raise ValueError(f"num_heads must be in [1, {_MAX_GRID_YZ}]")
+        if not 1 <= num_splits <= _MAX_GRID_YZ:
+            raise ValueError(f"num_splits must be in [1, {_MAX_GRID_YZ}]")
+        if chunks_per_split <= 0:
+            raise ValueError("chunks_per_split must be positive")
+        if query_tile not in (1, 2, 4):
+            raise ValueError("query_tile must be 1, 2, or 4")
+        if (qk_dim, value_dim) not in ((576, 512), (1088, 1024)):
+            raise ValueError("unsupported (qk_dim, value_dim) geometry")
+        expected_layout = make_smem_layout(
+            query_tile=query_tile, fp8=fp8, qk_dim=qk_dim
+        )
+        if layout != expected_layout:
+            raise ValueError(
+                "layout does not match (query_tile, fp8, qk_dim) specialization"
+            )
         self.layout = layout
-        self.page_size = int(page_size)
-        self.num_heads = int(num_heads)
+        self.page_size = page_size
+        self.num_heads = num_heads
         self.head_tiles = (self.num_heads + HEADS_PER_TILE - 1) // HEADS_PER_TILE
-        self.num_splits = int(num_splits)
-        self.chunks_per_split = int(chunks_per_split)
-        self.query_tile = int(query_tile)
-        self.fp8 = bool(fp8)
-        self.qk_dim = int(qk_dim)
-        self.value_dim = int(value_dim)
-        self.window_size = None if window_size is None else int(window_size)
-        self.causal = bool(causal)
+        self.num_splits = num_splits
+        self.chunks_per_split = chunks_per_split
+        self.query_tile = query_tile
+        self.fp8 = fp8
+        self.qk_dim = qk_dim
+        self.value_dim = value_dim
+        self.window_size = window_size
+        self.causal = causal
         self.kv_stages = int(layout.kv_stages)
         self.math_warps = MATH_WARPS_PER_QUERY * self.query_tile
         self.math_threads = self.math_warps * 32

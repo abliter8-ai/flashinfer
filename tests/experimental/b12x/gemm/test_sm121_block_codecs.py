@@ -195,10 +195,10 @@ def test_non_block_codec_recipes_never_use_sm121_block_codec_override(recipe):
 @pytest.mark.parametrize(
     "recipe,m,n,k,expected",
     [
-        ("q8_0", 16, 4096, 2048, (16, 32, 256, 1)),
+        ("q8_0", 16, 4096, 2048, (16, 16, 32, 1, 16, "tc_gemv")),
         ("q8_0", 48, 4096, 2048, (16, 64, 64, 1)),
         ("q8_0", 80, 4096, 2048, (32, 64, 64, 1)),
-        ("q8_0", 16, 2048, 2048, (16, 64, 64, 1)),
+        ("q8_0", 16, 2048, 2048, (16, 16, 32, 1, 16, "tc_gemv")),
         ("q8_0", 48, 2048, 2048, (32, 64, 64, 1)),
         ("q8_0", 80, 3072, 2048, (64, 64, 64, 1)),
         ("iq2_xs", 2, 6144, 1024, (8, 64, 256, 1)),
@@ -219,12 +219,6 @@ def test_sm121_block_codec_default_graph_replay_parity(recipe, m, n, k, expected
     if detect_device(device).identity.compute_capability != (12, 1):
         pytest.skip("requires SM121")
 
-    raw = blocks(n, k, recipe)
-    weight = blockscaled.pack_weight(raw.to(device), recipe=recipe)
-    reference = dequantize_blocks(raw).bfloat16().to(device)
-    source = torch.randn((m, k), dtype=torch.bfloat16, device=device)
-    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
-
     extra = {}
     if len(expected) > 4:
         extra["mma_warps"] = expected[4]
@@ -237,6 +231,19 @@ def test_sm121_block_codec_default_graph_replay_parity(recipe, m, n, k, expected
         split_k=expected[3],
         **extra,
     )
+
+    raw = blocks(n, k, recipe)
+    weight = blockscaled.pack_weight(raw.to(device), recipe=recipe)
+    # Q8_0MultiRowTCGemv (tc_gemv) multiplies unscaled int8 weights in MMA and applies
+    # the FP16 block scale in FP32, whereas the A16 GEMM kernel dequantizes scaled
+    # weights to BF16 before MMA.
+    reference = (
+        dequantize_blocks(raw).float()
+        if expected_cfg.a16_backend == "tc_gemv"
+        else dequantize_blocks(raw).bfloat16()
+    ).to(device)
+    source = torch.randn((m, k), dtype=torch.bfloat16, device=device)
+    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
     with prepared(source, weight, out=out) as plan:
         assert plan.selection.config == expected_cfg
         with kernel_resolution_guard("SM121 BLOCK_CODECS replay"):

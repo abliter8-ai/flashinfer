@@ -135,7 +135,7 @@ def _speculative_decode_short_conv_kernel(
         num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
         for token in range(num_tokens, MAX_TOKENS):
             tl.store(
-                out_ptr + token * CHANNELS + channels.to(tl.int64),
+                out_ptr + token.to(tl.int64) * CHANNELS + channels.to(tl.int64),
                 tl.zeros((BLOCK_C,), tl.bfloat16),
                 mask=channel_mask,
             )
@@ -152,7 +152,9 @@ def _speculative_decode_short_conv_kernel(
         accepted = tl.load(
             num_accepted_tokens_ptr + request, mask=request_live, other=0
         ).to(tl.int32)
-        rollback = tl.where(request_live, tl.minimum(accepted - 1, MAX_SPECULATIVE), 0)
+        rollback = tl.where(
+            request_live, tl.minimum(tl.maximum(accepted, 1) - 1, MAX_SPECULATIVE), 0
+        )
         query_start = tl.load(
             query_start_loc_ptr + request, mask=request_live, other=0
         ).to(tl.int32)
@@ -321,7 +323,7 @@ def _prepare_history_kernel(
         accepted = tl.load(
             num_accepted_tokens_ptr + request, mask=request_live, other=0
         ).to(tl.int32)
-        rollback = tl.minimum(accepted - 1, MAX_SPECULATIVE)
+        rollback = tl.minimum(tl.maximum(accepted, 1) - 1, MAX_SPECULATIVE)
         rollback = tl.where(request_decode, rollback, 0)
     else:
         rollback = tl.zeros((), tl.int32)

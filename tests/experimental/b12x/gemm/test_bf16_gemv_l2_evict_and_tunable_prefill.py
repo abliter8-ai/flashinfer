@@ -92,7 +92,7 @@ def _assert_contract_invariants(q: GemvQuery, device) -> GemvConfig:
 
 def test_schema_versions_and_backward_compatible_decode():
     assert TUNING.config_schema_version == 26
-    assert TUNING.candidate_contract_version == 39
+    assert TUNING.candidate_contract_version == 40
 
     legacy_payload = {
         "backend": "prefill",

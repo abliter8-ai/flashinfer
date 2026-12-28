@@ -24,8 +24,8 @@ if not is_cute_dsl_experimental_available():
 _device = torch.device("cuda") if torch.cuda.is_available() else None
 
 pytestmark = pytest.mark.skipif(
-    _device is None or get_compute_capability(_device) != (12, 0),
-    reason="SM120 FMHA requires SM120 GPU (compute capability 12.0)",
+    _device is None or get_compute_capability(_device) not in ((12, 0), (12, 1)),
+    reason="SM120 FMHA requires SM120 or SM121 GPU (compute capability 12.0 or 12.1)",
 )
 
 from flashinfer.attention.cute_dsl.sm120_fmha import (
@@ -923,3 +923,93 @@ def test_sm120_ragged_valid_head_dim_matches_reference(
         assert torch.isfinite(lse).all()
         torch.testing.assert_close(o, expected_o, **_tol(out_dtype))
         torch.testing.assert_close(lse, expected_lse, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.parametrize(
+    "num_heads,head_dim,seq_lens,is_causal",
+    [
+        pytest.param(16, 64, (196, 316, 388), False, id="dots_ocr-h16-d64-noncausal"),
+        pytest.param(12, 64, (256, 512, 388), False, id="ovis_ocr3-h12-d64-noncausal"),
+        pytest.param(16, 128, (137, 264, 239), False, id="d128-noncausal"),
+        pytest.param(16, 128, (137, 264, 239), True, id="d128-causal"),
+    ],
+)
+def test_sm120_ragged_vision_and_d128_cuda_graph_replay(
+    num_heads, head_dim, seq_lens, is_causal
+):
+    """Verify FP8 ragged FMHA numerical parity and zero-allocation CUDA Graph replay."""
+    torch.manual_seed(121)
+    total_tokens = sum(seq_lens)
+    cu = torch.tensor(
+        [0, *[sum(seq_lens[: i + 1]) for i in range(len(seq_lens))]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    max_seqlen = max(seq_lens)
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    out_dtype = torch.bfloat16
+
+    q = _make_fp8((total_tokens, num_heads, head_dim))
+    k = _make_fp8((total_tokens, num_heads, head_dim))
+    v = _make_fp8((total_tokens, num_heads, head_dim))
+    o = torch.full(
+        (total_tokens, num_heads, head_dim),
+        float("nan"),
+        dtype=out_dtype,
+        device="cuda",
+    )
+
+    def run():
+        sm120_fmha_fp8_ragged_prefill(
+            q,
+            k,
+            v,
+            o,
+            cu,
+            cu,
+            max_seqlen_q=max_seqlen,
+            is_causal=is_causal,
+            sm_scale=sm_scale,
+        )
+
+    # Warm up compilation outside graph capture, then verify NaN output is overwritten.
+    run()
+    torch.cuda.synchronize()
+    assert torch.isfinite(o).all()
+
+    o.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    torch.cuda.synchronize()
+
+    # Mutate inputs in place, refill output with NaN, and verify zero allocations on replay.
+    q.copy_(_make_fp8((total_tokens, num_heads, head_dim)))
+    k.copy_(_make_fp8((total_tokens, num_heads, head_dim)))
+    v.copy_(_make_fp8((total_tokens, num_heads, head_dim)))
+    o.fill_(float("nan"))
+    torch.cuda.synchronize()
+
+    alloc_before = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+    mem_before = torch.cuda.memory_allocated()
+    graph.replay()
+    torch.cuda.synchronize()
+    alloc_after = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+    mem_after = torch.cuda.memory_allocated()
+
+    assert alloc_after == alloc_before
+    assert mem_after == mem_before
+    assert torch.isfinite(o).all()
+
+    offset = 0
+    for seq_len in seq_lens:
+        end = offset + seq_len
+        ref = _ref_fmha(
+            q[offset:end].unsqueeze(0),
+            k[offset:end].unsqueeze(0),
+            v[offset:end].unsqueeze(0),
+            sm_scale,
+            is_causal,
+        )[0].to(out_dtype)
+        torch.testing.assert_close(o[offset:end], ref, **_tol(out_dtype))
+        offset = end

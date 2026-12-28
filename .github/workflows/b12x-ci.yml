@@ -1,10 +1,11 @@
 # b12x CPU CI for local-inference-lab/flashinfer.
 #
-# Runs three parallel jobs on GitHub-hosted ubuntu-24.04 runners:
+# Runs parallel jobs on GitHub-hosted ubuntu-24.04 runners:
 # 1. lint: Python syntax and fatal ruff checks across b12x, ruff lint/format on
 #    PR-modified Python files, and stdlib architecture/pipeline-fencing tests.
-# 2. cpu-contracts-and-ops: Experimental containment, CSF encoder, and b12x CPU
-#    contracts, cache, registry, reference, and op tests under CUDA_VISIBLE_DEVICES="".
+# 2. cpu-contracts-and-ops (4 parallel shards): Experimental containment, CSF
+#    encoder, and b12x CPU contracts, cache, registry, reference, and op tests
+#    under CUDA_VISIBLE_DEVICES="".
 # 3. cpu-preparation: b12x preparation, compile-key, discovery, and tuning-policy
 #    tests under CUDA_VISIBLE_DEVICES="".
 #
@@ -80,6 +81,7 @@ jobs:
           mapfile -d '' -t changed_py < <(
             git diff -z --name-only --diff-filter=ACMR "${base_ref}" HEAD -- '*.py' '*.pyi'
           )
+          wait "$!"
           if (( ${#changed_py[@]} == 0 )); then
             echo "No added or modified Python files in this pull request."
             exit 0
@@ -100,9 +102,14 @@ jobs:
             -v
 
   cpu-contracts-and-ops:
-    name: b12x CPU contracts & ops
+    name: b12x CPU contracts & ops (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+        total: [4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -153,6 +160,7 @@ jobs:
           .venv-b12x-cpu/bin/python -c "import torch, cutlass, triton, cuda.bindings, tvm_ffi; assert not torch.cuda.is_available(); print('CPU env ready:', torch.__version__, 'cutlass:', cutlass.__version__, 'triton:', triton.__version__)"
 
       - name: Run experimental containment and CSF encoder CPU tests
+        if: matrix.shard == 1
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -178,6 +186,8 @@ jobs:
           HF_HUB_OFFLINE: "1"
           OMP_NUM_THREADS: "1"
           PYTHONPATH: "${{ github.workspace }}:${{ github.workspace }}/flashinfer/experimental/b12x/_compat"
+          B12X_CI_SHARD: "${{ matrix.shard }}"
+          B12X_CI_SHARD_TOTAL: "${{ matrix.total }}"
         run: |
           set -euo pipefail
           test_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/b12x-ops-home.XXXXXX")"
@@ -190,67 +200,100 @@ jobs:
           # lint/ runs in the lint job, preparation/ runs in cpu-preparation, and race/ is GPU-only.
           # Individual ignored modules either require CUDA/SM12x runtime execution or have
           # known CPU-only incompatibilities tracked separately from this workflow.
+          mapfile -d '' -t shard_files < <(
+            .venv-b12x-cpu/bin/python - <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          root = pathlib.Path("tests/experimental/b12x")
+          ignored_dirs = {"lint", "preparation", "race"}
+          ignored_files = {
+              "tests/experimental/b12x/_lib/test_compile_options.py",
+              "tests/experimental/b12x/_lib/test_cutlass_runtime_patches.py",
+              "tests/experimental/b12x/attention/test_attention_mla_kv_cache.py",
+              "tests/experimental/b12x/attention/test_attention_paged_planner.py",
+              "tests/experimental/b12x/attention/test_attention_paged_traits.py",
+              "tests/experimental/b12x/attention/test_compressed_sparse_scratch_bindings.py",
+              "tests/experimental/b12x/attention/test_dsa_indexer_green_ctx.py",
+              "tests/experimental/b12x/attention/test_fused_indexer.py",
+              "tests/experimental/b12x/attention/test_glm_next_mla.py",
+              "tests/experimental/b12x/attention/test_mla_int64_split_offsets.py",
+              "tests/experimental/b12x/attention/test_mla_kernel_bindings.py",
+              "tests/experimental/b12x/attention/test_mla_prefill_topk_container.py",
+              "tests/experimental/b12x/attention/test_paged_prefill_topk_long_context.py",
+              "tests/experimental/b12x/attention/test_qsa_fixed_splits.py",
+              "tests/experimental/b12x/attention/test_selected_paged_geometry.py",
+              "tests/experimental/b12x/attention/test_weighted_representative_score.py",
+              "tests/experimental/b12x/comm/test_island_rs_owner_contract.py",
+              "tests/experimental/b12x/comm/test_pcie.py",
+              "tests/experimental/b12x/comm/test_pcie_dcp_a2a.py",
+              "tests/experimental/b12x/comm/test_pcie_hierarchical.py",
+              "tests/experimental/b12x/comm/test_pcie_preallocation_setup.py",
+              "tests/experimental/b12x/comm/test_pcie_twoshot_unit.py",
+              "tests/experimental/b12x/comm/test_pcie_vocab_argmax.py",
+              "tests/experimental/b12x/comm/test_roce_gid_discovery.py",
+              "tests/experimental/b12x/comm/test_roce_preparation_compile.py",
+              "tests/experimental/b12x/comm/test_runtime_gather_preparation.py",
+              "tests/experimental/b12x/comm/test_tp4_owner_plan_policy.py",
+              "tests/experimental/b12x/gemm/test_autotune_dense_block_fp8_plan.py",
+              "tests/experimental/b12x/gemm/test_block_fp8_dense_search.py",
+              "tests/experimental/b12x/gemm/test_block_fp8_linear_capacity.py",
+              "tests/experimental/b12x/gemm/test_dense_gemm_expected_m.py",
+              "tests/experimental/b12x/gemm/test_gemm_stack.py",
+              "tests/experimental/b12x/gemm/test_launch_custom_ops.py",
+              "tests/experimental/b12x/gemm/test_wo_projection_search_levels.py",
+              "tests/experimental/b12x/loader/test_direct.py",
+              "tests/experimental/b12x/loader/test_gds_checkpoint.py",
+              "tests/experimental/b12x/loader/test_ple_reader.py",
+              "tests/experimental/b12x/loader/test_progress_display.py",
+              "tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py",
+              "tests/experimental/b12x/moe/test_fused_moe_variant_selection.py",
+              "tests/experimental/b12x/moe/test_mx_relu2_routes.py",
+              "tests/experimental/b12x/moe/test_nvfp4_split_dispatch_policy.py",
+              "tests/experimental/b12x/moe/test_router_projection.py",
+              "tests/experimental/b12x/moe/test_sparse_moe_api.py",
+              "tests/experimental/b12x/moe/test_tp_moe_scratch_bindings.py",
+              "tests/experimental/b12x/moe/test_trellismx_p8_dsv41_csf_e2m1.py",
+              "tests/experimental/b12x/moe/test_w4a16_e2e.py",
+              "tests/experimental/b12x/moe/test_w4a8_prefill_m128.py",
+              "tests/experimental/b12x/moe/test_w4a8_rp_inverse_mapping.py",
+              "tests/experimental/b12x/norm/test_hyperconnection.py",
+              "tests/experimental/b12x/quantization/test_csf_blocks_tuning.py",
+              "tests/experimental/b12x/quantization/test_nvfp4_csf_indexed.py",
+              "tests/experimental/b12x/sequence/test_pool_geometry_outside_program_keys.py",
+              "tests/experimental/b12x/test_mxfp4_position_sort.py",
+          }
+          shard = int(os.environ["B12X_CI_SHARD"])
+          total = int(os.environ["B12X_CI_SHARD_TOTAL"])
+          candidates = sorted(
+              p.as_posix()
+              for p in root.rglob("*.py")
+              if (p.name.startswith("test_") or p.name.endswith("_test.py"))
+              and not (
+                  len(parts := p.relative_to(root).parts) > 1
+                  and parts[0] in ignored_dirs
+              )
+              and p.as_posix() not in ignored_files
+          )
+          selected = [p for i, p in enumerate(candidates) if i % total == shard - 1]
+          assert selected, f"empty shard {shard}/{total}"
+          print(
+              f"Shard {shard}/{total}: running {len(selected)} of {len(candidates)} b12x CPU test files",
+              file=sys.stderr,
+          )
+          sys.stdout.write("\0".join(selected) + "\0")
+          PY
+          )
+          wait "$!"
+          if (( ${#shard_files[@]} == 0 )); then
+            echo "Error: shard selection produced no test files." >&2
+            exit 1
+          fi
           .venv-b12x-cpu/bin/python -m pytest \
             --confcutdir=tests/experimental/b12x \
             -n auto --dist loadfile \
-            tests/experimental/b12x \
-            --ignore=tests/experimental/b12x/lint \
-            --ignore=tests/experimental/b12x/preparation \
-            --ignore=tests/experimental/b12x/race \
-            --ignore=tests/experimental/b12x/_lib/test_compile_options.py \
-            --ignore=tests/experimental/b12x/_lib/test_cutlass_runtime_patches.py \
-            --ignore=tests/experimental/b12x/attention/test_attention_mla_kv_cache.py \
-            --ignore=tests/experimental/b12x/attention/test_attention_paged_planner.py \
-            --ignore=tests/experimental/b12x/attention/test_attention_paged_traits.py \
-            --ignore=tests/experimental/b12x/attention/test_compressed_sparse_scratch_bindings.py \
-            --ignore=tests/experimental/b12x/attention/test_dsa_indexer_green_ctx.py \
-            --ignore=tests/experimental/b12x/attention/test_fused_indexer.py \
-            --ignore=tests/experimental/b12x/attention/test_glm_next_mla.py \
-            --ignore=tests/experimental/b12x/attention/test_mla_int64_split_offsets.py \
-            --ignore=tests/experimental/b12x/attention/test_mla_kernel_bindings.py \
-            --ignore=tests/experimental/b12x/attention/test_mla_prefill_topk_container.py \
-            --ignore=tests/experimental/b12x/attention/test_paged_prefill_topk_long_context.py \
-            --ignore=tests/experimental/b12x/attention/test_qsa_fixed_splits.py \
-            --ignore=tests/experimental/b12x/attention/test_selected_paged_geometry.py \
-            --ignore=tests/experimental/b12x/attention/test_weighted_representative_score.py \
-            --ignore=tests/experimental/b12x/comm/test_island_rs_owner_contract.py \
-            --ignore=tests/experimental/b12x/comm/test_pcie.py \
-            --ignore=tests/experimental/b12x/comm/test_pcie_dcp_a2a.py \
-            --ignore=tests/experimental/b12x/comm/test_pcie_hierarchical.py \
-            --ignore=tests/experimental/b12x/comm/test_pcie_preallocation_setup.py \
-            --ignore=tests/experimental/b12x/comm/test_pcie_twoshot_unit.py \
-            --ignore=tests/experimental/b12x/comm/test_pcie_vocab_argmax.py \
-            --ignore=tests/experimental/b12x/comm/test_roce_gid_discovery.py \
-            --ignore=tests/experimental/b12x/comm/test_roce_preparation_compile.py \
-            --ignore=tests/experimental/b12x/comm/test_runtime_gather_preparation.py \
-            --ignore=tests/experimental/b12x/comm/test_tp4_owner_plan_policy.py \
-            --ignore=tests/experimental/b12x/gemm/test_autotune_dense_block_fp8_plan.py \
-            --ignore=tests/experimental/b12x/gemm/test_block_fp8_dense_search.py \
-            --ignore=tests/experimental/b12x/gemm/test_block_fp8_linear_capacity.py \
-            --ignore=tests/experimental/b12x/gemm/test_dense_gemm_expected_m.py \
-            --ignore=tests/experimental/b12x/gemm/test_gemm_stack.py \
-            --ignore=tests/experimental/b12x/gemm/test_launch_custom_ops.py \
-            --ignore=tests/experimental/b12x/gemm/test_wo_projection_search_levels.py \
-            --ignore=tests/experimental/b12x/loader/test_direct.py \
-            --ignore=tests/experimental/b12x/loader/test_gds_checkpoint.py \
-            --ignore=tests/experimental/b12x/loader/test_ple_reader.py \
-            --ignore=tests/experimental/b12x/loader/test_progress_display.py \
-            --ignore=tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py \
-            --ignore=tests/experimental/b12x/moe/test_fused_moe_variant_selection.py \
-            --ignore=tests/experimental/b12x/moe/test_mx_relu2_routes.py \
-            --ignore=tests/experimental/b12x/moe/test_nvfp4_split_dispatch_policy.py \
-            --ignore=tests/experimental/b12x/moe/test_router_projection.py \
-            --ignore=tests/experimental/b12x/moe/test_sparse_moe_api.py \
-            --ignore=tests/experimental/b12x/moe/test_tp_moe_scratch_bindings.py \
-            --ignore=tests/experimental/b12x/moe/test_trellismx_p8_dsv41_csf_e2m1.py \
-            --ignore=tests/experimental/b12x/moe/test_w4a16_e2e.py \
-            --ignore=tests/experimental/b12x/moe/test_w4a8_prefill_m128.py \
-            --ignore=tests/experimental/b12x/moe/test_w4a8_rp_inverse_mapping.py \
-            --ignore=tests/experimental/b12x/norm/test_hyperconnection.py \
-            --ignore=tests/experimental/b12x/quantization/test_csf_blocks_tuning.py \
-            --ignore=tests/experimental/b12x/quantization/test_nvfp4_csf_indexed.py \
-            --ignore=tests/experimental/b12x/sequence/test_pool_geometry_outside_program_keys.py \
-            --ignore=tests/experimental/b12x/test_mxfp4_position_sort.py \
+            "${shard_files[@]}" \
             -q --tb=short -o filterwarnings=ignore
 
   cpu-preparation:

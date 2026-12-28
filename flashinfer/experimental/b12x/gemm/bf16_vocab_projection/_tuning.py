@@ -92,7 +92,7 @@ def _default_config(
         and query.dtype == "bfloat16"
         and query.max_tokens == 1
         and 0 < query.in_features <= MAX_IN_FEATURES
-        and query.out_features >= MIN_TRITON_OUT_FEATURES
+        and MIN_TRITON_OUT_FEATURES <= query.out_features < 2**31
     ):
         return Bf16VocabProjectionConfig(
             backend="triton",
@@ -137,6 +137,8 @@ def _validate_config(
         raise ValueError(f"unsupported projection backend {config.backend!r}")
     if query.max_tokens > 65_535:
         raise ValueError("the Triton token grid supports max_tokens <= 65535")
+    if query.out_features >= 2**31 or query.max_tokens * query.out_features >= 2**31:
+        raise ValueError("the Triton grid requires max_tokens * out_features < 2**31")
     if config.num_warps not in _TRITON_WARPS:
         raise ValueError(f"unsupported Triton warp count {config.num_warps}")
     if config.algorithm == "row":
@@ -163,7 +165,10 @@ def _tuning_parameters(query, device):
         TUNING.knobs,
         values={
             "backend": ("torch", "triton")
-            if query.max_tokens <= 65_535
+            if (
+                query.max_tokens <= 65_535
+                and query.max_tokens * query.out_features < 2**31
+            )
             else ("torch",),
             "block_k": tuple(sorted(set(row_blocks) | _LOOP_BLOCKS)),
         },

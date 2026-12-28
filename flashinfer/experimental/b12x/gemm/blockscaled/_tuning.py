@@ -1179,7 +1179,9 @@ def _tc_gemv_activation_staging_bytes(query) -> int:
     return 0
 
 
-def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
+def mxfp8_a16_tc_gemv_splits(
+    query, n_per_cta: int = 16, device=None, *, include_wide_vocab_search: bool = False
+):
     from ._mxfp8_tc_gemv import (
         mxfp8_tc_gemv_active_k,
         mxfp8_tc_gemv_workspace_bytes,
@@ -1223,8 +1225,16 @@ def mxfp8_a16_tc_gemv_splits(query, n_per_cta: int = 16, device=None):
             or (
                 sm121_dsmem
                 and sk in (2, 4)
-                and n_blocks <= 1536
-                and n_blocks * sk >= min_ctas
+                and (
+                    (n_blocks <= 1536 and n_blocks * sk >= min_ctas)
+                    or (
+                        include_wide_vocab_search
+                        and query.out_features >= 32768
+                        and active_k >= 4096
+                        and chunks % 24 != 0
+                        and query.num_tokens <= 32
+                    )
+                )
             )
             or (
                 sm121_dsmem
@@ -1882,9 +1892,14 @@ def _tuning_parameters(query, device):
         else:
             inner = quantized_query(query, expected_m=quantized_expected_m(query))
             dense_configs += tuple(
-                DENSE_TUNING.config_payload(config)
-                for _, config in DENSE_TUNING.choices(inner, device)
-                if config.prefill_variant is None
+                dict.fromkeys(
+                    DENSE_TUNING.config_payload(
+                        replace(config, prefill_variant=None)
+                        if config.prefill_variant is not None
+                        else config
+                    )
+                    for _, config in DENSE_TUNING.choices(inner, device)
+                )
             )
 
     from b12x._lib.utils.dsmem import (
@@ -1956,7 +1971,9 @@ def _tuning_parameters(query, device):
         )
         tc_legal_64 = ()
         tc_legal_128 = ()
-        tc_splits_16 = mxfp8_a16_tc_gemv_splits(query, 16, device=device)
+        tc_splits_16 = mxfp8_a16_tc_gemv_splits(
+            query, 16, device=device, include_wide_vocab_search=True
+        )
         tc_n32_ok = (
             query.num_tokens
             >= (
@@ -2676,9 +2693,11 @@ def _tuning_parameters(query, device):
                 )
             ):
                 allowed_warps.append(2)
-            if chunks_per_split % 12 == 0:
+            eff_w12 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 12)
+            eff_w24 = effective_mxfp8_tc_gemv_warps(tc_active_k, sk, 24)
+            if eff_w12 > max(eff_w4, eff_w8):
                 allowed_warps.append(12)
-            if query.num_tokens <= 16 and chunks_per_split % 24 == 0:
+            if query.num_tokens <= 32 and eff_w24 > max(eff_w4, eff_w8, eff_w12):
                 allowed_warps.append(24)
             return warps in allowed_warps
         if chunks_per_split % 8 == 0 and (query.num_tokens <= 16 or small_sm):
@@ -2889,6 +2908,8 @@ def _equivalence(query, device, config):
                 and dense.get("tile_k") == 64
             ):
                 pv = "v15_241_dp"
+            elif dense.get("prefill_variant") is not None:
+                pv = dense.get("prefill_variant")
             else:
                 from b12x._lib.dense_gemm._prefill_128x256 import (
                     streamk_should_auto_enable,
@@ -3132,7 +3153,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=89,
+    candidate_contract_version=90,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

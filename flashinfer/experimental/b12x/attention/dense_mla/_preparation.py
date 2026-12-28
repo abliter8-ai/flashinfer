@@ -25,10 +25,15 @@ from ._scratch import (
     Binding,
     Caps,
     _dense_mla_scratch_layout,
+    _is_fake_tensor,
     _materialize,
+    _tensor_byte_offset,
+    _validate_cuda_ordinal,
     plan_dense_mla_scratch,
+    revalidate_binding,
 )
 from ._tuning import DenseMlaConfig, DenseMlaQuery, TUNING
+from .planner import Budget
 
 
 _OPERANDS = (
@@ -51,6 +56,9 @@ def _dtype(name: str) -> torch.dtype:
 
 
 def _alignment(tensor: torch.Tensor) -> int:
+    if _is_fake_tensor(tensor):
+        offset = _tensor_byte_offset(tensor)
+        return min(16, offset & -offset) if offset else 16
     pointer = int(tensor.data_ptr())
     return min(16, pointer & -pointer) if pointer else 16
 
@@ -259,6 +267,11 @@ def _validate_abi(caps: Caps, abi: FrozenMapping) -> None:
         or int(q["strides"][2]) != 1
         or int(q["strides"][1]) != caps.head_dim
         or int(q["strides"][0]) < caps.num_q_heads * caps.head_dim
+        or (
+            caps.q_dtype != caps.kv_dtype
+            and int(q["shape"][0]) > 1
+            and int(q["strides"][0]) != caps.num_q_heads * caps.head_dim
+        )
         or int(q["alignment"]) < 16
         or int(q["strides"][0]) * caps.q_dtype.itemsize % 16
     ):
@@ -269,6 +282,10 @@ def _validate_abi(caps: Caps, abi: FrozenMapping) -> None:
         or not 1 <= int(cache["shape"][0]) <= caps.num_cache_pages
         or int(cache["strides"][2]) != 1
         or int(cache["strides"][1]) < caps.physical_record_width
+        or (
+            caps.page_size > 1
+            and int(cache["strides"][1]) * caps.kv_dtype.itemsize % 16
+        )
         or int(cache["strides"][0]) < caps.page_size * int(cache["strides"][1])
         or int(cache["alignment"]) < 16
         or int(cache["strides"][0]) * caps.kv_dtype.itemsize % 16
@@ -293,14 +310,17 @@ def _validate_abi(caps: Caps, abi: FrozenMapping) -> None:
     if (
         lengths["dtype"] != "int32"
         or tuple(lengths["strides"]) != (1,)
+        or int(lengths["alignment"]) < 4
         or not 1 <= batch <= caps.max_batch
         or cu["dtype"] != "int32"
         or tuple(cu["shape"]) != (batch + 1,)
         or tuple(cu["strides"]) != (1,)
+        or int(cu["alignment"]) < 4
         or page_table["dtype"] != "int32"
         or tuple(page_table["shape"])[0] != batch
         or not 1 <= int(page_table["shape"][1]) <= caps.max_page_table_width
         or tuple(page_table["strides"]) != (int(page_table["shape"][1]), 1)
+        or int(page_table["alignment"]) < 4
     ):
         raise ValueError(
             "dense MLA sequence metadata ABI differs from declared capacity"
@@ -365,9 +385,9 @@ def _caps(query: DenseMlaQuery, config: DenseMlaConfig, device: torch.device) ->
         causal=query.causal,
         use_cuda_graph=query.use_cuda_graph,
         partial_dtype=_dtype(query.partial_dtype),
-        budget=__import__(
-            "b12x.attention.dense_mla.planner", fromlist=["Budget"]
-        ).Budget(max_splits=config.max_splits, max_partial_rows=query.max_partial_rows),
+        budget=Budget(
+            max_splits=config.max_splits, max_partial_rows=query.max_partial_rows
+        ),
     )
 
 
@@ -379,86 +399,92 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
     from . import _kernel
     from ._scratch import Binding
 
+    idx = _validate_cuda_ordinal(ordinal, name="ordinal")
     query = DenseMlaQuery.from_dict(query_payload)
     config = DenseMlaConfig.from_config(FrozenMapping(config_payload))
-    caps = _caps(query, config, torch.device("cuda", ordinal))
-    layout = _dense_mla_scratch_layout(caps, num_splits=config.max_splits)
-    abi = query.abi
-    with FakeTensorMode(), compile_only_launches():
+    TUNING.validate_query(query, None)
+    TUNING.validate_config(query, config, None)
+    caps = _caps(query, config, torch.device("cuda", idx))
+    with torch.cuda.device(idx):
+        layout = _dense_mla_scratch_layout(caps, num_splits=config.max_splits)
+        abi = query.abi
+        with FakeTensorMode(), compile_only_launches():
 
-        def empty(shape, dtype):
-            return torch.empty(shape, dtype=dtype, device=caps.device)
+            def empty(shape, dtype):
+                return torch.empty(shape, dtype=dtype, device=caps.device)
 
-        def operand(name: str) -> torch.Tensor | None:
-            metadata = abi[name]
-            if metadata is None:
-                return None
-            assert isinstance(metadata, FrozenMapping)
-            return torch.empty_strided(
-                tuple(int(value) for value in metadata["shape"]),
-                tuple(int(value) for value in metadata["strides"]),
-                dtype=_dtype(str(metadata["dtype"])),
-                device=caps.device,
+            def operand(name: str) -> torch.Tensor | None:
+                metadata = abi[name]
+                if metadata is None:
+                    return None
+                assert isinstance(metadata, FrozenMapping)
+                return torch.empty_strided(
+                    tuple(int(value) for value in metadata["shape"]),
+                    tuple(int(value) for value in metadata["strides"]),
+                    dtype=_dtype(str(metadata["dtype"])),
+                    device=caps.device,
+                )
+
+            storage = empty((layout.nbytes,), torch.uint8)
+            scratch = _materialize(caps, storage, layout)
+            source_q = operand("q")
+            cache = operand("kv_cache")
+            output = operand("output")
+            page_table = operand("page_table")
+            lengths = operand("cache_seqlens")
+            cu = operand("cu_seqlens_q")
+            kv_scale = operand("kv_scale")
+            q_scale = operand("q_scale")
+            assert all(
+                value is not None
+                for value in (
+                    source_q,
+                    cache,
+                    output,
+                    page_table,
+                    lengths,
+                    cu,
+                )
             )
-
-        storage = empty((layout.nbytes,), torch.uint8)
-        scratch = _materialize(caps, storage, layout)
-        source_q = operand("q")
-        cache = operand("kv_cache")
-        output = operand("output")
-        page_table = operand("page_table")
-        lengths = operand("cache_seqlens")
-        cu = operand("cu_seqlens_q")
-        kv_scale = operand("kv_scale")
-        q_scale = operand("q_scale")
-        assert all(
-            value is not None
-            for value in (
-                source_q,
-                cache,
-                output,
-                page_table,
-                lengths,
-                cu,
+            native_q = source_q
+            if caps.q_dtype != caps.kv_dtype:
+                assert scratch.quantized_q is not None
+                native_q = scratch.quantized_q[: int(source_q.shape[0])]
+            binding = Binding(
+                scratch=scratch,
+                q=native_q,
+                kv_cache=cache,
+                output=output,
+                page_table=page_table,
+                cache_seqlens=lengths,
+                cu_seqlens_q=cu,
+                kv_scale=kv_scale,
+                q_scale=q_scale,
+                sm_scale=1.0,
+                active_splits=layout.num_splits,
+                query_quant=None,
             )
-        )
-        native_q = source_q
-        if caps.q_dtype != caps.kv_dtype:
-            assert scratch.quantized_q is not None
-            native_q = scratch.quantized_q[: int(source_q.shape[0])]
-        binding = Binding(
-            scratch=scratch,
-            q=native_q,
-            kv_cache=cache,
-            output=output,
-            page_table=page_table,
-            cache_seqlens=lengths,
-            cu_seqlens_q=cu,
-            kv_scale=kv_scale,
-            q_scale=q_scale,
-            sm_scale=1.0,
-            active_splits=layout.num_splits,
-            query_quant=None,
-        )
-        forward, merge = _kernel._compile_entries(binding)
-        programs = {"forward": forward}
-        if merge is not None:
-            programs["merge"] = merge
-        if caps.q_dtype != caps.kv_dtype:
-            from .._shared import static_fp8_quant
+            forward, merge = _kernel._compile_entries(binding)
+            programs = {"forward": forward}
+            if merge is not None:
+                programs["merge"] = merge
+            if caps.q_dtype != caps.kv_dtype:
+                from .._shared import static_fp8_quant
 
-            assert source_q is not None and q_scale is not None
-            assert scratch.quantized_q is not None
-            quant = static_fp8_quant.bind(
-                source=source_q,
-                output=scratch.quantized_q[: int(source_q.shape[0])],
-                scale=q_scale,
-                max_numel=caps.max_total_q * caps.num_q_heads * caps.head_dim,
-            )
-            static_fp8_quant.compile(binding=quant)
-            programs["quantizer"] = static_fp8_quant.resolve_static_fp8_quant_launcher(
-                binding=quant
-            ).compiled
+                assert source_q is not None and q_scale is not None
+                assert scratch.quantized_q is not None
+                quant = static_fp8_quant.bind(
+                    source=source_q,
+                    output=scratch.quantized_q[: int(source_q.shape[0])],
+                    scale=q_scale,
+                    max_numel=caps.max_total_q * caps.num_q_heads * caps.head_dim,
+                )
+                static_fp8_quant.compile(binding=quant)
+                programs["quantizer"] = (
+                    static_fp8_quant.resolve_static_fp8_quant_launcher(
+                        binding=quant
+                    ).compiled
+                )
     return programs
 
 
@@ -492,29 +518,70 @@ class _DenseMlaState:
         from ._kernel import resolve_dense_mla_launchers
         from .._shared.static_fp8_quant import resolve_static_fp8_quant_launcher
 
-        launchers = resolve_dense_mla_launchers(binding=binding)
-        quantizer = (
-            resolve_static_fp8_quant_launcher(binding=binding.query_quant)
-            if binding.query_quant is not None
-            else None
-        )
-        resolved = MappingProxyType(
-            {
-                "dense": launchers,
-                "quantizer": quantizer,
-            }
-        )
-        if not planning() and not compile_only_launches_enabled():
-            load_programs(resolved)
+        with torch.cuda.device(binding.q.device):
+            launchers = resolve_dense_mla_launchers(binding=binding)
+            quantizer = (
+                resolve_static_fp8_quant_launcher(binding=binding.query_quant)
+                if binding.query_quant is not None
+                else None
+            )
+            resolved = MappingProxyType(
+                {
+                    "dense": launchers,
+                    "quantizer": quantizer,
+                }
+            )
+            if not planning() and not compile_only_launches_enabled():
+                load_programs(resolved)
         object.__setattr__(self, "launchers", resolved)
 
     def run(self, binding: Binding):
         if self.launchers is None:
             raise RuntimeError("dense MLA plan was not prepared")
+        revalidate_binding(
+            binding,
+            expected_caps=self.caps,
+            expected_layout=self.layout.layout,
+        )
+        if binding.q.device != self.caps.device:
+            raise ValueError("dense MLA binding device differs from its prepared plan")
+        dense = self.launchers["dense"]
         quantizer = self.launchers["quantizer"]
+        dense.validate_launch(binding)
         if quantizer is not None:
-            quantizer.run(binding.query_quant)
-        return self.launchers["dense"].run(binding)
+            from .._shared import static_fp8_quant
+
+            if binding.query_quant is None:
+                raise ValueError(
+                    "mixed BF16/E4M3 dense MLA binding is missing query_quant"
+                )
+            if static_fp8_quant._signature(binding.query_quant) != quantizer.signature:
+                raise ValueError(
+                    "static FP8 quant binding differs from its prepared launcher"
+                )
+        with torch.cuda.device(binding.q.device):
+            wrote_scratch = False
+            scratch_ver_before = (
+                int(binding.scratch.shared_scratch._version)
+                if not binding.scratch.shared_scratch.is_inference()
+                else None
+            )
+            try:
+                if quantizer is not None:
+                    quantizer._run_validated(binding.query_quant)
+                    wrote_scratch = True
+                return dense._run_validated(binding)
+            except BaseException:
+                if (
+                    wrote_scratch
+                    and scratch_ver_before is not None
+                    and int(binding.scratch.shared_scratch._version)
+                    == scratch_ver_before
+                ):
+                    from ._kernel import _bump_scratch_version
+
+                    _bump_scratch_version(binding)
+                raise
 
 
 def plan(
@@ -525,36 +592,63 @@ def plan(
 ) -> Plan:
     if not isinstance(caps, Caps):
         raise TypeError("caps must be dense_mla.Caps")
+    if override is not None and not isinstance(override, DenseMlaConfig):
+        raise TypeError(
+            f"override must be DenseMlaConfig or None, got {type(override).__name__}"
+        )
     invocation = FrozenMapping(invocation)
     if not invocation:
         invocation = _canonical_invocation(caps)
     abi = _abi(invocation)
     _validate_abi(caps, abi)
     query = _query(caps, abi)
+    TUNING.validate_query(query, None)
+    if override is not None:
+        TUNING.validate_config(query, override, None)
 
-    def lowered(config):
-        return replace(_caps(query, config, caps.device), budget=caps.budget)
+    def lowered(config, target_device: torch.device = caps.device):
+        return replace(_caps(query, config, target_device), budget=caps.budget)
 
     def memory(config, device):
-        native = plan_dense_mla_scratch(lowered(config), num_splits=config.max_splits)
+        ordinal = None if device is None else device.ordinal
+        target_device = caps.device
+        if ordinal is not None:
+            idx = _validate_cuda_ordinal(ordinal, name="device.ordinal")
+            if caps.device.type == "cuda" and caps.device.index != idx:
+                raise ValueError(
+                    f"dense MLA plan device {caps.device} does not match "
+                    f"target ordinal {idx}"
+                )
+            target_device = torch.device("cuda", idx)
+        native = plan_dense_mla_scratch(
+            lowered(config, target_device), num_splits=config.max_splits
+        )
         return MemoryRequirements(scratch=native.scratch_specs())
 
     def materialize(selection, device):
         ordinal = None if device is None else device.ordinal
         compiled = None
+        target_device = caps.device
         if ordinal is not None:
-            compiled = compile_dense_mla(
-                TUNING.encode_query(replace(query, autotune_effort="default")),
-                TUNING.encode_config(selection.config),
-                ordinal,
-            )
-            load_programs(compiled)
+            idx = _validate_cuda_ordinal(ordinal, name="device.ordinal")
+            if caps.device.type == "cuda" and caps.device.index != idx:
+                raise ValueError(
+                    f"dense MLA plan device {caps.device} does not match "
+                    f"target ordinal {idx}"
+                )
+            target_device = torch.device("cuda", idx)
+            with torch.cuda.device(idx):
+                compiled = compile_dense_mla(
+                    TUNING.encode_query(replace(query, autotune_effort="default")),
+                    TUNING.encode_config(selection.config),
+                    idx,
+                )
+                load_programs(compiled)
+        lowered_caps = lowered(selection.config, target_device)
         native = plan_dense_mla_scratch(
-            lowered(selection.config), num_splits=selection.config.max_splits
+            lowered_caps, num_splits=selection.config.max_splits
         )
-        return _DenseMlaState(
-            lowered(selection.config), native, query.abi, _compiled=compiled
-        )
+        return _DenseMlaState(lowered_caps, native, query.abi, _compiled=compiled)
 
     return Plan(
         contract=TUNING,

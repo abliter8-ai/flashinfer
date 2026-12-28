@@ -9,7 +9,14 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import Knob, MemoryRequirements, Plan, TuningContract
 
-from ._preparation import _need
+from ._preparation import (
+    _as_word_view,
+    _check_alias_contract,
+    _check_autograd_contract,
+    _need,
+    _resolve_cuda_ordinal,
+    _validate_plan_device,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -54,7 +61,11 @@ def _validate_query(query, device):
 
 
 def _validate_config(query, config, device):
-    if not isinstance(config, _Config) or config.records_per_block not in (4, 8, 16):
+    if (
+        not isinstance(config, _Config)
+        or type(config.records_per_block) is not int
+        or config.records_per_block not in (4, 8, 16)
+    ):
         raise ValueError("invalid interleaved staging block geometry")
 
 
@@ -74,6 +85,85 @@ TUNING = TuningContract(
 )
 
 
+def _validate_stage(
+    q,
+    device,
+    peers,
+    table,
+    end,
+    tokens,
+    slots,
+    counts,
+    out,
+    first,
+    *,
+    fake: bool = False,
+):
+    _check_autograd_contract(
+        mutable=(("out", out),),
+        read_only=(
+            ("peers", peers),
+            ("table", table),
+            ("end", end),
+            ("tokens", tokens),
+            ("slots", slots),
+            ("counts", counts),
+        ),
+        op_name="interleaved record staging",
+    )
+    if q is None:
+        for name, tensor, rank in (
+            ("peers", peers, 1),
+            ("table", table, 1),
+            ("tokens", tokens, 2),
+            ("out", out, 2),
+        ):
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(f"{name} must be a torch.Tensor")
+            if tensor.ndim != rank:
+                raise ValueError(f"{name} must be rank-{rank}")
+        world_size = peers.shape[0]
+        table_columns = table.shape[0]
+        rows, topk = tokens.shape
+        capacity, record_bytes = out.shape
+    else:
+        world_size = q.world_size
+        table_columns = q.table_columns
+        rows = q.rows
+        topk = q.topk
+        capacity = q.capacity
+        record_bytes = q.record_bytes
+    _need("peers", peers, (world_size,), (torch.int64,), device, fake=fake)
+    _need("table", table, (table_columns,), (torch.int32,), device, fake=fake)
+    _need("end", end, (1,), (torch.int64,), device, fake=fake)
+    for name, tensor in (("tokens", tokens), ("slots", slots)):
+        _need(name, tensor, (rows, topk), (torch.int32,), device, fake=fake)
+    _need("counts", counts, (rows,), (torch.int32,), device, fake=fake)
+    _need(
+        "out",
+        out,
+        (capacity, record_bytes),
+        (torch.uint8, torch.float8_e4m3fn),
+        device,
+        align_bytes=4,
+        fake=fake,
+    )
+    _check_alias_contract(
+        mutable=(("out", out),),
+        read_only=(
+            ("peers", peers),
+            ("table", table),
+            ("end", end),
+            ("tokens", tokens),
+            ("slots", slots),
+            ("counts", counts),
+        ),
+        fake=fake,
+    )
+    if type(first) is not bool:
+        raise TypeError("first must identify the first selection slice")
+
+
 @dataclass(frozen=True)
 class _State:
     query: InterleavedStageQuery
@@ -83,35 +173,19 @@ class _State:
     tile: int = 8
 
     def run(self, peers, table, end, tokens, slots, counts, out, first):
-        from b12x.sequence.ple_hash._contracts import _require_mutation_alias_contract
-
         q = self.query
-        _need("peers", peers, (q.world_size,), (torch.int64,), self.device)
-        _need("table", table, (q.table_columns,), (torch.int32,), self.device)
-        _need("end", end, (1,), (torch.int64,), self.device)
-        for name, tensor in (("tokens", tokens), ("slots", slots)):
-            _need(name, tensor, (q.rows, q.topk), (torch.int32,), self.device)
-        _need("counts", counts, (q.rows,), (torch.int32,), self.device)
-        _need(
-            "out",
-            out,
-            (q.capacity, q.record_bytes),
-            (torch.uint8, torch.float8_e4m3fn),
+        _validate_stage(
+            q,
             self.device,
+            peers,
+            table,
+            end,
+            tokens,
+            slots,
+            counts,
+            out,
+            first,
         )
-        _require_mutation_alias_contract(
-            mutable=(("out", out),),
-            read_only=(
-                ("peers", peers),
-                ("table", table),
-                ("end", end),
-                ("tokens", tokens),
-                ("slots", slots),
-                ("counts", counts),
-            ),
-        )
-        if type(first) is not bool:
-            raise TypeError("first must identify the first selection slice")
         from b12x._lib.utils.device import get_active_sm_count
 
         with torch.cuda.device(self.device):
@@ -124,7 +198,7 @@ class _State:
                 tokens,
                 slots,
                 counts,
-                out.view(torch.int32),
+                _as_word_view(out),
                 int(first),
                 *self.layout,
             )
@@ -137,6 +211,9 @@ def compile_stage(payload, tile, ordinal):
 
     from ._kernel import _stage_interleaved
 
+    if type(tile) is not int or tile not in (4, 8, 16):
+        raise ValueError("invalid interleaved staging block geometry")
+    ordinal = _resolve_cuda_ordinal(ordinal)
     q = InterleavedStageQuery(**dict(payload))
     from b12x._lib.utils.device import get_active_sm_count
 
@@ -174,23 +251,30 @@ def compile_stage(payload, tile, ordinal):
 
 
 def plan_interleaved_stage(query, *, device, override=None):
-    if torch.device(device).type != "cuda":
-        raise ValueError("interleaved record staging requires CUDA")
+    if not isinstance(query, InterleavedStageQuery):
+        raise TypeError("expected an InterleavedStageQuery")
+    target_device = _validate_plan_device(device, "interleaved record staging")
 
     def materialize(selection, detected):
+        ordinal = _resolve_cuda_ordinal(getattr(detected, "ordinal", None))
+        if target_device.index is not None and target_device.index != ordinal:
+            raise ValueError(
+                f"detected CUDA ordinal {ordinal} does not match plan device {target_device}"
+            )
         state = compile_stage(
             TUNING.encode_query(query),
             selection.config.records_per_block,
-            detected.ordinal,
+            ordinal,
         )
-        load_programs(state)
+        with torch.cuda.device(ordinal):
+            load_programs(state)
         return state
 
     return Plan(
         contract=TUNING,
         query=query,
         override=override,
-        _device=device,
+        _device=target_device,
         _compile_jobs=lambda config, detected: (
             CompileJob.create(
                 "b12x.comm.peer_record_gather._stage:compile_stage",

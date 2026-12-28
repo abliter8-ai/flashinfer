@@ -11,7 +11,13 @@ from b12x.preparation import (
     ParameterBinding,
     TuningContract,
 )
-from ._cute_prefill_config import is_qwen_projection_contract
+from ._cute_prefill_config import MAX_MTP_TOKENS, is_qwen_projection_contract
+
+
+def _require_int_field(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    return value
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -40,9 +46,11 @@ class MtpFeedbackConfig:
             raise ValueError(f"MTP feedback config fields must be {expected}")
         return cls(
             backend=str(payload["backend"]),
-            norm_block_h=int(payload["norm_block_h"]),
-            norm_block_s=int(payload["norm_block_s"]),
-            norm_num_warps=int(payload["norm_num_warps"]),
+            norm_block_h=_require_int_field("norm_block_h", payload["norm_block_h"]),
+            norm_block_s=_require_int_field("norm_block_s", payload["norm_block_s"]),
+            norm_num_warps=_require_int_field(
+                "norm_num_warps", payload["norm_num_warps"]
+            ),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -78,8 +86,14 @@ def _validate_query(query: MtpFeedbackQuery, _device: DeviceIdentity | None) -> 
         streams=query.streams, hidden_size=query.hidden_size
     ):
         raise ValueError("MTP feedback requires a supported Qwen BF16 geometry")
-    if type(query.max_tokens) is not int or query.max_tokens <= 0:
-        raise ValueError("MTP token capacity must be a positive integer")
+    if (
+        type(query.max_tokens) is not int
+        or query.max_tokens <= 0
+        or query.max_tokens > MAX_MTP_TOKENS
+    ):
+        raise ValueError(
+            f"MTP token capacity must be an integer in [1, {MAX_MTP_TOKENS}]"
+        )
     if len(query.input_alignments) != 4 or any(
         type(value) is not int or value not in (2, 4, 8, 16)
         for value in query.input_alignments
@@ -94,17 +108,22 @@ def _validate_config(
         raise TypeError("config must be MtpFeedbackConfig")
     if config.backend != "cutedsl":
         raise ValueError(f"unsupported MTP feedback backend {config.backend!r}")
-    if config.norm_block_h < query.hidden_size:
-        raise ValueError("norm_block_h must cover hidden_size")
-    if config.norm_block_s < query.streams:
-        raise ValueError("norm_block_s must cover streams")
     for name, value in (
         ("norm_block_h", config.norm_block_h),
         ("norm_block_s", config.norm_block_s),
     ):
-        if value <= 0 or value & (value - 1):
+        if type(value) is not int or value <= 0 or value & (value - 1):
             raise ValueError(f"{name} must be a positive power of two")
-    if config.norm_num_warps not in (1, 2, 4, 8):
+    if config.norm_block_h < query.hidden_size:
+        raise ValueError("norm_block_h must cover hidden_size")
+    if config.norm_block_s < query.streams:
+        raise ValueError("norm_block_s must cover streams")
+    if type(config.norm_num_warps) is not int or config.norm_num_warps not in (
+        1,
+        2,
+        4,
+        8,
+    ):
         raise ValueError("norm_num_warps must be one of 1, 2, 4, or 8")
 
 

@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 
 import torch
 import torch.nn.functional as F
 
 
+def _validate_eps(eps: float) -> float:
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+        raise TypeError(
+            f"eps must be a finite positive float, got {type(eps).__name__}"
+        )
+    eps_value = float(eps)
+    if not math.isfinite(eps_value) or eps_value <= 0.0:
+        raise ValueError(f"eps must be finite and positive, got {eps_value}")
+    return eps_value
+
+
 def _require_bf16(name: str, tensor: torch.Tensor) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if tensor.layout != torch.strided:
+        raise ValueError(f"{name} must have strided layout, got {tensor.layout}")
     if tensor.dtype != torch.bfloat16:
         raise TypeError(f"{name} must have dtype torch.bfloat16, got {tensor.dtype}")
     if not tensor.is_contiguous():
@@ -22,19 +38,19 @@ def gemma_rmsnorm(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Apply zero-centered Gemma RMSNorm over the final dimension."""
-    eps_value = float(eps)
-    if not math.isfinite(eps_value) or eps_value <= 0.0:
-        raise ValueError(f"eps must be finite and positive, got {eps_value}")
+    eps_value = _validate_eps(eps)
+    _require_bf16("x", x)
+    _require_bf16("weight", weight)
     if x.ndim < 1:
         raise ValueError("x must have at least one dimension")
+    if int(x.shape[-1]) <= 0:
+        raise ValueError(f"x last dimension must be positive, got {int(x.shape[-1])}")
     if tuple(weight.shape) != (int(x.shape[-1]),):
         raise ValueError(
             f"weight must have shape ({int(x.shape[-1])},), got {tuple(weight.shape)}"
         )
     if weight.device != x.device:
         raise ValueError(f"weight must be on {x.device}, got {weight.device}")
-    _require_bf16("x", x)
-    _require_bf16("weight", weight)
     values = x.float()
     variance = values.square().mean(dim=-1, keepdim=True)
     normalized = values * torch.rsqrt(variance + eps_value)
@@ -52,6 +68,17 @@ def feedback(
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Return the BF16 ``[T,S,H]`` input to the MTP draft layer."""
+    eps_value = _validate_eps(eps)
+    tensors = {
+        "token_embedding": token_embedding,
+        "multi_state": multi_state,
+        "token_norm_weight": token_norm_weight,
+        "state_norm_weight": state_norm_weight,
+        "embedding_fc_weight": embedding_fc_weight,
+        "hidden_fc_weight": hidden_fc_weight,
+    }
+    for name, tensor in tensors.items():
+        _require_bf16(name, tensor)
     if token_embedding.ndim != 2:
         raise ValueError(
             "token_embedding must have shape [tokens, hidden], got "
@@ -64,6 +91,10 @@ def feedback(
         )
     tokens, hidden = map(int, token_embedding.shape)
     state_tokens, streams, state_hidden = map(int, multi_state.shape)
+    if hidden <= 0:
+        raise ValueError(f"hidden dimension must be positive, got {hidden}")
+    if streams <= 0:
+        raise ValueError(f"streams dimension must be positive, got {streams}")
     if (state_tokens, state_hidden) != (tokens, hidden):
         raise ValueError(
             "multi_state token/hidden dimensions must match token_embedding; "
@@ -74,14 +105,6 @@ def feedback(
         "state_norm_weight": (streams * hidden,),
         "embedding_fc_weight": (hidden, hidden),
         "hidden_fc_weight": (hidden, hidden),
-    }
-    tensors = {
-        "token_embedding": token_embedding,
-        "multi_state": multi_state,
-        "token_norm_weight": token_norm_weight,
-        "state_norm_weight": state_norm_weight,
-        "embedding_fc_weight": embedding_fc_weight,
-        "hidden_fc_weight": hidden_fc_weight,
     }
     for name, shape in expected_shapes.items():
         tensor = tensors[name]
@@ -94,21 +117,26 @@ def feedback(
             raise ValueError(
                 f"{name} must be on {token_embedding.device}, got {tensor.device}"
             )
-        _require_bf16(name, tensor)
 
-    token_normalized = gemma_rmsnorm(
-        token_embedding,
-        token_norm_weight,
-        eps=eps,
+    autocast_ctx = (
+        torch.autocast(device_type=token_embedding.device.type, enabled=False)
+        if token_embedding.device.type in ("cuda", "cpu")
+        else nullcontext()
     )
-    token_path = F.linear(token_normalized, embedding_fc_weight).to(torch.bfloat16)
-    state_normalized = gemma_rmsnorm(
-        multi_state.flatten(-2),
-        state_norm_weight,
-        eps=eps,
-    ).view(tokens, streams, hidden)
-    state_path = F.linear(state_normalized, hidden_fc_weight).to(torch.bfloat16)
-    return (state_path + token_path.unsqueeze(1)).to(torch.bfloat16)
+    with autocast_ctx:
+        token_normalized = gemma_rmsnorm(
+            token_embedding,
+            token_norm_weight,
+            eps=eps_value,
+        )
+        token_path = F.linear(token_normalized, embedding_fc_weight).to(torch.bfloat16)
+        state_normalized = gemma_rmsnorm(
+            multi_state.flatten(-2),
+            state_norm_weight,
+            eps=eps_value,
+        ).view(tokens, streams, hidden)
+        state_path = F.linear(state_normalized, hidden_fc_weight).to(torch.bfloat16)
+        return (state_path + token_path.unsqueeze(1)).to(torch.bfloat16)
 
 
 __all__ = ["gemma_rmsnorm", "feedback"]

@@ -16,6 +16,7 @@ from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation._tracing import safe_data_ptr, unwrap_tracing_tensor
 
 from ..paged_decode._kv_write import (
     _NVFP4_KV_FORMATS,
@@ -214,43 +215,192 @@ def _layouts_overlap(left: _ByteLayout, right: _ByteLayout) -> bool:
     )
 
 
+def _same_page_layouts_overlap(
+    left: torch.Tensor,
+    right: torch.Tensor,
+    left_full: _ByteLayout,
+    right_full: _ByteLayout,
+) -> bool:
+    """Return True iff ``left[p]`` and ``right[p]`` overlap for some page ``p``.
+
+    All mutable destinations in a paged KV write share ``slot_mapping``, so a
+    single call writes page ``p`` of every cache plane together. Interleaved
+    circular continuation views (``window_pages()`` / ``ring_pages()``) map
+    distinct page ranges of one backing allocation to K and V using identical
+    page strides and page-aligned offsets: their full 4D bounding spans
+    intersect across different pages, while ``left[p]`` and ``right[p]`` are
+    disjoint for every ``p``.
+    """
+    if left_full.width == 0 or right_full.width == 0:
+        return False
+    if left_full.end <= right_full.base or right_full.end <= left_full.base:
+        return False
+    pages = int(left.shape[0])
+    if pages == 0:
+        return False
+    left_elem = int(left.element_size())
+    right_elem = int(right.element_size())
+    left_page = _coalesce_byte_layout(
+        left_full.base,
+        tuple(int(s) for s in left.shape[1:]),
+        tuple(int(s) for s in left.stride()[1:]),
+        left_elem,
+    )
+    right_page = _coalesce_byte_layout(
+        right_full.base,
+        tuple(int(s) for s in right.shape[1:]),
+        tuple(int(s) for s in right.stride()[1:]),
+        right_elem,
+    )
+    if left_page.width == 0 or right_page.width == 0:
+        return False
+    delta_p = int(left.stride(0)) * left_elem - int(right.stride(0)) * right_elem
+    if pages == 1 or delta_p == 0:
+        return _layouts_overlap(left_page, right_page)
+    merged: dict[int, list[int]] = {}
+    for size, step in left_page.dims:
+        if step in merged:
+            merged[step][1] += size - 1
+        else:
+            merged[step] = [0, size - 1]
+    for size, step in right_page.dims:
+        if step in merged:
+            merged[step][0] -= size - 1
+        else:
+            merged[step] = [-(size - 1), 0]
+    p_step = abs(delta_p)
+    p_lo, p_hi = (0, pages - 1) if delta_p > 0 else (-(pages - 1), 0)
+    if p_step in merged:
+        merged[p_step][0] += p_lo
+        merged[p_step][1] += p_hi
+    else:
+        merged[p_step] = [p_lo, p_hi]
+    terms = tuple((step, bounds[0], bounds[1]) for step, bounds in merged.items())
+    return _bounded_sum_hits_interval(
+        terms,
+        left_page.base - right_page.base,
+        1 - left_page.width,
+        right_page.width - 1,
+    )
+
+
+def _relative_byte_layout(tensor: torch.Tensor) -> _ByteLayout | None:
+    offset = _resolve_concrete_int(tensor.storage_offset())
+    if offset is None:
+        return None
+    shape = tuple(_resolve_concrete_int(s) for s in tensor.shape)
+    strides = tuple(_resolve_concrete_int(s) for s in tensor.stride())
+    if any(s is None for s in shape) or any(s is None for s in strides):
+        return None
+    elem_bytes = int(tensor.element_size())
+    return _coalesce_byte_layout(
+        offset * elem_bytes,
+        shape,
+        strides,
+        elem_bytes,
+    )
+
+
+def _operands_overlap(
+    left_tensor: torch.Tensor,
+    left_layout: _ByteLayout | None,
+    right_tensor: torch.Tensor,
+    right_layout: _ByteLayout | None,
+    *,
+    same_page_mutable: bool,
+) -> bool:
+    if left_layout is not None and right_layout is not None:
+        if (
+            same_page_mutable
+            and left_tensor.ndim == 4
+            and right_tensor.ndim == 4
+            and int(left_tensor.shape[0]) == int(right_tensor.shape[0])
+        ):
+            return _same_page_layouts_overlap(
+                left_tensor, right_tensor, left_layout, right_layout
+            )
+        return _layouts_overlap(left_layout, right_layout)
+    if left_layout is not None or right_layout is not None:
+        return False
+    if not torch._C._is_alias_of(left_tensor, right_tensor):
+        return False
+    if any(_resolve_concrete_int(s) == 0 for s in left_tensor.shape) or any(
+        _resolve_concrete_int(s) == 0 for s in right_tensor.shape
+    ):
+        return False
+    left_rel = _relative_byte_layout(left_tensor)
+    right_rel = _relative_byte_layout(right_tensor)
+    if left_rel is None or right_rel is None:
+        # Fail closed when aliased pointerless tensors carry symbolic offsets or shapes.
+        return True
+    if (
+        same_page_mutable
+        and left_tensor.ndim == 4
+        and right_tensor.ndim == 4
+        and _resolve_concrete_int(left_tensor.shape[0])
+        == _resolve_concrete_int(right_tensor.shape[0])
+    ):
+        return _same_page_layouts_overlap(
+            left_tensor, right_tensor, left_rel, right_rel
+        )
+    return _layouts_overlap(left_rel, right_rel)
+
+
 def _require_disjoint_operands(
     *,
     mutable: tuple[tuple[str, torch.Tensor], ...],
     read_only: tuple[tuple[str, torch.Tensor], ...],
 ) -> None:
-    mutable_layouts = tuple(
-        (
-            name,
-            _coalesce_byte_layout(
-                int(tensor.data_ptr()),
-                tuple(int(s) for s in tensor.shape),
-                tuple(int(s) for s in tensor.stride()),
-                int(tensor.element_size()),
-            ),
+    mutable_entries: list[tuple[str, torch.Tensor, _ByteLayout | None]] = []
+    for name, tensor in mutable:
+        raw = unwrap_tracing_tensor(tensor)
+        base = safe_data_ptr(raw, unwrapped=True)
+        layout = (
+            None
+            if base is None
+            else _coalesce_byte_layout(
+                base,
+                tuple(int(s) for s in raw.shape),
+                tuple(int(s) for s in raw.stride()),
+                int(raw.element_size()),
+            )
         )
-        for name, tensor in mutable
-    )
-    read_only_layouts = tuple(
-        (
-            name,
-            _coalesce_byte_layout(
-                int(tensor.data_ptr()),
-                tuple(int(s) for s in tensor.shape),
-                tuple(int(s) for s in tensor.stride()),
-                int(tensor.element_size()),
-            ),
+        mutable_entries.append((name, raw, layout))
+    read_only_entries: list[tuple[str, torch.Tensor, _ByteLayout | None]] = []
+    for name, tensor in read_only:
+        raw = unwrap_tracing_tensor(tensor)
+        base = safe_data_ptr(raw, unwrapped=True)
+        layout = (
+            None
+            if base is None
+            else _coalesce_byte_layout(
+                base,
+                tuple(int(s) for s in raw.shape),
+                tuple(int(s) for s in raw.stride()),
+                int(raw.element_size()),
+            )
         )
-        for name, tensor in read_only
-    )
-    for index, (left_name, left_layout) in enumerate(mutable_layouts):
-        for right_name, right_layout in mutable_layouts[index + 1 :]:
-            if _layouts_overlap(left_layout, right_layout):
+        read_only_entries.append((name, raw, layout))
+    for index, (left_name, left_tensor, left_layout) in enumerate(mutable_entries):
+        for right_name, right_tensor, right_layout in mutable_entries[index + 1 :]:
+            if _operands_overlap(
+                left_tensor,
+                left_layout,
+                right_tensor,
+                right_layout,
+                same_page_mutable=True,
+            ):
                 raise ValueError(
                     f"mutable buffers {left_name} and {right_name} must not overlap"
                 )
-        for right_name, right_layout in read_only_layouts:
-            if _layouts_overlap(left_layout, right_layout):
+        for right_name, right_tensor, right_layout in read_only_entries:
+            if _operands_overlap(
+                left_tensor,
+                left_layout,
+                right_tensor,
+                right_layout,
+                same_page_mutable=False,
+            ):
                 raise ValueError(
                     f"mutable buffer {left_name} must not overlap read-only "
                     f"tensor {right_name}"
@@ -431,7 +581,8 @@ def _check_layout(
 
     elem_size = int(tensor.element_size())
     if check_ptr:
-        if tensor.numel() and int(tensor.data_ptr()) % align:
+        ptr = safe_data_ptr(tensor)
+        if ptr is not None and tensor.numel() and ptr % align:
             raise ValueError(f"{name} must be {align}-byte aligned")
     if rank > 1:
         for size, step in zip(tensor.shape[:-1], tensor.stride()[:-1], strict=True):
@@ -475,7 +626,7 @@ def _check_scalar_scale(name, tensor, *, device, check_ptr: bool = True):
 
 
 def validate_static_operands(
-    query: PagedKVWriteQuery,
+    query: PagedKVWriteQuery | None,
     device: torch.device,
     *,
     key,
@@ -503,8 +654,20 @@ def validate_static_operands(
         else torch.device(device)
     )
     q = query
-    fp8 = q.kv_dtype == "float8_e4m3fn"
-    nvfp4 = q.kv_dtype in _NVFP4_KV_FORMATS
+    nvfp4 = (
+        (q.kv_dtype in _NVFP4_KV_FORMATS)
+        if q is not None
+        else (k_scales is not None or v_scales is not None)
+    )
+    fp8 = (
+        (q.kv_dtype == "float8_e4m3fn")
+        if q is not None
+        else (
+            not nvfp4
+            and isinstance(k_cache, torch.Tensor)
+            and k_cache.dtype in (torch.float8_e4m3fn, torch.uint8)
+        )
+    )
     effective_dummy = fallback_dummy_scale if dummy_scale is None else dummy_scale
 
     _check_autograd_contract(
@@ -540,8 +703,20 @@ def validate_static_operands(
         v_cache=v_cache,
         slot_mapping=slot_mapping,
     )
-    ops = kv_write_operands(q.kv_dtype)
-    for name, rank, _, align in ops[:5]:
+    if q is not None:
+        ops = kv_write_operands(q.kv_dtype)
+        layout_specs = [(name, rank, align) for name, rank, _, align in ops[:5]]
+    else:
+        ops = None
+        cache_align = 8 if nvfp4 else 16
+        layout_specs = [
+            ("key", 3, 16),
+            ("value", 3, 16),
+            ("k_cache", 4, cache_align),
+            ("v_cache", 4, cache_align),
+            ("slot_mapping", 1, 8),
+        ]
+    for name, rank, align in layout_specs:
         _check_layout(
             name,
             tensors[name],
@@ -554,17 +729,21 @@ def validate_static_operands(
     tokens = slot_mapping.shape[0]
     if slot_mapping.dtype != torch.int64:
         raise ValueError("slot_mapping must be contiguous int64 [T]")
+    expected_heads = q.num_kv_heads if q is not None else key.shape[1]
+    expected_dk = q.head_dim_k if q is not None else key.shape[2]
+    expected_dv = q.head_dim_v if q is not None else value.shape[2]
+    expected_page_size = q.page_size if q is not None else k_cache.shape[1]
     for name, rows, dim in (
-        ("key", key, q.head_dim_k),
-        ("value", value, q.head_dim_v),
+        ("key", key, expected_dk),
+        ("value", value, expected_dv),
     ):
         if rows.dtype != torch.bfloat16:
-            raise ValueError(f"{name} must be BF16 [T, {q.num_kv_heads}, {dim}]")
+            raise ValueError(f"{name} must be BF16 [T, {expected_heads}, {dim}]")
         _check_shape_suffix(
             rows.shape[1:],
-            (q.num_kv_heads, dim),
+            (expected_heads, dim),
             lambda name=name, dim=dim: (
-                f"{name} must be BF16 [T, {q.num_kv_heads}, {dim}]"
+                f"{name} must be BF16 [T, {expected_heads}, {dim}]"
             ),
         )
         if _is_symbolic_int(rows.shape[0]) or _is_symbolic_int(tokens):
@@ -576,28 +755,34 @@ def validate_static_operands(
             raise ValueError(f"{name} has fewer rows than slot_mapping")
 
     if nvfp4:
+        kv_label = q.kv_dtype if q is not None else "nvfp4"
         if k_scale is not None or v_scale is not None:
             raise ValueError(
-                f"{q.kv_dtype} KV writes use k_scales/v_scales, not per-tensor k_scale/v_scale"
+                f"{kv_label} KV writes use k_scales/v_scales, not per-tensor k_scale/v_scale"
             )
         if dummy_scale is not None:
-            raise ValueError(f"{q.kv_dtype} KV writes do not accept dummy_scale")
+            raise ValueError(f"{kv_label} KV writes do not accept dummy_scale")
         if k_scales is None or v_scales is None:
-            raise ValueError(f"{q.kv_dtype} KV writes require k_scales and v_scales")
+            raise ValueError(f"{kv_label} KV writes require k_scales and v_scales")
         for name, cache, dim in (
-            ("k_cache", k_cache, q.head_dim_k // 2),
-            ("v_cache", v_cache, q.head_dim_v // 2),
+            ("k_cache", k_cache, expected_dk),
+            ("v_cache", v_cache, expected_dv),
         ):
             _check_shape_suffix(
-                cache.shape[1:],
-                (q.page_size, q.num_kv_heads, dim),
+                cache.shape[1:3],
+                (expected_page_size, expected_heads),
+                lambda name=name: f"{name} geometry differs from preparation",
+            )
+            _check_dim_eq(
+                cache.shape[3] * 2,
+                dim,
                 lambda name=name: f"{name} geometry differs from preparation",
             )
             if cache.dtype != torch.uint8:
-                raise ValueError(f"{name} dtype must be torch.uint8 for {q.kv_dtype}")
+                raise ValueError(f"{name} dtype must be torch.uint8 for {kv_label}")
         for name, scale, dim in (
-            ("k_scales", k_scales, q.head_dim_k // 16),
-            ("v_scales", v_scales, q.head_dim_v // 16),
+            ("k_scales", k_scales, expected_dk),
+            ("v_scales", v_scales, expected_dv),
         ):
             if not isinstance(scale, torch.Tensor):
                 raise TypeError(
@@ -618,8 +803,13 @@ def validate_static_operands(
                 check_overlap=False,
             )
             _check_shape_suffix(
-                scale_u8.shape[1:],
-                (q.page_size, q.num_kv_heads, dim),
+                scale_u8.shape[1:3],
+                (expected_page_size, expected_heads),
+                lambda name=name: f"{name} geometry differs from preparation",
+            )
+            _check_dim_eq(
+                scale_u8.shape[3] * 16,
+                dim,
                 lambda name=name: f"{name} geometry differs from preparation",
             )
             tensors[name] = scale_u8
@@ -641,12 +831,12 @@ def validate_static_operands(
             raise ValueError("k_scales/v_scales are only valid for NVFP4 KV writes")
         allowed = (torch.float8_e4m3fn, torch.uint8) if fp8 else (torch.bfloat16,)
         for name, cache, dim in (
-            ("k_cache", k_cache, q.head_dim_k),
-            ("v_cache", v_cache, q.head_dim_v),
+            ("k_cache", k_cache, expected_dk),
+            ("v_cache", v_cache, expected_dv),
         ):
             _check_shape_suffix(
                 cache.shape[1:],
-                (q.page_size, q.num_kv_heads, dim),
+                (expected_page_size, expected_heads, dim),
                 lambda name=name: f"{name} geometry differs from preparation",
             )
             if cache.dtype not in allowed:
@@ -675,7 +865,7 @@ def validate_static_operands(
             if effective_dummy is None:
                 if (
                     check_ptr
-                    or q.caller_owned_placeholders
+                    or (q is not None and q.caller_owned_placeholders)
                     or has_fallback_dummy_scale is False
                 ):
                     raise ValueError(

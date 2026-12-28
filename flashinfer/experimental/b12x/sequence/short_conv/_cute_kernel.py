@@ -11,9 +11,9 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.memory import (
-    ld_global_b16,
     ld_global_nc_f32,
     ld_global_nc_v2_u32,
+    ld_global_u16,
     ld_global_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
@@ -257,6 +257,7 @@ class SpeculativeDecodeShortConvKernel:
         block_c: int = 32,
     ):
         assert block_c % 32 == 0
+        assert int(state_capacity) >= int(state_length) + int(max_speculative)
         self.channels = int(channels)
         self.kernel_size = int(kernel_size)
         self.dilation = int(dilation)
@@ -452,7 +453,9 @@ class SpeculativeDecodeShortConvKernel:
         if request < num_seqs:
             fresh = fresh_i != Int32(0)
             live = slot >= Int64(0)
-            rollback = accepted - Int32(1)
+            rollback = Int32(0)
+            if accepted > Int32(1):
+                rollback = accepted - Int32(1)
             if rollback > Int32(self.max_speculative):
                 rollback = Int32(self.max_speculative)
             query_length = query_end - query_start
@@ -487,42 +490,18 @@ class SpeculativeDecodeShortConvKernel:
                     slot * Int64(self.stride_state_slot)
                     + Int64(ch) * Int64(self.state_capacity)
                 ) * Int64(2)
-                hist_fast = (
-                    live
-                    and (not fresh)
-                    and rollback >= Int32(0)
-                    and (
-                        rollback + Int32(self.state_length)
-                        <= Int32(self.state_capacity)
-                    )
-                )
-                hval = Uint32(0)
-                if hist_fast:
+                if live and (not fresh):
                     h_base = (
                         state_base_addr + ch_state_base + Int64(rollback) * Int64(2)
                     )
                     for pos in cutlass.range_constexpr(self.state_length):
                         hval = Uint32(0)
                         if const_expr(self.exact_channels) or c_ok:
-                            hval = ld_global_b16(h_base + Int64(pos * 2))
+                            hval = Uint32(ld_global_u16(h_base + Int64(pos * 2)))
                         hist[pos] = hval
                 else:
                     for pos in cutlass.range_constexpr(self.state_length):
-                        hval = Uint32(0)
-                        src_pos = Int32(pos) + rollback
-                        if (
-                            live
-                            and (not fresh)
-                            and (const_expr(self.exact_channels) or c_ok)
-                            and src_pos >= Int32(0)
-                            and src_pos < Int32(self.state_capacity)
-                        ):
-                            hval = ld_global_b16(
-                                state_base_addr
-                                + ch_state_base
-                                + Int64(src_pos) * Int64(2)
-                            )
-                        hist[pos] = hval
+                        hist[pos] = Uint32(0)
 
             if const_expr(self.spec_prefetch_x):
                 if query_start != Int32(0):

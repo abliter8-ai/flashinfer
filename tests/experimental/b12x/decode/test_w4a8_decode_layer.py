@@ -2085,6 +2085,7 @@ def test_w4a8_dynamic_valid_rows_cudagraph_replay_tp1(
             stream=stream,
         )
 
+    stream.wait_stream(torch.cuda.current_stream(device))
     with torch.cuda.stream(stream):
         _call()
     stream.synchronize()
@@ -2094,9 +2095,9 @@ def test_w4a8_dynamic_valid_rows_cudagraph_replay_tp1(
     stream.synchronize()
 
     for v in valid_seq:
-        work_scratch.fill_(0x5A)
-        num_valid_buf.fill_(v)
         with torch.cuda.stream(stream):
+            work_scratch.fill_(0x5A)
+            num_valid_buf.fill_(v)
             g.replay()
         stream.synchronize()
         if v > 0:

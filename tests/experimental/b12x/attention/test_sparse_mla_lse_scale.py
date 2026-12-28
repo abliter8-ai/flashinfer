@@ -176,7 +176,7 @@ def test_prepared_non_decode_state_scales_lse_once_and_preserves_specials(
 
     if has_extra_cache:
         monkeypatch.setattr(
-            "b12x.attention.sparse_mla._preparation._run_dual_glm_prefill_mg",
+            "b12x.attention.sparse_mla._preparation._run_glm_prefill_mg",
             fake_dual,
         )
     else:
@@ -260,7 +260,7 @@ def test_prepared_non_decode_compile_only_does_not_scale_launch_tuple(
     sentinel_launches = ("launch-part-0", "launch-part-1")
     if has_extra_cache:
         monkeypatch.setattr(
-            "b12x.attention.sparse_mla._preparation._run_dual_glm_prefill_mg",
+            "b12x.attention.sparse_mla._preparation._run_glm_prefill_mg",
             lambda *_a, **_k: sentinel_launches,
         )
     else:

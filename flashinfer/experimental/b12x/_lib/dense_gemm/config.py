@@ -343,7 +343,7 @@ def _max_active_clusters_for(
     return (
         sm_count
         if cluster_size == 1
-        else min(get_max_active_clusters(cluster_size), sm_count)
+        else min(get_max_active_clusters(cluster_size), sm_count // cluster_size)
     )
 
 

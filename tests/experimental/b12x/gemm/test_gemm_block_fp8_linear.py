@@ -152,18 +152,36 @@ def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
     monkeypatch.setattr(block_fp8, "require_prepared", lambda *args: state)
 
     stream = torch.cuda.Stream(device=device)
-    import cuda.bindings.runtime as cudart
+    current_stream = SimpleNamespace(cuda_stream=0xCAFE, device=device)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: current_stream)
+    import cuda.bindings.driver as cuda
 
-    def fake_stream_get_device(handle):
+    ctx_stack: list[int] = []
+
+    def fake_get_ctx_v2(handle):
         raw = int(handle)
         assert raw not in (0, 1, 2)
         if raw == 1234:
-            return cudart.cudaError_t.cudaSuccess, 1
+            return cuda.CUresult.CUDA_SUCCESS, 0x101, 0
         if raw == 5678:
-            return cudart.cudaError_t.cudaSuccess, 0
-        return cudart.cudaError_t.cudaErrorInvalidResourceHandle, 0
+            return cuda.CUresult.CUDA_SUCCESS, 0x100, 0
+        return cuda.CUresult.CUDA_ERROR_INVALID_HANDLE, 0, 0
 
-    monkeypatch.setattr(cudart, "cudaStreamGetDevice", fake_stream_get_device)
+    def fake_push_ctx(ctx):
+        ctx_stack.append(int(ctx))
+        return (cuda.CUresult.CUDA_SUCCESS,)
+
+    def fake_get_device():
+        dev = 1 if ctx_stack[-1] == 0x101 else 0
+        return cuda.CUresult.CUDA_SUCCESS, dev
+
+    def fake_pop_ctx():
+        return cuda.CUresult.CUDA_SUCCESS, ctx_stack.pop()
+
+    monkeypatch.setattr(cuda, "cuStreamGetCtx_v2", fake_get_ctx_v2, raising=False)
+    monkeypatch.setattr(cuda, "cuCtxPushCurrent", fake_push_ctx)
+    monkeypatch.setattr(cuda, "cuCtxGetDevice", fake_get_device)
+    monkeypatch.setattr(cuda, "cuCtxPopCurrent", fake_pop_ctx)
 
     for requested, expected in (
         (stream, stream),
@@ -453,12 +471,25 @@ def test_block_fp8_quantize_dest_storage_scratch_alignment_and_weight_alias_guar
 
 def test_block_fp8_single_execution_context_per_functional_call(monkeypatch):
     device = torch.device("cuda:1")
-    import cuda.bindings.runtime as cudart
+    import cuda.bindings.driver as cuda
 
     monkeypatch.setattr(
-        cudart,
-        "cudaStreamGetDevice",
-        lambda _h: (cudart.cudaError_t.cudaSuccess, 1),
+        torch.cuda,
+        "current_stream",
+        lambda _dev: SimpleNamespace(cuda_stream=0xCAFE, device=device),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuStreamGetCtx_v2",
+        lambda _h: (cuda.CUresult.CUDA_SUCCESS, 0x101, 0),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        cuda, "cuCtxPushCurrent", lambda _ctx: (cuda.CUresult.CUDA_SUCCESS,)
+    )
+    monkeypatch.setattr(cuda, "cuCtxGetDevice", lambda: (cuda.CUresult.CUDA_SUCCESS, 1))
+    monkeypatch.setattr(
+        cuda, "cuCtxPopCurrent", lambda: (cuda.CUresult.CUDA_SUCCESS, 0x101)
     )
     external_wraps = 0
 
@@ -522,6 +553,156 @@ def test_block_fp8_single_execution_context_per_functional_call(monkeypatch):
     recorded.clear()
     state_cuda.run_binding(binding, stream=1234)
     assert recorded == [(("external", 1234, device), 10)]
+
+
+def test_block_fp8_current_stream_fast_path_avoids_driver_and_runtime_queries(
+    monkeypatch,
+):
+    device = torch.device("cuda:1")
+    current = SimpleNamespace(cuda_stream=0x123400, device=device)
+    import cuda.bindings.driver as cuda
+    import cuda.bindings.runtime as cudart
+
+    entered_streams: list[object] = []
+
+    @contextmanager
+    def fake_device(_dev):
+        yield
+
+    @contextmanager
+    def fake_stream(stream_obj):
+        entered_streams.append(stream_obj)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
+    monkeypatch.setattr(torch.cuda, "stream", fake_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: current)
+    monkeypatch.setattr(
+        torch.cuda,
+        "ExternalStream",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("must not wrap current stream in ExternalStream")
+        ),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuStreamGetCtx_v2",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("must not query cuStreamGetCtx_v2 for current stream")
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuStreamGetCtx",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("must not query cuStreamGetCtx for current stream")
+        ),
+    )
+    monkeypatch.setattr(
+        cudart,
+        "cudaStreamGetDevice",
+        lambda *args, **kwargs: (
+            cudart.cudaError_t.cudaErrorStreamCaptureUnsupported,
+            None,
+        ),
+    )
+
+    with prep._execution_context(device, current.cuda_stream) as resolved:
+        assert resolved is current
+    assert entered_streams == [current]
+
+
+@pytest.mark.parametrize("use_v2", [True, False])
+def test_block_fp8_raw_stream_validation_uses_driver_ctx_and_pops_on_error(
+    monkeypatch, use_v2: bool
+):
+    device = torch.device("cuda:1")
+    import cuda.bindings.driver as cuda
+    import cuda.bindings.runtime as cudart
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        cudart,
+        "cudaStreamGetDevice",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("must not call cudaStreamGetDevice")
+        ),
+    )
+    if use_v2:
+        monkeypatch.setattr(
+            cuda,
+            "cuStreamGetCtx_v2",
+            lambda _h: (
+                events.append("get_ctx_v2") or (cuda.CUresult.CUDA_SUCCESS, 0xBEEF, 0)
+            ),
+            raising=False,
+        )
+    else:
+        monkeypatch.delattr(cuda, "cuStreamGetCtx_v2", raising=False)
+        monkeypatch.setattr(
+            cuda,
+            "cuStreamGetCtx",
+            lambda _h: (
+                events.append("get_ctx") or (cuda.CUresult.CUDA_SUCCESS, 0xBEEF)
+            ),
+        )
+    monkeypatch.setattr(
+        cuda,
+        "cuCtxPushCurrent",
+        lambda _ctx: (events.append("push") or (cuda.CUresult.CUDA_SUCCESS,)),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuCtxGetDevice",
+        lambda: (events.append("get_dev") or (cuda.CUresult.CUDA_SUCCESS, 1)),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuCtxPopCurrent",
+        lambda: (events.append("pop") or (cuda.CUresult.CUDA_SUCCESS, 0xBEEF)),
+    )
+
+    prep._validate_raw_cuda_stream_device(0x222200, device)
+    assert events == [
+        "get_ctx_v2" if use_v2 else "get_ctx",
+        "push",
+        "get_dev",
+        "pop",
+    ]
+
+    # Context stack must still be popped if cuCtxGetDevice fails.
+    events.clear()
+    monkeypatch.setattr(
+        cuda,
+        "cuCtxGetDevice",
+        lambda: (
+            events.append("get_dev_fail")
+            or (cuda.CUresult.CUDA_ERROR_INVALID_CONTEXT, 0)
+        ),
+    )
+    with pytest.raises(ValueError, match="CUDA_ERROR_INVALID_CONTEXT"):
+        prep._validate_raw_cuda_stream_device(0x222200, device)
+    assert events[-1] == "pop"
+
+    # Null context and overflowing raw handles are rejected before pushing context.
+    if use_v2:
+        monkeypatch.setattr(
+            cuda,
+            "cuStreamGetCtx_v2",
+            lambda _h: (cuda.CUresult.CUDA_SUCCESS, 0, 0),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            cuda,
+            "cuStreamGetCtx",
+            lambda _h: (cuda.CUresult.CUDA_SUCCESS, 0),
+        )
+    with pytest.raises(ValueError, match="null CUDA context"):
+        prep._validate_raw_cuda_stream_device(0x222200, device)
+    with pytest.raises(ValueError, match="invalid block-FP8 CUDA stream handle"):
+        prep._validate_raw_cuda_stream_device(1 << 80, device)
 
 
 def _make_block_fp8_weight(
@@ -864,6 +1045,28 @@ def test_block_fp8_explicit_stream_protects_temporary_inputs_from_allocator_reus
                 torch.testing.assert_close(cap_out[:, :, 0], expected, rtol=0, atol=0)
             finally:
                 graph.reset()
+
+            # Forked side-stream raw handle during active CUDA Graph capture exercises the
+            # non-current driver-API context validation path without invalidating capture.
+            fork_binding, fork_scratch, fork_out = _storage(
+                bound_plan, template_src, packed, bias=template_bias
+            )
+            side = torch.cuda.Stream()
+            fork_graph = torch.cuda.CUDAGraph()
+            try:
+                consumer.wait_stream(default)
+                with torch.cuda.graph(fork_graph, stream=consumer):
+                    side.wait_stream(consumer)
+                    fork_binding.run(stream=side.cuda_stream)
+                    consumer.wait_stream(side)
+                with torch.cuda.stream(consumer):
+                    fork_scratch.fill_(0x5A)
+                    fork_out.fill_(float("nan"))
+                    fork_graph.replay()
+                consumer.synchronize()
+                torch.testing.assert_close(fork_out[:, :, 0], expected, rtol=0, atol=0)
+            finally:
+                fork_graph.reset()
 
 
 def test_block_fp8_cuda_guards_reject_misaligned_source_and_bias_output_alias():

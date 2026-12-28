@@ -356,8 +356,8 @@ def _compile_sm120_fmha_fp8_ragged_kernel_cached(
 ):
     from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        raise RuntimeError("SM120 PRIMS FMHA compilation requires SM120")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        raise RuntimeError("Ragged FP8 TMA FMHA compilation requires SM120 or SM121")
     vd_suffix = "" if out_head_dim == head_dim else f"_vd{out_head_dim}"
     kernel_name = (
         f"ragged_{_dtype_name(in_dtype)}_{_dtype_name(out_dtype)}"

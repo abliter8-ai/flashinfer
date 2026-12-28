@@ -1769,7 +1769,9 @@ def test_mul1_legacy_workspace_pool_lookup_non_trellis_and_trellis(
             shared_memory_per_block_optin=101376,
         ),
     )
-    monkeypatch.setattr(fused_moe_impl, "get_num_sm", lambda _dev=None: 48)
+    monkeypatch.setattr(
+        fused_moe_impl, "get_active_sm_count", lambda _dev=None, **_kw: 48
+    )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     # _plan_core_workspace fallback selects (64, 128, 64, 128) when n % 256 != 0 and tile_config is None.

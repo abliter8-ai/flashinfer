@@ -38,6 +38,10 @@ class FusedMoeCombineNormQuery:
             raise ValueError("norm_dtype must be None, 'fp32', or 'fp64'")
         if self.norm_weight_dtype not in ("bfloat16", "float32"):
             raise ValueError("norm_weight_dtype must be 'bfloat16' or 'float32'")
+        if self.norm_dtype is None and self.norm_weight_dtype != "bfloat16":
+            raise ValueError(
+                "norm_weight_dtype must be 'bfloat16' when norm_dtype is None"
+            )
         for name in ("has_shared_expert", "has_residual", "use_pdl", "fast_math"):
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f"{name} must be a bool")

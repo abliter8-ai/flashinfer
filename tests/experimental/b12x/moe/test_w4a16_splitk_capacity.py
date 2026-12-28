@@ -18,7 +18,7 @@ from b12x.moe.fused_moe import _impl
 def test_two_plane_prefill_arena(monkeypatch, intermediate, budget_mib):
     # 64 MiB of route outputs, two activation planes, and at most 32 MiB
     # per projection for split-K. N=640 halves the FC1 column budget again.
-    monkeypatch.setattr(_impl, "get_num_sm", lambda device: 188)
+    monkeypatch.setattr(_impl, "get_active_sm_count", lambda device, **_kw: 188)
     weights = moe.plan_weights(
         source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
         activation=moe.ActivationSpec(
@@ -259,7 +259,7 @@ def test_full_rotation_fc2_aliases_rotation_a_gate_and_shrinks_cache13(monkeypat
     )
     from b12x.moe.fused_moe.trellis import TrellisConfig
 
-    monkeypatch.setattr(_impl, "get_num_sm", lambda device: 48)
+    monkeypatch.setattr(_impl, "get_active_sm_count", lambda device, **_kw: 48)
     hidden, intermediate, experts, topk, tokens = 6144, 1152, 384, 6, 4096
     routed_rows = tokens * topk
     fc1_cols = 2 * intermediate

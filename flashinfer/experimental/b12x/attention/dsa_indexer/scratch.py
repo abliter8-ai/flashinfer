@@ -1029,7 +1029,11 @@ def _resolve_indexer_paged_route(
                 route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
         else:
             route = INDEXER_PAGED_ROUTE_TILED
-            if os.getenv("B12X_FUSED_INDEXER", "1") != "0":
+            if (
+                os.getenv("B12X_FUSED_INDEXER", "1") != "0"
+                and str(caps.score_mode) == "dsa"
+                and int(caps.page_size) == 64
+            ):
                 from b12x.attention.dsa_indexer.fused_indexer import (
                     resolve_fused_indexer_path,
                 )
@@ -1093,6 +1097,7 @@ def _resolve_indexer_paged_route(
                 topk=int(caps.topk),
                 num_rows=int(caps.max_q_rows),
                 width=int(width),
+                num_heads=int(caps.num_q_heads),
             )
             and _num_q_head_tiles(int(caps.num_q_heads)) in (1, 2, 4)
         ):

@@ -204,6 +204,134 @@ def test_strided_overlap_and_internal_layout_contracts_on_cpu():
     assert big_a.dims == ((1048576, 128),)
     assert not prep._layouts_overlap(big_a, big_b)
 
+    # 8. Interleaved circular continuation views (window_pages() / ring_pages() across
+    # muse_glimmer, muse_spark, ergo, and inkling2) expose K and V over one reserved_backing
+    # with identical page stride and page-aligned offsets separated by at least one window
+    # (>= 1 page). Same-page K[p] and V[p] are disjoint for every p and must be accepted,
+    # while sub-page shifts and colliding differing-page-stride views must still fail closed.
+    for rows, window_pages, row_pages, heads, dim, dtype in (
+        (8, 16, 128, 4, 128, torch.float8_e4m3fn),
+        (4, 16, 64, 4, 128, torch.bfloat16),
+        (4, 8, 64, 2, 128, torch.float8_e4m3fn),
+        (4, 4, 32, 4, 128, torch.float8_e4m3fn),
+        (4, 4, 40, 4, 128, torch.float8_e4m3fn),
+    ):
+        page_tokens = 128
+        page_elems = page_tokens * heads * dim
+        row_bytes = row_pages * page_elems * dtype.itemsize
+        reserved_backing = torch.zeros((rows, row_bytes), dtype=torch.uint8)
+        pages = (rows - 1) * row_pages + window_pages
+        k_win = reserved_backing.view(dtype).as_strided(
+            (pages, page_tokens, heads, dim),
+            (page_elems, heads * dim, dim, 1),
+            storage_offset=0,
+        )
+        v_win = reserved_backing.view(dtype).as_strided(
+            (pages, page_tokens, heads, dim),
+            (page_elems, heads * dim, dim, 1),
+            storage_offset=window_pages * page_elems,
+        )
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", k_win), ("v_cache", v_win)),
+            read_only=(),
+        )
+        # Half-page offset collides within every page p and must be rejected.
+        v_half = reserved_backing.view(dtype).as_strided(
+            (pages, page_tokens, heads, dim),
+            (page_elems, heads * dim, dim, 1),
+            storage_offset=page_elems // 2,
+        )
+        with pytest.raises(ValueError, match="overlap"):
+            prep._require_disjoint_operands(
+                mutable=(("k_cache", k_win), ("v_cache", v_half)),
+                read_only=(),
+            )
+        # Read-only source overlapping the destination backing must still fail.
+        with pytest.raises(ValueError, match="overlap"):
+            prep._require_disjoint_operands(
+                mutable=(("k_cache", k_win), ("v_cache", v_win)),
+                read_only=(("key", k_win[0, :4]),),
+            )
+
+    # Differing page strides (e.g. NVFP4 data vs scale) where page p=1 collides must fail,
+    # whereas non-overlapping page-interleaved [data, scale] per page succeeds.
+    nv_slab = torch.zeros((4 * 256,), dtype=torch.uint8)
+    nv_data = nv_slab.as_strided((4, 16, 2, 8), (256, 16, 8, 1), storage_offset=0)
+    nv_scale_collide_p1 = nv_slab.as_strided(
+        (4, 16, 2, 1), (32, 2, 1, 1), storage_offset=256
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", nv_data), ("k_scales", nv_scale_collide_p1)),
+            read_only=(),
+        )
+    nv_interleaved = torch.zeros((4, 512), dtype=torch.uint8)
+    nv_data_ok = nv_interleaved.as_strided(
+        (4, 16, 2, 8), (512, 16, 8, 1), storage_offset=0
+    )
+    nv_scale_ok = nv_interleaved.as_strided(
+        (4, 16, 2, 1), (512, 2, 1, 1), storage_offset=256
+    )
+    prep._require_disjoint_operands(
+        mutable=(("k_cache", nv_data_ok), ("k_scales", nv_scale_ok)),
+        read_only=(),
+    )
+
+    # Pointerless FakeTensor and meta tensors must still check storage aliasing
+    # (never fail open on k_cache is v_cache or overlapping shared views).
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        fake_backing = torch.empty(
+            (16, 64, 2, 128), dtype=torch.bfloat16, device="cuda:0"
+        )
+        page_elems = 64 * 2 * 128
+        fk_win = fake_backing.as_strided(
+            (4, 64, 2, 128), (page_elems, 2 * 128, 128, 1), storage_offset=0
+        )
+        fv_win = fake_backing.as_strided(
+            (4, 64, 2, 128),
+            (page_elems, 2 * 128, 128, 1),
+            storage_offset=4 * page_elems,
+        )
+        # Page-disjoint window_pages() views on FakeTensor pass.
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", fk_win), ("v_cache", fv_win)),
+            read_only=(),
+        )
+        # Identical or overlapping FakeTensor caches must fail closed.
+        with pytest.raises(ValueError, match="overlap"):
+            prep._require_disjoint_operands(
+                mutable=(("k_cache", fk_win), ("v_cache", fk_win)),
+                read_only=(),
+            )
+        # Aliased FakeTensor with symbolic offset must fail closed.
+        u_off = env.create_unbacked_symint()
+        torch._check(u_off >= 0)
+        torch._check(u_off <= page_elems)
+        fv_sym = fake_backing.as_strided(
+            (4, 64, 2, 128), (page_elems, 2 * 128, 128, 1), storage_offset=u_off
+        )
+        with pytest.raises(ValueError, match="overlap"):
+            prep._require_disjoint_operands(
+                mutable=(("k_cache", fk_win), ("v_cache", fv_sym)),
+                read_only=(),
+            )
+
+    meta_a = torch.empty((2, 16, 2, 32), dtype=torch.bfloat16, device="meta")
+    meta_b = torch.empty((2, 16, 2, 32), dtype=torch.bfloat16, device="meta")
+    prep._require_disjoint_operands(
+        mutable=(("k_cache", meta_a), ("v_cache", meta_b)),
+        read_only=(),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", meta_a), ("v_cache", meta_a)),
+            read_only=(),
+        )
+
 
 def test_make_plan_and_materialize_validate_device_ordinal_and_scope(monkeypatch):
     with pytest.raises(ValueError, match="CUDA device"):

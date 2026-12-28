@@ -120,17 +120,33 @@ def compile_block_fp8(query_payload, config_payload, ordinal, sm_count):
 
 
 def _validate_raw_cuda_stream_device(raw_stream: int, device: torch.device) -> None:
-    import cuda.bindings.runtime as cudart
+    import cuda.bindings.driver as cuda
 
-    get_device = getattr(cudart, "cudaStreamGetDevice", None)
-    if get_device is None:
-        raise RuntimeError(
-            "cuda.bindings.runtime.cudaStreamGetDevice is required to validate "
-            "nonzero raw CUDA stream handles"
-        )
-    error, stream_device = get_device(cudart.cudaStream_t(raw_stream))
-    if error != cudart.cudaError_t.cudaSuccess:
+    try:
+        handle = cuda.CUstream(raw_stream)
+    except OverflowError as exc:
+        raise ValueError(f"invalid block-FP8 CUDA stream handle: {raw_stream}") from exc
+    # Query the owning context through the driver API instead of cudaStreamGetDevice,
+    # which returns cudaErrorStreamCaptureUnsupported and invalidates active stream
+    # capture on drivers such as 580.x.
+    get_ctx_v2 = getattr(cuda, "cuStreamGetCtx_v2", None)
+    if get_ctx_v2 is not None:
+        error, ctx, _green_ctx = get_ctx_v2(handle)
+    else:
+        error, ctx = cuda.cuStreamGetCtx(handle)
+    if error != cuda.CUresult.CUDA_SUCCESS:
         raise ValueError(f"invalid block-FP8 CUDA stream handle: {error.name}")
+    if ctx is None or int(ctx) == 0:
+        raise ValueError("invalid block-FP8 CUDA stream handle: null CUDA context")
+    (push_error,) = cuda.cuCtxPushCurrent(ctx)
+    if push_error != cuda.CUresult.CUDA_SUCCESS:
+        raise ValueError(f"invalid block-FP8 CUDA stream handle: {push_error.name}")
+    try:
+        dev_error, stream_device = cuda.cuCtxGetDevice()
+        if dev_error != cuda.CUresult.CUDA_SUCCESS:
+            raise ValueError(f"invalid block-FP8 CUDA stream handle: {dev_error.name}")
+    finally:
+        cuda.cuCtxPopCurrent()
     device_index = (
         torch.cuda.current_device() if device.index is None else int(device.index)
     )
@@ -196,10 +212,14 @@ def _execution_context(device: torch.device, stream: object | None):
                     if raw_stream is None or raw_stream in (0, 1):
                         torch_stream = torch.cuda.default_stream(device)
                     else:
-                        _validate_raw_cuda_stream_device(raw_stream, device)
-                        torch_stream = torch.cuda.ExternalStream(
-                            raw_stream, device=device
-                        )
+                        current = torch.cuda.current_stream(device)
+                        if raw_stream == int(current.cuda_stream):
+                            torch_stream = current
+                        else:
+                            _validate_raw_cuda_stream_device(raw_stream, device)
+                            torch_stream = torch.cuda.ExternalStream(
+                                raw_stream, device=device
+                            )
                 stack.enter_context(torch.cuda.stream(torch_stream))
         yield torch_stream
 

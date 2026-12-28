@@ -43,7 +43,7 @@ def _tc_tuples(
 
 
 def test_prq_tuning_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 89
+    assert TUNING.candidate_contract_version == 90
 
 
 @pytest.mark.parametrize("recipe", ("nrv2", "nrv2_g16", "nrv3_g128", "nrv3_g16"))

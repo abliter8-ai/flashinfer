@@ -6,11 +6,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import torch
 from cutlass import Float32, Int32
-from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
@@ -20,8 +18,11 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from ._impl import (
+    _check_autograd_contract,
     _check_no_illegal_aliasing,
     _check_tensor_layout,
+    _to_dlpack_args,
+    _validate_scalar_params,
     compile_fused_rope_nvfp4_kv_write,
     fused_rope_nvfp4_kv_operands,
 )
@@ -81,10 +82,25 @@ class PreparedFusedRopeNvfp4Kv:
         has_qk_norm = q_norm_weight is not None
         if has_qk_norm != q.has_qk_norm:
             raise ValueError(f"prepared has_qk_norm={q.has_qk_norm}, got {has_qk_norm}")
-        if not math.isfinite(float(eps)) or float(eps) < 0.0:
-            raise ValueError(f"eps must be finite and non-negative, got {eps!r}")
-        if not math.isfinite(float(mscale)):
-            raise ValueError(f"mscale must be finite, got {mscale!r}")
+        _validate_scalar_params(eps, mscale)
+
+        if query.ndim != 3 or key.ndim != 3 or value.ndim != 3 or q_out.ndim != 3:
+            raise ValueError(
+                "query, key, value, and q_out must be rank-3 [T, H, D] tensors"
+            )
+        if (
+            k_cache.ndim != 4
+            or v_cache.ndim != 4
+            or k_scales.ndim != 4
+            or v_scales.ndim != 4
+        ):
+            raise ValueError(
+                "k_cache, v_cache, k_scales, and v_scales must be rank-4 [pages, P, Hkv, ...] tensors"
+            )
+        if slot_mapping.ndim != 1 or positions.ndim != 1 or inv_freq.ndim != 1:
+            raise ValueError(
+                "slot_mapping, positions, and inv_freq must be rank-1 tensors"
+            )
 
         tokens = int(query.shape[0])
         if (
@@ -240,6 +256,24 @@ class PreparedFusedRopeNvfp4Kv:
             k_norm_weight=k_norm_weight,
         )
 
+        _check_autograd_contract(
+            {
+                "query": query,
+                "key": key,
+                "value": value,
+                "q_out": q_out,
+                "k_cache": k_cache,
+                "k_scales": k_scales,
+                "v_cache": v_cache,
+                "v_scales": v_scales,
+                "slot_mapping": slot_mapping,
+                "positions": positions,
+                "inv_freq": inv_freq,
+                "q_norm_weight": q_norm_weight,
+                "k_norm_weight": k_norm_weight,
+            }
+        )
+
         if tokens == 0:
             return
 
@@ -262,12 +296,7 @@ class PreparedFusedRopeNvfp4Kv:
             has_qk_norm=q.has_qk_norm,
             norm_weight_bf16=q.norm_weight_bf16,
         )
-        dl_args = []
-        for name, _, dtype, align in ops:
-            tensor = tensors[name]
-            converted = from_dlpack(tensor, assumed_align=align)
-            converted.element_type = dtype
-            dl_args.append(converted.mark_layout_dynamic(leading_dim=tensor.ndim - 1))
+        dl_args = _to_dlpack_args(tensors, ops)
 
         with torch.cuda.device(self.device):
             run_compiled(
@@ -306,7 +335,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         use_pdl=bool(caps.use_pdl),
     )
     device = torch.device(caps.device)
-    if device.type == "cuda" and device.index is None:
+    if device.type != "cuda":
+        raise ValueError(f"CUDA device required, got {device!r}")
+    if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
 
     def jobs(config, detected):
@@ -319,9 +350,22 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         )
 
     def materialize(selection, detected):
-        program = compile_kernel(TUNING.encode_query(query), detected.ordinal)
-        load_programs(program)
-        cuda_device = torch.device("cuda", detected.ordinal)
+        del selection
+        ordinal = detected.ordinal
+        if ordinal is None:
+            raise RuntimeError("fused_rope_nvfp4_kv requires a CUDA device")
+        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+            raise ValueError(
+                f"fused_rope_nvfp4_kv requires a non-negative integer CUDA ordinal, got {ordinal!r}"
+            )
+        if ordinal != device.index:
+            raise ValueError(
+                f"fused_rope_nvfp4_kv plan targets {device}, got CUDA ordinal {ordinal}"
+            )
+        cuda_device = torch.device("cuda", ordinal)
+        with torch.cuda.device(cuda_device):
+            program = compile_kernel(TUNING.encode_query(query), ordinal)
+            load_programs(program)
         return attach_programs(
             PreparedFusedRopeNvfp4Kv(query, cuda_device, program),
             program,

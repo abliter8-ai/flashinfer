@@ -15,6 +15,7 @@ from b12x._lib.scratch_layout import (
     materialize_scratch_view,
 )
 from b12x.preparation import FrozenMapping, Plan
+from b12x.preparation._tracing import unwrap_tracing_tensor
 from b12x.preparation.types import require_prepared
 
 from ._tuning import PleHashConfig
@@ -54,6 +55,7 @@ def _require_tensor(
 
 
 def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
+    tensor = unwrap_tracing_tensor(tensor)
     start = int(tensor.untyped_storage().data_ptr()) + int(
         tensor.storage_offset()
     ) * int(tensor.element_size())

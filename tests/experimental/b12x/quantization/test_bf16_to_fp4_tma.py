@@ -91,7 +91,7 @@ _RESOURCE_SHAPES = [
 def test_dsl_compile_options_are_fresh_process_stable(
     tmp_path: Path,
 ) -> None:
-    require_b12x()
+    device = require_b12x()
     script = r"""
 import json
 import hashlib
@@ -198,7 +198,9 @@ print(json.dumps(result, sort_keys=True))
             provenance[level]["kwargs_hash"]
             == hashlib.sha256(provenance[level]["kwargs_json"].encode()).hexdigest()
         )
-    assert provenance["gpu_execution"]["capability"] == [12, 0]
+    assert provenance["gpu_execution"]["capability"] == list(
+        torch.cuda.get_device_capability(device)
+    )
     assert provenance["gpu_execution"]["packed_nonzero"] > 0
     assert provenance["gpu_execution"]["scale_nonzero"] > 0
 

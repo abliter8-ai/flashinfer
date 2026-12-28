@@ -17,9 +17,14 @@ supported. K/V may have different head dimensions.
 
 Every int64 slot-map entry is `page * page_size + offset`. Negative and
 out-of-capacity destinations are skipped. Source storage must remain valid
-even for skipped rows. Live destinations must be unique, and sources must not
-overlap destination elements. FP8 uses independent positive finite float32
-K/V scales and stores saturating `E4M3(source / scale)`. BF16 copies are exact.
+even for skipped rows. Live destinations must be unique, sources must not
+overlap destination elements, and same-page K/V destination elements must be
+disjoint. Page-disjoint interleaved circular cache views (such as
+`window_pages()` / `ring_pages()` over shared continuation backing) are
+supported provided live `slot_mapping` pages in a single call do not
+cross-alias K and V across tokens. FP8 uses independent positive finite
+float32 K/V scales and stores saturating `E4M3(source / scale)`. BF16 copies
+are exact.
 
 The caller retains all tensors and the prepared plan until captured graphs
 have drained. Slot maps and FP8 scales may change in place between replays.

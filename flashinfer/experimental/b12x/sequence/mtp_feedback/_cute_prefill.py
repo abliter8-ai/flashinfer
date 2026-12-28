@@ -28,7 +28,11 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.utils.device import current_cuda_stream
 
-from ._cute_prefill_config import supports_prefill, tensors_support_prefill
+from ._cute_prefill_config import (
+    TMA_ALIGNMENT_BYTES,
+    supports_prefill,
+    tensors_support_prefill,
+)
 from b12x._lib.program_cache import register_program_cache
 
 
@@ -63,6 +67,16 @@ def _selp_l2_policy(
             ip=ip,
         )
     )
+
+
+def _overlaps_real(left: torch.Tensor, right: torch.Tensor) -> bool:
+    if left.numel() == 0 or right.numel() == 0:
+        return False
+    left_start = int(left.data_ptr())
+    left_end = left_start + int(left.numel()) * int(left.element_size())
+    right_start = int(right.data_ptr())
+    right_end = right_start + int(right.numel()) * int(right.element_size())
+    return left_start < right_end and right_start < left_end
 
 
 def _cutlass_runtime_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -654,6 +668,34 @@ def compile_mtp_prefill_bf16_gemm(
                 ),
             )
 
+        target_device = torch.device("cuda", cache_key[0])
+
+        def _validate_runtime_tensor(name: str, tensor: torch.Tensor) -> torch.Tensor:
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(
+                    f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
+                )
+            runtime = _cutlass_runtime_tensor(tensor)
+            if runtime.layout != torch.strided:
+                raise ValueError(
+                    f"{name} must have strided layout, got {runtime.layout}"
+                )
+            if runtime.dtype != torch.bfloat16:
+                raise TypeError(
+                    f"{name} must have dtype torch.bfloat16, got {runtime.dtype}"
+                )
+            if runtime.device != target_device:
+                raise ValueError(
+                    f"{name} must be on {target_device}, got {runtime.device}"
+                )
+            if not runtime.is_contiguous():
+                raise ValueError(f"{name} must be contiguous")
+            if runtime.numel() and int(runtime.data_ptr()) % TMA_ALIGNMENT_BYTES != 0:
+                raise ValueError(
+                    f"{name} must be {TMA_ALIGNMENT_BYTES}-byte aligned for TMA"
+                )
+            return runtime
+
         def launch(
             inputs: torch.Tensor,
             weight: torch.Tensor,
@@ -667,16 +709,61 @@ def compile_mtp_prefill_bf16_gemm(
                     "token_path is required for the broadcast-add epilogue"
                 )
             token_argument = output if token_path is None else token_path
-            live = rows if live_rows is None else int(live_rows)
+            if live_rows is None:
+                live = rows
+            else:
+                if isinstance(live_rows, bool) or not isinstance(live_rows, int):
+                    raise TypeError(
+                        "live_rows must be an integer or None, got "
+                        f"{type(live_rows).__name__}"
+                    )
+                live = live_rows
             if live < 0 or live > rows:
                 raise ValueError(f"live_rows must be in [0, {rows}], got {live}")
+            runtime_inputs = _validate_runtime_tensor("inputs", inputs)
+            runtime_weight = _validate_runtime_tensor("weight", weight)
+            runtime_token = _validate_runtime_tensor("token_path", token_argument)
+            runtime_output = _validate_runtime_tensor("output", output)
+            if tuple(runtime_inputs.shape) != (rows, reduction_width):
+                raise ValueError(
+                    f"inputs must have shape {(rows, reduction_width)}, got "
+                    f"{tuple(runtime_inputs.shape)}"
+                )
+            if tuple(runtime_weight.shape) != (output_columns, reduction_width):
+                raise ValueError(
+                    f"weight must have shape {(output_columns, reduction_width)}, got "
+                    f"{tuple(runtime_weight.shape)}"
+                )
+            required_output_elems = live * output_columns
+            if int(runtime_output.numel()) < required_output_elems:
+                raise ValueError(
+                    f"output has {int(runtime_output.numel())} elements, "
+                    f"requires at least {required_output_elems}"
+                )
+            if add_token_path:
+                required_token_elems = (
+                    (live + streams - 1) // streams
+                ) * output_columns
+                if int(runtime_token.numel()) < required_token_elems:
+                    raise ValueError(
+                        f"token_path has {int(runtime_token.numel())} elements, "
+                        f"requires at least {required_token_elems}"
+                    )
+            read_only_operands: list[tuple[str, torch.Tensor]] = [
+                ("inputs", runtime_inputs),
+                ("weight", runtime_weight),
+            ]
+            if add_token_path:
+                read_only_operands.append(("token_path", runtime_token))
+            for operand_name, operand in read_only_operands:
+                if _overlaps_real(runtime_output, operand):
+                    raise ValueError(
+                        f"mutable buffer output must not overlap read-only "
+                        f"tensor {operand_name}"
+                    )
             if live == 0:
                 return
-            runtime_inputs = _cutlass_runtime_tensor(inputs)
-            runtime_weight = _cutlass_runtime_tensor(weight)
-            runtime_token = _cutlass_runtime_tensor(token_argument)
-            runtime_output = _cutlass_runtime_tensor(output)
-            with torch.cuda.device(runtime_inputs.device):
+            with torch.cuda.device(target_device):
                 capturing = torch.cuda.is_current_stream_capturing()
                 if capturing and not launch.__b12x_warmed__:
                     raise RuntimeError(

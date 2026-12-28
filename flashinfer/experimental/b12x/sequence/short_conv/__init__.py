@@ -11,15 +11,18 @@ Packed device metadata supports decode, prefill, and mixed batches. History is
 ``[slot, channels, dilation * (kernel_size - 1) + max_speculative_tokens]``
 in chronological order. Prefill commits all input rows. Decode commits its
 first input and retains speculative candidates in the tail; the following
-call selects history at ``num_accepted_tokens - 1``. Ordinary decode accepts
+call selects history at ``max(num_accepted_tokens - 1, 0)`` (values ``<= 1``
+clamp to zero rollback). Ordinary decode accepts
 one token. Fresh slots ignore all prior history, including speculative tails.
 
 Counts must be within the declared capacities, query boundaries must be
 monotone and span the live tokens, and nonnegative state slots must be unique
 and in range. Negative slots produce zero output and do not update history.
-Decode query lengths and accepted counts are in ``[1, 1 + max_speculative_tokens]``;
-empty requests are allowed and leave state unchanged. Inactive metadata is
-not read. These device-value invariants are caller responsibilities.
+Decode query lengths are in ``[1, 1 + max_speculative_tokens]`` and accepted
+counts are in ``[1, 1 + max_speculative_tokens]`` with values ``<= 1`` clamping
+to zero rollback; empty requests are allowed and leave state unchanged.
+Inactive metadata is not read. These device-value invariants are caller
+responsibilities.
 """
 
 from typing import TYPE_CHECKING

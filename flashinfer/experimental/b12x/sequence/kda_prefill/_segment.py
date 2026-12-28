@@ -56,10 +56,16 @@ from .._shared.delta_prefill.workspace import (
     validate_shared_memory,
 )
 from . import _impl
+from ._ops import (
+    _check_fake_scalars,
+    _validate_fake_kda_operands,
+    _validate_fake_plan,
+)
 from ._tuning import (
     _SM121_L2_STATE_BYTES_MAX,
     KdaPrefillConfig,
     KdaPrefillQuery,
+    _validate_integer_fields,
     tiles_capacity,
 )
 
@@ -155,6 +161,7 @@ def _segment_validate_config(
     del device
     if config.backend != BACKEND:
         raise ValueError(f"unsupported KDA segment backend {config.backend!r}")
+    _validate_integer_fields(config)
     if config.v_split not in _SEGMENT_V_SPLIT_CHOICES:
         raise ValueError(
             f"unsupported KDA segment v_split {config.v_split!r}; expected {_SEGMENT_V_SPLIT_CHOICES}"
@@ -164,11 +171,7 @@ def _segment_validate_config(
     if config.stages not in STAGE_CHOICES:
         raise ValueError(f"unsupported KDA segment stages {config.stages!r}")
     full_window = tiles_capacity(query.max_tokens, query.max_seqs)
-    if (
-        isinstance(config.window_tiles, bool)
-        or int(config.window_tiles) < int(query.max_seqs)
-        or int(config.window_tiles) > full_window
-    ):
+    if config.window_tiles < query.max_seqs or config.window_tiles > full_window:
         raise ValueError(
             f"KDA segment prefill requires window_tiles in {query.max_seqs}..{full_window}, "
             f"got {config.window_tiles}"
@@ -390,16 +393,20 @@ class _SegmentState:
             for k, v in inputs.items()
             if k not in ("checkpoint_state_indices", "checkpoint_offsets")
         }
+        seq_capacity = min(
+            max(int(inputs["cu_seqlens"].numel()) - 1, 0),
+            self.layout.caps.max_seqs,
+        )
         transfer_binding = self._make_binding(
             layout=self.full_layout,
             plan=plan,
             scratch=scratch,
             pool=pool,
             output=output,
-            initial_state_indices=self.identity_indices,
-            final_state_indices=self.transfer_indices,
-            checkpoint_state_indices=self.no_checkpoint_indices,
-            checkpoint_offsets=self.no_checkpoint_offsets,
+            initial_state_indices=self.identity_indices[:seq_capacity],
+            final_state_indices=self.transfer_indices[:seq_capacity],
+            checkpoint_state_indices=self.no_checkpoint_indices[:seq_capacity],
+            checkpoint_offsets=self.no_checkpoint_offsets[:seq_capacity],
             **base,
         )
         local_binding = self._make_binding(
@@ -408,21 +415,22 @@ class _SegmentState:
             scratch=scratch,
             pool=pool,
             output=output,
-            initial_state_indices=self.zero_indices,
-            final_state_indices=self.local_indices,
+            initial_state_indices=self.zero_indices[:seq_capacity],
+            final_state_indices=self.local_indices[:seq_capacity],
             checkpoint_state_indices=ckpt_idx,
             checkpoint_offsets=ckpt_off,
             **base,
         )
         gate_scale = lower_bound_v * _LOG2E
         launched = self.layout.max_windows
-        if launched == 1:
-            prologue(local_binding)
-            prepare(local_binding, scale_v, gate_scale, eps_v, 0)
-            transfer_prog(transfer_binding, 0)
-            local_prog(local_binding, 0)
-            return
         device = output.device
+        if launched == 1:
+            with torch.cuda.device(device):
+                prologue(local_binding)
+                prepare(local_binding, scale_v, gate_scale, eps_v, 0)
+                transfer_prog(transfer_binding, 0)
+                local_prog(local_binding, 0)
+            return
         assert self.resources is not None
         with self.submit_lock, torch.cuda.device(device):
             main = torch.cuda.current_stream(device)
@@ -461,19 +469,24 @@ class _SegmentState:
             for k, v in inputs.items()
             if k not in ("checkpoint_state_indices", "checkpoint_offsets")
         }
+        seq_capacity = min(
+            max(int(inputs["cu_seqlens"].numel()) - 1, 0),
+            self.layout.caps.max_seqs,
+        )
         output_binding = self._make_binding(
             layout=self.full_layout,
             plan=plan,
             scratch=scratch,
             pool=pool,
             output=output,
-            initial_state_indices=self.output_indices,
-            final_state_indices=self.output_indices,
+            initial_state_indices=self.output_indices[:seq_capacity],
+            final_state_indices=self.output_indices[:seq_capacity],
             checkpoint_state_indices=ckpt_idx,
             checkpoint_offsets=ckpt_off,
             **base,
         )
-        correct_prog(output_binding, 0)
+        with torch.cuda.device(output.device):
+            correct_prog(output_binding, 0)
 
 
 def segment_plan(
@@ -540,23 +553,33 @@ def segment_plan(
     def materialize(selection, device):
         from .._shared.delta_prefill._cute_kernels import _SideResources
 
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is None:
+            raise RuntimeError("KDA segment prefill requires a CUDA device")
+        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+            raise ValueError(f"invalid KDA segment CUDA ordinal {ordinal!r}")
+        if caps.device.index is not None and ordinal != caps.device.index:
+            raise ValueError(
+                f"KDA segment CUDA ordinal {ordinal} does not match plan device {caps.device}"
+            )
+        cuda_device = torch.device("cuda", ordinal)
+
         layout = _materialize_segment_layout(caps, selection.config)
         full_layout = _full_segment_layout(layout)
-        programs = compile_segment(
-            FrozenMapping(replace(query, autotune_effort="default").to_dict()),
-            FrozenMapping(SEGMENT_TUNING.encode_config(selection.config)),
-            device.ordinal,
-        )
-        load_programs(programs)
         idx_dtype = getattr(torch, query.state_indices_dtype)
-        dev = caps.device
         m = caps.max_seqs
-        arange = torch.arange(m, dtype=idx_dtype)
-        if layout.max_windows > 1:
-            with torch.cuda.device(dev):
+        arange = torch.arange(m, dtype=idx_dtype, device="cpu")
+        with torch.cuda.device(cuda_device):
+            programs = compile_segment(
+                FrozenMapping(replace(query, autotune_effort="default").to_dict()),
+                FrozenMapping(SEGMENT_TUNING.encode_config(selection.config)),
+                ordinal,
+            )
+            load_programs(programs)
+            if layout.max_windows > 1:
                 needed = 2 * int(layout.max_windows) + 1
                 needed_out = int(layout.max_windows)
-                current = torch.cuda.current_stream(dev)
+                current = torch.cuda.current_stream(cuda_device)
                 events = []
                 for _ in range(needed):
                     event = torch.cuda.Event()
@@ -568,13 +591,34 @@ def segment_plan(
                     event.record(current)
                     out_events.append(event)
                 resources = _SideResources(
-                    stream=torch.cuda.Stream(device=dev),
+                    stream=torch.cuda.Stream(device=cuda_device),
                     events=events,
-                    out_stream=torch.cuda.Stream(device=dev),
+                    out_stream=torch.cuda.Stream(device=cuda_device),
                     out_events=out_events,
                 )
-        else:
-            resources = None
+            else:
+                resources = None
+            zero_indices = allocate_constant(
+                (m,), dtype=idx_dtype, device=cuda_device
+            ).zero_()
+            identity_indices = allocate_constant(
+                (m,), dtype=idx_dtype, device=cuda_device
+            ).fill_(1)
+            transfer_indices = copy_to_device_constant(
+                (2 + arange).to(idx_dtype), cuda_device
+            )
+            local_indices = copy_to_device_constant(
+                (2 + m + arange).to(idx_dtype), cuda_device
+            )
+            output_indices = copy_to_device_constant(
+                (2 + 2 * m + arange).to(idx_dtype), cuda_device
+            )
+            no_checkpoint_indices = allocate_constant(
+                (m,), dtype=idx_dtype, device=cuda_device
+            ).zero_()
+            no_checkpoint_offsets = allocate_constant(
+                (m,), dtype=torch.int32, device=cuda_device
+            ).zero_()
         return _SegmentState(
             query=query,
             layout=layout,
@@ -587,21 +631,13 @@ def segment_plan(
                 getattr(torch, query.dt_bias_dtype),
                 idx_dtype,
             ),
-            zero_indices=allocate_constant((m,), dtype=idx_dtype, device=dev).zero_(),
-            identity_indices=allocate_constant((m,), dtype=idx_dtype, device=dev).fill_(
-                1
-            ),
-            transfer_indices=copy_to_device_constant((2 + arange).to(idx_dtype), dev),
-            local_indices=copy_to_device_constant((2 + m + arange).to(idx_dtype), dev),
-            output_indices=copy_to_device_constant(
-                (2 + 2 * m + arange).to(idx_dtype), dev
-            ),
-            no_checkpoint_indices=allocate_constant(
-                (m,), dtype=idx_dtype, device=dev
-            ).zero_(),
-            no_checkpoint_offsets=allocate_constant(
-                (m,), dtype=torch.int32, device=dev
-            ).zero_(),
+            zero_indices=zero_indices,
+            identity_indices=identity_indices,
+            transfer_indices=transfer_indices,
+            local_indices=local_indices,
+            output_indices=output_indices,
+            no_checkpoint_indices=no_checkpoint_indices,
+            no_checkpoint_offsets=no_checkpoint_offsets,
         )
 
     return Plan(
@@ -649,7 +685,21 @@ def _segment_summarize_op(
 def _fake_segment_summarize(
     inputs, scratch, pool, output, plan_handle, lower_bound, scale, eps
 ):
-    pass
+    _check_fake_scalars(lower_bound, scale, eps)
+    plan = _validate_fake_plan(
+        plan_handle, expected_component="sequence.kda_prefill.segment"
+    )
+    _validate_fake_kda_operands(
+        plan,
+        input_names=_SEGMENT_INPUTS,
+        inputs=inputs,
+        scratch=scratch,
+        recurrent_state=pool,
+        output=output,
+        state_name="pool",
+        require_state_indices=False,
+    )
+    return None
 
 
 @torch.library.custom_op(
@@ -676,7 +726,20 @@ def _segment_finalize_op(
 
 @_segment_finalize_op.register_fake
 def _fake_segment_finalize(inputs, scratch, pool, output, plan_handle):
-    pass
+    plan = _validate_fake_plan(
+        plan_handle, expected_component="sequence.kda_prefill.segment"
+    )
+    _validate_fake_kda_operands(
+        plan,
+        input_names=_SEGMENT_INPUTS,
+        inputs=inputs,
+        scratch=scratch,
+        recurrent_state=pool,
+        output=output,
+        state_name="pool",
+        require_state_indices=False,
+    )
+    return None
 
 
 def segment_summarize(
@@ -701,6 +764,21 @@ def segment_summarize(
     scale: float | None = None,
     eps: float = 1e-6,
 ) -> torch.Tensor:
+    """Run segment-parallel prologue, prepare, transfer (A), and local (B) passes.
+
+    Caller-owned ``pool`` reserves ``2 + 4 * max_seqs`` slots: slot ``0`` is the
+    null/zero slot, slot ``1`` must be initialized by the caller to per-head
+    identity matrices (used as the transfer-matrix initial state), slots
+    ``2..2 + max_seqs - 1`` receive transfer matrices ``A``, slots
+    ``2 + max_seqs..2 + 2 * max_seqs - 1`` receive local summaries ``B``, slots
+    ``2 + 2 * max_seqs..2 + 3 * max_seqs - 1`` hold incoming states ``S_in`` for
+    :func:`segment_finalize`, and slots ``2 + 3 * max_seqs..2 + 4 * max_seqs - 1``
+    hold convergence probes. Live sequence capacity ``cu_seqlens.numel() - 1`` may
+    be any integer in ``1..caps.max_seqs``.
+    """
+    if not isinstance(plan, Plan):
+        raise TypeError("plan must be a Plan")
+    _impl._reject_bool_scalars(lower_bound, scale, eps)
     _segment_summarize_op(
         [
             q,
@@ -746,6 +824,15 @@ def segment_finalize(
     q: torch.Tensor | None = None,
     k: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Run segment-parallel finalize pass using prepared ``scratch`` and ``pool``.
+
+    Expects incoming states ``S_in`` in ``pool`` slots
+    ``2 + 2 * max_seqs + seq`` for each live sequence ``0..seq_capacity - 1``
+    where ``seq_capacity = cu_seqlens.numel() - 1`` is in ``1..caps.max_seqs``.
+    When ``q`` or ``k`` is omitted, ``v`` is passed as a read-only placeholder.
+    """
+    if not isinstance(plan, Plan):
+        raise TypeError("plan must be a Plan")
     q_buf = v if q is None else q
     k_buf = v if k is None else k
     _segment_finalize_op(

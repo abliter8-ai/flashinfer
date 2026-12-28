@@ -550,11 +550,10 @@ def test_sm121_dense_prefill_tuning_defaults_reachability_and_non_sm121_invarian
     assert cfg_small_2048.programmatic_serialization is True
 
     # Compute-bound regime (M >= 1024 with >= 2 waves of 128x128 CTAs on both
-    # WO-A and WO-B): SM121 selects (128, 128)/k64 + unroll + preserve_raster.
+    # WO-A and WO-B, outside the 128x256 regime): SM121 selects (128, 128)/k64.
     for groups, rank, hidden, width, tokens in (
         (2, 1024, 5120, 4096, 1024),
         (2, 1024, 5120, 4096, 2048),
-        (2, 1024, 5120, 4096, 4096),
         (1, 1024, 5120, 4096, 2048),
         (1, 512, 2560, 2048, 4096),
     ):
@@ -581,6 +580,18 @@ def test_sm121_dense_prefill_tuning_defaults_reachability_and_non_sm121_invarian
         def_big = {c for _, c in TUNING.choices(q_big, gb10)}
         assert cfg_big in def_big
         assert any(c.wo_a_mma_tiler_mn == (64, 128) for c in def_big)
+
+    # TP4 M=4096 (groups=2, rank=1024 -> K_b=2048, >= 4 waves on WO-A and WO-B)
+    # promotes to (128, 256)/k64 with Stream-K on WO-A (K_a=4096, rem=16) and
+    # DP on WO-B (K_b=2048 < 3072).
+    q_tp4_4096 = prefill_q(groups=2, rank=1024, hidden=5120, max_tokens=4096)
+    cfg_tp4_4096 = TUNING.default_config(q_tp4_4096, gb10)
+    assert cfg_tp4_4096.wo_a_mma_tiler_mn == (128, 256)
+    assert cfg_tp4_4096.wo_b_mma_tiler_mn == (128, 256)
+    assert cfg_tp4_4096.wo_a_prefill_variant == "v15_241_sk"
+    assert cfg_tp4_4096.wo_b_prefill_variant == "v15_241_dp"
+    TUNING.validate_config(q_tp4_4096, cfg_tp4_4096, gb10)
+    assert cfg_tp4_4096 in {c for _, c in TUNING.choices(q_tp4_4096, gb10)}
 
     # Non-SM121 invariance: SM120 keeps evict_first=False, PDL=False defaults;
     # SM103 and device=None stay on the unmodified singleton default.

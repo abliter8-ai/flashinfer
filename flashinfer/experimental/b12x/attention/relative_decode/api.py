@@ -11,11 +11,13 @@ from b12x.preparation.types import require_prepared
 
 from ..._lib.gating import default_is_supported
 from . import META
-from ._preparation import Binding, make_plan
+from ._preparation import Binding, _resolve_cuda_device, make_plan
 from ._tuning import (
     RelativeDecodeConfig,
     RelativeDecodeQuery,
     _default_config,
+    _require_exact_bool,
+    _require_exact_int,
     _validate_config,
     validate_query,
 )
@@ -69,7 +71,17 @@ def bind(
     state_rows: torch.Tensor | None = None,
     softmax_scale: float | None = None,
 ) -> Binding:
-    """Bind caller tensors to a prepared plan (capture-safe: no allocation)."""
+    """Bind caller tensors to a prepared plan (capture-safe: no allocation).
+
+    Callers must give each active request exclusive writable cache slots:
+    shared read-only prefix pages are supported, whereas a physical page being
+    written by one active request must not be read or written by another active
+    request in the same launch.
+    """
+    if not isinstance(plan, Plan):
+        raise TypeError(f"plan must be a Plan, got {type(plan).__name__}")
+    if not isinstance(q, torch.Tensor):
+        raise TypeError(f"q must be a torch.Tensor, got {type(q).__name__}")
     state = require_prepared(plan, _COMPONENT, q.device)
     return state.bind(
         plan=plan,
@@ -97,11 +109,26 @@ def run(binding: Binding) -> torch.Tensor:
     """Launch the prepared forward (and split merge); returns ``gated``."""
     if not isinstance(binding, Binding):
         raise TypeError("binding must be relative_decode.Binding")
+    if not isinstance(binding.plan, Plan):
+        raise TypeError(
+            f"binding.plan must be a Plan, got {type(binding.plan).__name__}"
+        )
+    if not isinstance(binding.q, torch.Tensor):
+        raise TypeError(
+            f"binding.q must be a torch.Tensor, got {type(binding.q).__name__}"
+        )
     return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(binding)
 
 
 def is_supported(device=None) -> bool:
-    return default_is_supported(device, requires=META.requires)
+    try:
+        if not torch.cuda.is_available():
+            return False
+        if device is not None:
+            device = _resolve_cuda_device(device, check_available=True)
+        return default_is_supported(device, requires=META.requires)
+    except (TypeError, ValueError, RuntimeError, AssertionError):
+        return False
 
 
 def supports(
@@ -121,18 +148,27 @@ def supports(
     if not is_supported(device):
         return False
     try:
+        q_heads = _require_exact_int("num_q_heads", num_q_heads)
+        kv_heads = _require_exact_int("num_kv_heads", num_kv_heads)
+        hdim = _require_exact_int("head_dim", head_dim)
+        window = _require_exact_bool("is_window", is_window)
+        commit = _require_exact_bool("commit_ring", commit_ring)
+        pow_size = _require_exact_int("page_or_window", page_or_window)
+        wleft = _require_exact_int("window_left", window_left)
+        rext = _require_exact_int("rel_extent", rel_extent)
+        max_q = _require_exact_int("max_q_per_req", max_q_per_req)
         query = RelativeDecodeQuery(
-            num_q_heads=int(num_q_heads),
-            num_kv_heads=int(num_kv_heads),
-            head_dim=int(head_dim),
-            is_window=bool(is_window),
-            commit_ring=bool(commit_ring),
-            page_or_window=int(page_or_window),
-            window_left=int(window_left),
-            rel_extent=int(rel_extent),
+            num_q_heads=q_heads,
+            num_kv_heads=kv_heads,
+            head_dim=hdim,
+            is_window=window,
+            commit_ring=commit,
+            page_or_window=pow_size,
+            window_left=wleft,
+            rel_extent=rext,
             max_batch=1,
-            max_q_per_req=int(max_q_per_req),
-            max_total_q=int(max_q_per_req),
+            max_q_per_req=max_q,
+            max_total_q=max_q,
             sm_count=1,
         )
         validate_query(query)

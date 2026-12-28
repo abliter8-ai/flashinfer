@@ -90,7 +90,7 @@ def _load_shared_u16(addr: Int32, *, loc=None, ip=None) -> Uint32:
             [Int32(addr).ir_value(loc=loc, ip=ip)],
             "ld.shared.u16 $0, [$1];",
             "=r,r",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -250,14 +250,14 @@ def mask_and_scale(
     gid = lane >> Int32(2)
     candidate0 = chunk_begin + local_warp * Int32(16) + gid
     candidate1 = candidate0 + Int32(8)
+    for idx in cutlass.range_constexpr(4):
+        qk[idx] = qk[idx] * scale_log2
     if candidate0 < visible_begin or candidate0 >= visible_end:
         qk[0] = Float32(_MASK)
         qk[1] = Float32(_MASK)
     if candidate1 < visible_begin or candidate1 >= visible_end:
         qk[2] = Float32(_MASK)
         qk[3] = Float32(_MASK)
-    for idx in cutlass.range_constexpr(4):
-        qk[idx] = qk[idx] * scale_log2
     return qk
 
 

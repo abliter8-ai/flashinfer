@@ -50,6 +50,12 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint32, const_expr
 from cutlass.cute.runtime import from_dlpack, make_fake_tensor
 import torch
+from torch.fx.experimental.symbolic_shapes import (
+    statically_known_false,
+    statically_known_true,
+)
+
+from b12x.preparation._tracing import safe_data_ptr, unwrap_tracing_tensor
 
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
@@ -927,11 +933,12 @@ def _check_tensor_layout(
         raise ValueError(f"{name} shape {tuple(tensor.shape)} exceeds Int32 domain")
     if tensor.numel() == 0:
         return
-    if tensor.stride(-1) != 1:
+    if tensor.shape[-1] > 1 and tensor.stride(-1) != 1:
         raise ValueError(
             f"{name} must have unit inner stride, got stride {tensor.stride()}"
         )
-    if tensor.data_ptr() % align != 0:
+    ptr = safe_data_ptr(tensor)
+    if ptr is not None and ptr % align != 0:
         raise ValueError(f"{name} base pointer must be {align}-byte aligned")
     elem_bytes = tensor.element_size()
     for axis in range(rank - 1):
@@ -948,15 +955,63 @@ def _check_tensor_layout(
             span += (size - 1) * stride
 
 
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int] | None:
-    if t.numel() == 0:
-        return None
-    start = t.data_ptr()
-    end = start + t.element_size()
-    for dim, stride in zip(t.shape, t.stride(), strict=True):
+def _resolve_concrete_int(value: object) -> int | None:
+    if not isinstance(value, torch.SymInt):
+        return int(value)
+    node = getattr(value, "node", None)
+    expr = getattr(node, "expr", None)
+    if isinstance(expr, int) or getattr(expr, "is_Integer", False):
+        return int(expr)
+    return None
+
+
+def _concrete_byte_span(
+    start: int,
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    elem_bytes: int,
+) -> tuple[int, int]:
+    end = start + elem_bytes
+    for dim, stride in zip(shape, strides, strict=True):
         if dim > 1:
-            end += (dim - 1) * stride * t.element_size()
+            end += (dim - 1) * stride * elem_bytes
     return (start, end)
+
+
+def _relative_tensor_layout(
+    t: torch.Tensor,
+) -> tuple[int, tuple[int, ...], tuple[int, ...], int] | None:
+    offset = _resolve_concrete_int(t.storage_offset())
+    if offset is None:
+        return None
+    raw_shape = tuple(_resolve_concrete_int(dim) for dim in t.shape)
+    raw_strides = tuple(_resolve_concrete_int(stride) for stride in t.stride())
+    if any(dim is None for dim in raw_shape) or any(
+        stride is None for stride in raw_strides
+    ):
+        return None
+    shape = tuple(dim for dim in raw_shape if dim is not None)
+    strides = tuple(stride for stride in raw_strides if stride is not None)
+    elem_bytes = int(t.element_size())
+    return (offset * elem_bytes, shape, strides, elem_bytes)
+
+
+def _tensor_byte_span(
+    t: torch.Tensor, *, unwrapped: bool = False
+) -> tuple[int, int] | None:
+    if not unwrapped:
+        t = unwrap_tracing_tensor(t)
+    if any(_resolve_concrete_int(dim) == 0 for dim in t.shape):
+        return None
+    start = safe_data_ptr(t, unwrapped=True)
+    if start is None:
+        return None
+    return _concrete_byte_span(
+        start,
+        tuple(int(dim) for dim in t.shape),
+        tuple(int(stride) for stride in t.stride()),
+        int(t.element_size()),
+    )
 
 
 def _spans_overlap(a: tuple[int, int] | None, b: tuple[int, int] | None) -> bool:
@@ -966,44 +1021,379 @@ def _spans_overlap(a: tuple[int, int] | None, b: tuple[int, int] | None) -> bool
 
 
 def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
+    a = unwrap_tracing_tensor(a)
+    b = unwrap_tracing_tensor(b)
+    if any(_resolve_concrete_int(dim) == 0 for dim in a.shape) or any(
+        _resolve_concrete_int(dim) == 0 for dim in b.shape
+    ):
         return False
     # Compare absolute virtual address spans first; distinct PyTorch Storage wrappers
     # (e.g. torch.from_dlpack of an interior slice) can alias the same physical memory.
-    if not _spans_overlap(_tensor_byte_span(a), _tensor_byte_span(b)):
+    span_a = _tensor_byte_span(a, unwrapped=True)
+    span_b = _tensor_byte_span(b, unwrapped=True)
+    if span_a is not None and span_b is not None:
+        if not _spans_overlap(span_a, span_b):
+            return False
+        ptr_a, ptr_b = span_a[0], span_b[0]
+        shape_a = tuple(int(dim) for dim in a.shape)
+        strides_a = tuple(int(stride) for stride in a.stride())
+        elem_a = int(a.element_size())
+        shape_b = tuple(int(dim) for dim in b.shape)
+        strides_b = tuple(int(stride) for stride in b.stride())
+        elem_b = int(b.element_size())
+    elif span_a is not None or span_b is not None:
         return False
-    # Exact check for disjoint slices of a shared fused-QKV [T, ...] or hybrid KV [pages, ...] buffer.
-    if a.ndim == b.ndim and a.ndim in (3, 4) and a.shape[0] == b.shape[0]:
+    else:
+        if not torch._C._is_alias_of(a, b):
+            return False
+        rel_a = _relative_tensor_layout(a)
+        rel_b = _relative_tensor_layout(b)
+        if rel_a is None or rel_b is None:
+            # Fail closed when aliased pointerless tensors carry symbolic offsets or shapes.
+            return True
+        ptr_a, shape_a, strides_a, elem_a = rel_a
+        ptr_b, shape_b, strides_b, elem_b = rel_b
+        rel_span_a = _concrete_byte_span(ptr_a, shape_a, strides_a, elem_a)
+        rel_span_b = _concrete_byte_span(ptr_b, shape_b, strides_b, elem_b)
+        if not _spans_overlap(rel_span_a, rel_span_b):
+            return False
 
-        def _trailing_contiguous(t: torch.Tensor) -> tuple[bool, int]:
+    # Exact check for disjoint slices of a shared fused-QKV [T, ...] or hybrid KV [pages, ...] buffer.
+    if (
+        len(shape_a) == len(shape_b)
+        and len(shape_a) in (3, 4)
+        and shape_a[0] == shape_b[0]
+    ):
+
+        def _trailing_contiguous(
+            shape: tuple[int, ...], strides: tuple[int, ...], elem: int
+        ) -> tuple[bool, int]:
             expected = 1
             for dim, stride in zip(
-                reversed(t.shape[1:]), reversed(t.stride()[1:]), strict=True
+                reversed(shape[1:]), reversed(strides[1:]), strict=True
             ):
                 if dim > 1 and stride != expected:
                     return False, 0
                 expected *= dim
-            return True, expected * t.element_size()
+            return True, expected * elem
 
-        ok_a, row_bytes_a = _trailing_contiguous(a)
-        ok_b, row_bytes_b = _trailing_contiguous(b)
+        ok_a, row_bytes_a = _trailing_contiguous(shape_a, strides_a, elem_a)
+        ok_b, row_bytes_b = _trailing_contiguous(shape_b, strides_b, elem_b)
         if ok_a and ok_b:
-            row_stride_a = a.stride(0) * a.element_size()
-            row_stride_b = b.stride(0) * b.element_size()
+            row_stride_a = strides_a[0] * elem_a
+            row_stride_b = strides_b[0] * elem_b
             if (
                 row_stride_a == row_stride_b
                 and row_stride_a > 0
                 and row_bytes_a <= row_stride_a
                 and row_bytes_b <= row_stride_a
             ):
-                diff = b.data_ptr() - a.data_ptr()
+                diff = ptr_b - ptr_a
                 if diff >= 0 and diff < row_stride_a:
                     if row_bytes_a <= diff and diff + row_bytes_b <= row_stride_a:
                         return False
                 elif diff < 0 and -diff < row_stride_a:
                     if row_bytes_b <= -diff and -diff + row_bytes_a <= row_stride_a:
                         return False
+        if (
+            len(shape_a) == 3
+            and strides_a[0] == strides_b[0]
+            and strides_a[1] == strides_b[1]
+            and (shape_a[2] <= 1 or strides_a[2] == 1)
+            and (shape_b[2] <= 1 or strides_b[2] == 1)
+            and elem_a == elem_b
+        ):
+            elem = elem_a
+            s0 = strides_a[0] * elem
+            s1 = strides_a[1] * elem
+            w_a = shape_a[2] * elem
+            w_b = shape_b[2] * elem
+            if (
+                s1 > 0
+                and (shape_a[0] <= 1 or s0 >= max(shape_a[1], shape_b[1]) * s1)
+                and w_a <= s1
+                and w_b <= s1
+            ):
+                diff = ptr_b - ptr_a
+                if 0 <= diff < s1 and w_a <= diff and diff + w_b <= s1:
+                    return False
+                if 0 < -diff < s1 and w_b <= -diff and -diff + w_a <= s1:
+                    return False
     return True
+
+
+_MUTABLE_OPERAND_NAMES = ("q_out", "k_cache", "k_scales", "v_cache", "v_scales")
+
+
+def _validate_scalar_params(
+    eps: float,
+    mscale: float,
+    *,
+    allow_symbolic: bool = False,
+) -> None:
+    if isinstance(eps, bool):
+        raise TypeError(f"eps must be a real number, got bool {eps!r}")
+    if isinstance(mscale, bool):
+        raise TypeError(f"mscale must be a real number, got bool {mscale!r}")
+    if not (allow_symbolic and isinstance(eps, torch.SymFloat)):
+        eps_f = float(eps)
+        if not math.isfinite(eps_f) or eps_f < 0.0:
+            raise ValueError(f"eps must be finite and >= 0.0, got {eps!r}")
+    if not (allow_symbolic and isinstance(mscale, torch.SymFloat)):
+        mscale_f = float(mscale)
+        if not math.isfinite(mscale_f):
+            raise ValueError(f"mscale must be finite, got {mscale!r}")
+
+
+def _check_autograd_contract(
+    tensors: dict[str, torch.Tensor | None],
+) -> None:
+    for name in _MUTABLE_OPERAND_NAMES:
+        t = tensors.get(name)
+        if t is not None and t.requires_grad:
+            raise RuntimeError(
+                f"fused_rope_nvfp4_kv_write cannot mutate {name} with "
+                "requires_grad=True; detach mutable outputs first"
+            )
+    if torch.is_grad_enabled():
+        for name, t in tensors.items():
+            if t is not None and t.requires_grad:
+                raise RuntimeError(
+                    f"fused_rope_nvfp4_kv_write is inference-only and does not "
+                    f"support autograd on {name}; run under torch.no_grad() or "
+                    "torch.inference_mode(), or detach tensors requiring grad"
+                )
+
+
+def _to_dlpack_args(
+    tensors: dict[str, torch.Tensor],
+    ops: tuple[tuple[str, int, object, int], ...],
+) -> list:
+    dl_args = []
+    for name, _, dtype, align in ops:
+        t = tensors[name].detach()
+        if t.numel() > 0 and t.shape[-1] == 1 and t.stride(-1) != 1:
+            t = t.as_strided(t.shape, (*t.stride()[:-1], 1))
+        converted = from_dlpack(t, assumed_align=align)
+        converted.element_type = dtype
+        dl_args.append(converted.mark_layout_dynamic(leading_dim=t.ndim - 1))
+    return dl_args
+
+
+def _validate_fake_operands(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    q_out: torch.Tensor,
+    k_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_cache: torch.Tensor,
+    v_scales: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    q_norm_weight: torch.Tensor | None,
+    k_norm_weight: torch.Tensor | None,
+    eps: float,
+    mscale: float,
+    plan=None,
+) -> None:
+    if query.ndim != 3 or key.ndim != 3 or value.ndim != 3 or q_out.ndim != 3:
+        raise ValueError(
+            "query, key, value, and q_out must be rank-3 [T, H, D] tensors"
+        )
+    if (
+        k_cache.ndim != 4
+        or v_cache.ndim != 4
+        or k_scales.ndim != 4
+        or v_scales.ndim != 4
+    ):
+        raise ValueError(
+            "k_cache, v_cache, k_scales, and v_scales must be rank-4 [pages, P, Hkv, ...] tensors"
+        )
+    if slot_mapping.ndim != 1 or positions.ndim != 1 or inv_freq.ndim != 1:
+        raise ValueError("slot_mapping, positions, and inv_freq must be rank-1 tensors")
+    if (q_norm_weight is None) != (k_norm_weight is None):
+        raise ValueError(
+            "q_norm_weight and k_norm_weight must either both be provided or both be None"
+        )
+    _validate_scalar_params(eps, mscale, allow_symbolic=True)
+
+    device = query.device
+    if device.type not in ("cuda", "meta"):
+        raise ValueError(f"CUDA or Meta device required, got {device!r}")
+
+    has_qk_norm = q_norm_weight is not None
+    tokens, num_q_heads, head_dim = query.shape
+    num_kv_heads = key.shape[1]
+    num_pages, page_size = k_cache.shape[0], k_cache.shape[1]
+
+    if plan is not None:
+        q = plan.query
+        if has_qk_norm != q.has_qk_norm:
+            raise ValueError(f"prepared has_qk_norm={q.has_qk_norm}, got {has_qk_norm}")
+        if (
+            device.type != "meta"
+            and plan._device is not None
+            and device != plan._device
+        ):
+            raise ValueError(
+                f"operands must be on planned device {plan._device}, got {device}"
+            )
+        if (
+            (type(num_q_heads) is int and num_q_heads != q.num_q_heads)
+            or (type(num_kv_heads) is int and num_kv_heads != q.num_kv_heads)
+            or (type(head_dim) is int and head_dim != q.head_dim)
+        ):
+            raise ValueError("query/key/value/q_out shapes differ from plan")
+        if type(page_size) is int and page_size != q.page_size:
+            raise ValueError(
+                f"page_size {page_size} differs from planned page_size {q.page_size}"
+            )
+        if type(inv_freq.shape[0]) is int and inv_freq.shape[0] != q.rope_dim // 2:
+            raise ValueError(
+                f"inv_freq shape {tuple(inv_freq.shape)} does not match ({q.rope_dim // 2},)"
+            )
+    else:
+        if type(num_q_heads) is int and num_q_heads <= 0:
+            raise ValueError(f"num_q_heads must be positive, got {num_q_heads}")
+        if type(num_kv_heads) is int and num_kv_heads <= 0:
+            raise ValueError(f"num_kv_heads must be positive, got {num_kv_heads}")
+        if type(head_dim) is int and head_dim not in SUPPORTED_HEAD_DIMS:
+            raise ValueError(
+                f"head_dim must be one of {SUPPORTED_HEAD_DIMS}, got {head_dim}"
+            )
+        if type(page_size) is int and page_size not in SUPPORTED_PAGE_SIZES:
+            raise ValueError(
+                f"page_size must be one of {SUPPORTED_PAGE_SIZES}, got {page_size}"
+            )
+    if statically_known_false(head_dim % 16 == 0):
+        raise ValueError(f"head_dim must be a multiple of 16, got {head_dim}")
+    if not statically_known_true(head_dim % 16 == 0):
+        torch._check(
+            head_dim % 16 == 0,
+            lambda: f"head_dim must be a multiple of 16, got {head_dim}",
+        )
+    for actual, expected, msg in (
+        (
+            key.shape,
+            (tokens, num_kv_heads, head_dim),
+            "query/key/value/q_out shapes do not match",
+        ),
+        (
+            value.shape,
+            (tokens, num_kv_heads, head_dim),
+            "query/key/value/q_out shapes do not match",
+        ),
+        (
+            q_out.shape,
+            (tokens, num_q_heads, head_dim),
+            "query/key/value/q_out shapes do not match",
+        ),
+        (
+            k_cache.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 2),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            v_cache.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 2),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            k_scales.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 16),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            v_scales.shape,
+            (num_pages, page_size, num_kv_heads, head_dim // 16),
+            "NVFP4 KV cache/scale shapes do not match",
+        ),
+        (
+            slot_mapping.shape,
+            (tokens,),
+            "slot_mapping and positions must match token count",
+        ),
+        (
+            positions.shape,
+            (tokens,),
+            "slot_mapping and positions must match token count",
+        ),
+    ):
+        for a_dim, e_dim in zip(actual, expected, strict=True):
+            eq = a_dim == e_dim
+            if statically_known_false(eq):
+                raise ValueError(msg)
+            if not statically_known_true(eq):
+                torch._check(eq, lambda _msg=msg: _msg)
+    inv_ok = (inv_freq.shape[0] > 0) & (inv_freq.shape[0] * 2 <= head_dim)
+    if statically_known_false(inv_ok):
+        raise ValueError(f"invalid inv_freq shape {tuple(inv_freq.shape)}")
+    if not statically_known_true(inv_ok):
+        torch._check(inv_ok, lambda: f"invalid inv_freq shape {tuple(inv_freq.shape)}")
+
+    checks: list[tuple[str, torch.Tensor, tuple[torch.dtype, ...]]] = [
+        ("query", query, (torch.bfloat16,)),
+        ("key", key, (torch.bfloat16,)),
+        ("value", value, (torch.bfloat16,)),
+        ("q_out", q_out, (torch.bfloat16,)),
+        ("k_cache", k_cache, (torch.uint8,)),
+        ("v_cache", v_cache, (torch.uint8,)),
+        ("k_scales", k_scales, (torch.uint8, torch.float8_e4m3fn)),
+        ("v_scales", v_scales, (torch.uint8, torch.float8_e4m3fn)),
+        ("slot_mapping", slot_mapping, (torch.int64,)),
+        ("positions", positions, (torch.int64,)),
+        ("inv_freq", inv_freq, (torch.float32,)),
+    ]
+    if has_qk_norm:
+        assert q_norm_weight is not None and k_norm_weight is not None
+        if q_norm_weight.ndim != 1 or k_norm_weight.ndim != 1:
+            raise ValueError("q_norm_weight and k_norm_weight must be rank-1 tensors")
+        if tuple(q_norm_weight.shape) != (head_dim,) or tuple(k_norm_weight.shape) != (
+            head_dim,
+        ):
+            raise ValueError(
+                f"q_norm_weight and k_norm_weight must have shape ({head_dim},)"
+            )
+        if q_norm_weight.dtype != k_norm_weight.dtype:
+            raise ValueError(
+                "q_norm_weight and k_norm_weight must share the same dtype"
+            )
+        if plan is not None:
+            w_dtypes = (
+                (torch.bfloat16,) if plan.query.norm_weight_bf16 else (torch.float32,)
+            )
+        else:
+            w_dtypes = (torch.bfloat16, torch.float32)
+        checks.append(("q_norm_weight", q_norm_weight, w_dtypes))
+        checks.append(("k_norm_weight", k_norm_weight, w_dtypes))
+
+    for name, tensor, dtypes in checks:
+        if tensor.device != device:
+            raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+        if tensor.dtype not in dtypes:
+            raise ValueError(f"{name} must have dtype in {dtypes}, got {tensor.dtype}")
+        if any(type(dim) is int and (dim < 0 or dim >= 2**31) for dim in tensor.shape):
+            raise ValueError(f"{name} shape {tuple(tensor.shape)} exceeds Int32 domain")
+        if not any(type(dim) is int and dim == 0 for dim in tensor.shape):
+            last_stride = tensor.stride(-1)
+            last_dim = tensor.shape[-1]
+            stride_ok = (last_dim <= 1) | (last_stride == 1)
+            if statically_known_false(stride_ok):
+                raise ValueError(
+                    f"{name} must have unit inner stride, got stride {tensor.stride()}"
+                )
+            if not statically_known_true(stride_ok):
+                torch._check(
+                    stride_ok,
+                    lambda _name=name, _t=tensor: (
+                        f"{_name} must have unit inner stride, got stride {_t.stride()}"
+                    ),
+                )
+
+    _check_autograd_contract({name: tensor for name, tensor, _ in checks})
 
 
 def _check_no_illegal_aliasing(
@@ -1024,11 +1414,26 @@ def _check_no_illegal_aliasing(
 ) -> None:
     """Allow exact in-place ``q_out`` == ``query``, forbid partial or cross-buffer aliasing."""
     if _tensors_overlap(query, q_out):
-        if not (
-            query.data_ptr() == q_out.data_ptr()
-            and query.shape == q_out.shape
-            and query.stride() == q_out.stride()
-        ):
+        q_raw = unwrap_tracing_tensor(query)
+        qo_raw = unwrap_tracing_tensor(q_out)
+        q_ptr = safe_data_ptr(q_raw, unwrapped=True)
+        qo_ptr = safe_data_ptr(qo_raw, unwrapped=True)
+        if q_ptr is not None and qo_ptr is not None:
+            same_inplace = (
+                q_ptr == qo_ptr
+                and q_raw.shape == qo_raw.shape
+                and q_raw.stride() == qo_raw.stride()
+                and q_raw.element_size() == qo_raw.element_size()
+            )
+        elif q_ptr is None and qo_ptr is None and torch._C._is_alias_of(q_raw, qo_raw):
+            q_layout = _relative_tensor_layout(q_raw)
+            qo_layout = _relative_tensor_layout(qo_raw)
+            same_inplace = (
+                q_layout is not None and qo_layout is not None and q_layout == qo_layout
+            )
+        else:
+            same_inplace = False
+        if not same_inplace:
             raise ValueError(
                 "q_out may alias query only with identical base pointer, shape, and strides"
             )
@@ -1099,8 +1504,11 @@ def fused_qk_norm_rope_nvfp4_kv_write(
         avoid concurrent writes to the same KV slot (repeated negative or
         out-of-capacity padding slots are skipped safely).
       - Supports non-contiguous outer strides on ``query``, ``key``, ``value``, and
-        ``q_out`` (e.g. zero-copy slices of a fused QKV GEMM buffer) as well as exact
-        in-place ``q_out`` aliasing ``query``.
+        ``q_out`` (for example, equal-stride token-major views of a shared fused QKV
+        GEMM buffer) as well as exact in-place ``q_out`` aliasing ``query``.
+      - Inference-only (non-differentiable): mutable outputs must not require grad,
+        and calling with grad-requiring inputs requires ``torch.no_grad()`` or
+        ``torch.inference_mode()``.
       - ``positions`` are converted to FP32 for angle computation (exact for
         positions up to ``2**24 = 16,777,216``).
     """
@@ -1196,10 +1604,7 @@ def fused_qk_norm_rope_nvfp4_kv_write(
     else:
         norm_weight_bf16 = False
 
-    if not math.isfinite(eps) or eps < 0.0:
-        raise ValueError(f"eps must be finite and >= 0.0, got {eps!r}")
-    if not math.isfinite(mscale):
-        raise ValueError(f"mscale must be finite, got {mscale!r}")
+    _validate_scalar_params(eps, mscale)
 
     device = query.device
     if device.type != "cuda":
@@ -1289,6 +1694,24 @@ def fused_qk_norm_rope_nvfp4_kv_write(
         k_norm_weight=k_norm_weight,
     )
 
+    _check_autograd_contract(
+        {
+            "query": query,
+            "key": key,
+            "value": value,
+            "q_out": q_out,
+            "k_cache": k_cache,
+            "k_scales": k_scales,
+            "v_cache": v_cache,
+            "v_scales": v_scales,
+            "slot_mapping": slot_mapping,
+            "positions": positions,
+            "inv_freq": inv_freq,
+            "q_norm_weight": q_norm_weight,
+            "k_norm_weight": k_norm_weight,
+        }
+    )
+
     if tokens == 0:
         return
 
@@ -1326,12 +1749,7 @@ def fused_qk_norm_rope_nvfp4_kv_write(
         has_qk_norm=has_qk_norm,
         norm_weight_bf16=norm_weight_bf16,
     )
-    dl_args = []
-    for name, _, dtype, align in ops:
-        t = tensors[name]
-        converted = from_dlpack(t, assumed_align=align)
-        converted.element_type = dtype
-        dl_args.append(converted.mark_layout_dynamic(leading_dim=t.ndim - 1))
+    dl_args = _to_dlpack_args(tensors, ops)
 
     with torch.cuda.device(device):
         run_compiled(
@@ -1472,6 +1890,24 @@ def fused_qk_norm_rope_nvfp4_kv_write_reference(
 ) -> None:
     """Reference implementation matching both fused FP32 registers and unfused BF16 staging."""
     tokens = query.shape[0]
+    _check_autograd_contract(
+        {
+            "query": query,
+            "key": key,
+            "value": value,
+            "q_out": q_out,
+            "k_cache": k_cache,
+            "k_scales": k_scales,
+            "v_cache": v_cache,
+            "v_scales": v_scales,
+            "slot_mapping": slot_mapping,
+            "positions": positions,
+            "inv_freq": inv_freq,
+            "q_norm_weight": q_norm_weight,
+            "k_norm_weight": k_norm_weight,
+        }
+    )
+
     if tokens == 0:
         return
     rope_dim = int(inv_freq.shape[0]) * 2

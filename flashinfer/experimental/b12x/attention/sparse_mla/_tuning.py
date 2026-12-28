@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 import math
 
@@ -26,10 +27,14 @@ from .._shared.mla.decode_policy import (
     dsv4_spark_short_gather_num_splits,
     wave_balanced_num_splits,
 )
-from .._shared.mla.traits import ModelType
+from .._shared.mla.traits import ModelType, ScaleFormat
 
 _DEFAULT_SPLIT_LADDER_LIMIT = 5
 _DEFAULT_DSV4_SPLIT_LADDER_LIMIT = 4
+# Upper token-row bound for racing split-KV decode inside non-decode GLM_NSA
+# attention modes; larger prefill batches saturate SM120/SM121 waves with
+# multi-group prefill and would otherwise require multi-gigabyte split scratch.
+_EXTEND_DECODE_MAX_ROWS = 256
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -106,31 +111,39 @@ def _encode_query(query: SparseMlaQuery) -> dict[str, object]:
 
 @dataclass(frozen=True, kw_only=True)
 class SparseMlaConfig:
-    """Prepared decode split-count and DSV4 head-tile configuration.
+    """Prepared split-count, DSV4 head-tile, and GLM_NSA prefill_mg selection.
 
     Explicit decode pins (``override=SparseMlaConfig(...)``) on DSV4 shapes
     where H16 is structurally legal (``ModelType.DSV4``, ``num_q_heads % 16 == 0``,
     and ``num_chunks <= 130``) must specify both ``num_splits`` and
-    ``dsv4_heads_per_block`` (``8`` or ``16``). Other decode shapes require
-    ``dsv4_heads_per_block=None``; non-decode operations require both fields to
-    be ``None``.
+    ``dsv4_heads_per_block`` (``8`` or ``16``). When ``use_prefill_mg=True``,
+    the single-pass multi-group prefill kernel runs with no split-KV workspace,
+    so ``num_splits`` and ``dsv4_heads_per_block`` must both be ``None``.
+    Non-attention operations require ``num_splits=None``,
+    ``dsv4_heads_per_block=None``, and ``use_prefill_mg=False``.
     """
 
     num_splits: int | None = None
     dsv4_heads_per_block: int | None = None
+    use_prefill_mg: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
             "num_splits": self.num_splits,
             "dsv4_heads_per_block": self.dsv4_heads_per_block,
+            "use_prefill_mg": self.use_prefill_mg,
         }
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "SparseMlaConfig":
-        if set(payload) != {"num_splits", "dsv4_heads_per_block"}:
+        if set(payload) != {
+            "num_splits",
+            "dsv4_heads_per_block",
+            "use_prefill_mg",
+        }:
             raise ValueError(
-                "sparse MLA configs require exact num_splits and "
-                "dsv4_heads_per_block fields"
+                "sparse MLA configs require exact num_splits, "
+                "dsv4_heads_per_block, and use_prefill_mg fields"
             )
         num_splits = payload["num_splits"]
         if num_splits is not None and type(num_splits) is not int:
@@ -140,11 +153,30 @@ class SparseMlaConfig:
             raise TypeError(
                 "sparse MLA dsv4_heads_per_block must be an integer or None"
             )
-        return cls(num_splits=num_splits, dsv4_heads_per_block=dsv4_hpb)
+        use_prefill_mg = payload["use_prefill_mg"]
+        if type(use_prefill_mg) is not bool:
+            raise TypeError("sparse MLA use_prefill_mg must be a bool")
+        return cls(
+            num_splits=num_splits,
+            dsv4_heads_per_block=dsv4_hpb,
+            use_prefill_mg=use_prefill_mg,
+        )
+
+
+def _is_attention_operation(query: SparseMlaQuery) -> bool:
+    return query.operation in ("attention", "dual_attention")
 
 
 def _is_decode_attention(query: SparseMlaQuery) -> bool:
-    return query.operation in ("attention", "dual_attention") and query.mode == "decode"
+    return _is_attention_operation(query) and query.mode == "decode"
+
+
+def _is_non_decode_attention(query: SparseMlaQuery) -> bool:
+    return _is_attention_operation(query) and query.mode in (
+        "extend",
+        "verify",
+        "draft_extend",
+    )
 
 
 def _num_chunks(query: SparseMlaQuery) -> int:
@@ -181,6 +213,52 @@ def _dsv4_h16_eligible(query: SparseMlaQuery) -> bool:
         and int(query.num_q_heads) > 0
         and int(query.num_q_heads) % 16 == 0
         and _num_chunks(query) <= DSV4_H8_MAX_CHUNKS
+    )
+
+
+def _supports_glm_prefill_mg(
+    query: SparseMlaQuery, device: DeviceIdentity | None
+) -> bool:
+    """Return whether a GLM_NSA FP8 query legally supports paired-group prefill_mg."""
+    return (
+        _is_attention_operation(query)
+        and query.mode in ("decode", "extend", "verify", "draft_extend")
+        and _resolved_model_type(query) == int(ModelType.GLM_NSA)
+        and bool(query.prefill_mg_enabled)
+        and query.dtype == "bfloat16"
+        and query.kv_dtype == "uint8"
+        and int(query.qk_head_dim) == 576
+        and int(query.v_head_dim) == 512
+        and int(query.scale_format) == int(ScaleFormat.ARBITRARY_FP32)
+        and int(query.num_q_heads) > 0
+        and int(query.num_q_heads) % 32 == 0
+        and int(query.max_q_rows) > 0
+        and int(query.max_width) > 0
+        and (query.operation != "dual_attention" or int(query.max_extra_width) > 0)
+        and device is not None
+        and device.compute_capability >= (12, 0)
+    )
+
+
+def _decode_prefill_mg_eligible(
+    query: SparseMlaQuery, device: DeviceIdentity | None
+) -> bool:
+    return (
+        _is_decode_attention(query)
+        and query.forced_num_splits_env is None
+        and _supports_glm_prefill_mg(query, device)
+    )
+
+
+def _extend_decode_eligible(
+    query: SparseMlaQuery, device: DeviceIdentity | None
+) -> bool:
+    # B12X_MLA_SM120_NUM_SPLITS is decode-only (_query_from_caps ignores it on
+    # non-decode modes); callers pin non-decode splits via override=SparseMlaConfig(...).
+    return (
+        _is_non_decode_attention(query)
+        and int(query.max_q_rows) <= _EXTEND_DECODE_MAX_ROWS
+        and _supports_glm_prefill_mg(query, device)
     )
 
 
@@ -242,8 +320,16 @@ def _heuristic_num_splits(
 def _default_config(
     query: SparseMlaQuery, device: DeviceIdentity | None
 ) -> SparseMlaConfig:
+    if _is_non_decode_attention(query):
+        return SparseMlaConfig(
+            num_splits=None,
+            dsv4_heads_per_block=None,
+            use_prefill_mg=bool(query.prefill_mg_enabled),
+        )
     if not _is_decode_attention(query):
-        return SparseMlaConfig(num_splits=None, dsv4_heads_per_block=None)
+        return SparseMlaConfig(
+            num_splits=None, dsv4_heads_per_block=None, use_prefill_mg=False
+        )
     sm_count = None if device is None else int(device.sm_count)
     if _dsv4_h16_eligible(query):
         if query.dsv4_h16_native_env is not None:
@@ -261,7 +347,9 @@ def _default_config(
     else:
         dsv4_hpb = None
     splits = _heuristic_num_splits(query, device, dsv4_heads_per_block=dsv4_hpb)
-    return SparseMlaConfig(num_splits=splits, dsv4_heads_per_block=dsv4_hpb)
+    return SparseMlaConfig(
+        num_splits=splits, dsv4_heads_per_block=dsv4_hpb, use_prefill_mg=False
+    )
 
 
 def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> None:
@@ -309,14 +397,73 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
 def _validate_config(
     query: SparseMlaQuery,
     config: SparseMlaConfig,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> None:
     if not isinstance(config, SparseMlaConfig):
         raise TypeError("config must be SparseMlaConfig")
-    if not _is_decode_attention(query):
+    if type(config.use_prefill_mg) is not bool:
+        raise ValueError("sparse MLA use_prefill_mg must be a bool")
+    if not _is_decode_attention(query) and not _is_non_decode_attention(query):
+        if (
+            config.num_splits is not None
+            or config.dsv4_heads_per_block is not None
+            or config.use_prefill_mg
+        ):
+            raise ValueError(
+                "non-decode sparse MLA operations require num_splits=None, "
+                "dsv4_heads_per_block=None, and use_prefill_mg=False"
+            )
+        return
+    if _is_non_decode_attention(query):
+        if _extend_decode_eligible(query, device):
+            if config.use_prefill_mg:
+                if (
+                    config.num_splits is not None
+                    or config.dsv4_heads_per_block is not None
+                ):
+                    raise ValueError(
+                        "sparse MLA prefill_mg requires num_splits=None and "
+                        "dsv4_heads_per_block=None"
+                    )
+                return
+            if type(config.num_splits) is not int or config.num_splits <= 0:
+                raise ValueError(
+                    "sparse MLA decode-kernel extend requires a positive integer "
+                    "num_splits"
+                )
+            capacity = _split_capacity(query)
+            if config.num_splits > capacity:
+                raise ValueError(
+                    f"sparse MLA decode num_splits {config.num_splits} exceeds "
+                    f"capacity {capacity}"
+                )
+            if config.dsv4_heads_per_block is not None:
+                raise ValueError(
+                    "dsv4_heads_per_block is only supported for DSV4 decode shapes "
+                    "where H16 is structurally legal"
+                )
+            return
+        expected_mg = bool(query.prefill_mg_enabled)
+        if (
+            config.num_splits is not None
+            or config.dsv4_heads_per_block is not None
+            or config.use_prefill_mg != expected_mg
+        ):
+            raise ValueError(
+                "non-decode sparse MLA operations require num_splits=None, "
+                f"dsv4_heads_per_block=None, and use_prefill_mg={expected_mg}"
+            )
+        return
+    if config.use_prefill_mg:
+        if not _decode_prefill_mg_eligible(query, device):
+            raise ValueError(
+                "use_prefill_mg=True on decode requires SM120+ GLM_NSA "
+                "(ScaleFormat.ARBITRARY_FP32) with num_q_heads % 32 == 0, "
+                "prefill_mg_enabled=True, and no forced_num_splits_env"
+            )
         if config.num_splits is not None or config.dsv4_heads_per_block is not None:
             raise ValueError(
-                "non-decode sparse MLA operations require num_splits=None and "
+                "sparse MLA prefill_mg requires num_splits=None and "
                 "dsv4_heads_per_block=None"
             )
         return
@@ -367,15 +514,86 @@ def _split_ladder(capacity: int, *, anchor: int, limit: int) -> frozenset[int]:
     return frozenset(chosen)
 
 
+def _equivalence_key(
+    query: SparseMlaQuery,
+    _device: DeviceIdentity | None,
+    config: SparseMlaConfig,
+) -> tuple[object, ...]:
+    del query
+    if config.use_prefill_mg:
+        return (True, None, None)
+    return (False, config.num_splits, config.dsv4_heads_per_block)
+
+
+def _prefill_mg_split_constraint(choice: Mapping[str, object]) -> bool:
+    return (
+        (choice["num_splits"] is None)
+        if choice["use_prefill_mg"]
+        else (choice["num_splits"] is not None)
+    )
+
+
+def _prefill_mg_only(choice: Mapping[str, object]) -> bool:
+    return bool(choice["use_prefill_mg"])
+
+
+def _prefill_mg_or_allowed_splits(
+    allowed_splits: frozenset[int],
+) -> Callable[[Mapping[str, object]], bool]:
+    def _predicate(choice: Mapping[str, object]) -> bool:
+        return bool(choice["use_prefill_mg"]) or choice["num_splits"] in allowed_splits
+
+    return _predicate
+
+
 def _tuning_parameters(
     query: SparseMlaQuery, device: DeviceIdentity | None
 ) -> ParameterSpace:
+    if _is_non_decode_attention(query):
+        if not _extend_decode_eligible(query, device):
+            return ParameterSpace.create(
+                TUNING.knobs,
+                values={
+                    "num_splits": (None,),
+                    "dsv4_heads_per_block": (None,),
+                    "use_prefill_mg": (bool(query.prefill_mg_enabled),),
+                },
+                autotune_effort=query.autotune_effort,
+            )
+        capacity = _split_capacity(query)
+        assert device is not None
+        mg_ctas = int(query.max_q_rows) * (int(query.num_q_heads) // 32)
+        if mg_ctas < 2 * int(device.sm_count):
+            anchor = _heuristic_num_splits(query, device, dsv4_heads_per_block=None)
+            allowed_splits = _split_ladder(
+                capacity, anchor=anchor, limit=_DEFAULT_SPLIT_LADDER_LIMIT
+            )
+            eff_pred = _prefill_mg_or_allowed_splits(allowed_splits)
+        else:
+            eff_pred = _prefill_mg_only
+
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "num_splits": (None, *range(1, capacity + 1)),
+                "dsv4_heads_per_block": (None,),
+                "use_prefill_mg": (False, True),
+            },
+            predicates=(_prefill_mg_split_constraint,),
+            efficiency_predicates=(eff_pred,),
+            autotune_effort=query.autotune_effort,
+        )
     if not _is_decode_attention(query):
         return ParameterSpace.create(
             TUNING.knobs,
-            values={"num_splits": (None,), "dsv4_heads_per_block": (None,)},
+            values={
+                "num_splits": (None,),
+                "dsv4_heads_per_block": (None,),
+                "use_prefill_mg": (False,),
+            },
             autotune_effort=query.autotune_effort,
         )
+
     capacity = _split_capacity(query)
     pinned_splits = (
         min(max(1, int(query.forced_num_splits_env)), capacity)
@@ -399,6 +617,7 @@ def _tuning_parameters(
             values={
                 "num_splits": (pinned_splits,),
                 "dsv4_heads_per_block": hpb_values,
+                "use_prefill_mg": (False,),
             },
             autotune_effort=query.autotune_effort,
         )
@@ -430,6 +649,7 @@ def _tuning_parameters(
             values={
                 "num_splits": range(1, capacity + 1),
                 "dsv4_heads_per_block": hpb_values,
+                "use_prefill_mg": (False,),
             },
             autotune_effort=query.autotune_effort,
             efficiency_predicates=(
@@ -443,11 +663,25 @@ def _tuning_parameters(
     allowed_splits = _split_ladder(
         capacity, anchor=anchor, limit=_DEFAULT_SPLIT_LADDER_LIMIT
     )
+    if _decode_prefill_mg_eligible(query, device):
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "num_splits": (None, *range(1, capacity + 1)),
+                "dsv4_heads_per_block": hpb_values,
+                "use_prefill_mg": (False, True),
+            },
+            predicates=(_prefill_mg_split_constraint,),
+            efficiency_predicates=(_prefill_mg_or_allowed_splits(allowed_splits),),
+            autotune_effort=query.autotune_effort,
+        )
+
     return ParameterSpace.create(
         TUNING.knobs,
         values={
             "num_splits": range(1, capacity + 1),
             "dsv4_heads_per_block": hpb_values,
+            "use_prefill_mg": (False,),
         },
         autotune_effort=query.autotune_effort,
         efficiency_predicates=(
@@ -459,10 +693,10 @@ def _tuning_parameters(
 TUNING = TuningContract(
     component_id="attention.sparse_mla",
     query_schema_version=24,
-    config_schema_version=23,
-    candidate_contract_version=5,
+    config_schema_version=24,
+    candidate_contract_version=6,
     query_fields=_KEY_FIELDS,
-    config_fields=frozenset({"num_splits", "dsv4_heads_per_block"}),
+    config_fields=frozenset({"num_splits", "dsv4_heads_per_block", "use_prefill_mg"}),
     encode_query=_encode_query,
     encode_config=SparseMlaConfig.to_dict,
     decode_config=SparseMlaConfig.from_config,
@@ -476,8 +710,10 @@ TUNING = TuningContract(
             values=None,
             binding=ParameterBinding.COMPILE,
         ),
+        Knob(name="use_prefill_mg", values=None, binding=ParameterBinding.COMPILE),
     ),
     parameters=_tuning_parameters,
+    equivalence_key=_equivalence_key,
 )
 
 

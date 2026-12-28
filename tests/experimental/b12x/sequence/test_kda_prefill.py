@@ -1543,45 +1543,82 @@ def test_op_zero_tokens_copies_states_only() -> None:
 
 
 @pytest.mark.parametrize(
-    ("heads", "max_seqs", "max_tokens", "expected_window_tiles", "expected_stages"),
+    (
+        "heads",
+        "max_seqs",
+        "max_tokens",
+        "expected_window_tiles",
+        "expected_v_split",
+        "expected_stages",
+    ),
     [
-        # Multi-window state <= 1 MiB (max_seqs * heads <= 16) -> 3 MiB L2 window
-        (4, 1, 4096, 55, 3),
-        (8, 1, 2048, 27, 3),
-        (8, 1, 4096, 27, 3),
-        (8, 2, 2048, 27, 3),
-        (8, 2, 4096, 27, 3),
-        (12, 1, 1024, 18, 3),
-        (12, 1, 4096, 18, 3),
-        (16, 1, 768, 13, 3),
-        (16, 1, 1024, 13, 3),
-        (16, 1, 4096, 13, 3),
-        (4, 4, 4096, 55, 3),
+        # Multi-window state <= 1 MiB (max_seqs * heads <= 16) -> 3 MiB L2 window:
+        # - 4*max_seqs*heads <= sm_count and max_tokens >= 1024*max_seqs -> (32, 3)
+        # - 2*max_seqs*heads > sm_count//2 and >= 8 windows -> (64, 2)
+        (4, 1, 4096, 55, 32, 3),
+        (8, 1, 2048, 27, 32, 3),
+        (8, 1, 4096, 27, 32, 3),
+        (8, 2, 2048, 27, 64, 3),
+        (8, 2, 3072, 27, 64, 2),
+        (8, 2, 4096, 27, 64, 2),
+        (12, 1, 1024, 18, 32, 3),
+        (12, 1, 4096, 18, 32, 3),
+        (16, 1, 768, 13, 64, 3),
+        (16, 1, 1024, 13, 64, 3),
+        (16, 1, 1536, 13, 64, 2),
+        (16, 1, 4096, 13, 64, 2),
+        (4, 4, 4096, 55, 64, 3),
         # Single-window under 9 MiB stays single-window (never split into 3 MiB windows)
-        (8, 1, 1024, 65, 3),
-        (8, 2, 1024, 66, 3),
-        (12, 1, 768, 49, 3),
-        (16, 1, 512, 33, 3),
-        (16, 1, 640, 41, 3),
-        (4, 4, 2048, 132, 3),
-        # Recurrent state in (1 MiB, 4 MiB] (16 < max_seqs * heads <= 64) -> 9 MiB L2 window
-        (20, 1, 4096, 33, 3),
-        (24, 1, 4096, 27, 3),
-        (32, 1, 4096, 20, 3),
-        (48, 1, 4096, 13, 2),
-        (64, 1, 4096, 10, 2),
-        (16, 2, 4096, 41, 3),
-        (16, 4, 4096, 41, 3),
-        (32, 2, 4096, 20, 3),
-        # Recurrent state > 4 MiB (max_seqs * heads > 64) -> 112 MiB window
-        (80, 1, 4096, 104, 2),
-        (96, 1, 4096, 86, 2),
-        (24, 4, 4096, 260, 3),
-        (48, 2, 4096, 173, 3),
-        (32, 4, 4096, 260, 3),
-        (48, 4, 4096, 173, 3),
-        (64, 4, 4096, 130, 3),
-        (96, 4, 4096, 86, 3),
+        (8, 1, 256, 17, 64, 3),
+        (8, 1, 512, 33, 64, 3),
+        (8, 1, 1023, 65, 64, 3),
+        (8, 1, 1024, 65, 32, 3),
+        (8, 2, 1024, 66, 64, 3),
+        (12, 1, 768, 49, 64, 3),
+        (16, 1, 512, 33, 64, 3),
+        (16, 1, 640, 41, 64, 3),
+        (4, 4, 2048, 132, 64, 3),
+        # Recurrent state in (1 MiB, 4 MiB] (16 < max_seqs * heads <= 64) -> 9 MiB L2 window:
+        # - 2*seq_heads <= sm_count -> (64, 3)
+        # - sm_count < 2*seq_heads and 4*seq_heads <= 3*sm_count (T >= 128*S) -> (32, 2)
+        # - 4*seq_heads > 3*sm_count (T >= 128*S) -> (64, 2)
+        (20, 1, 4096, 33, 64, 3),
+        (24, 1, 4096, 27, 64, 3),
+        (28, 1, 127, 9, 64, 3),
+        (28, 1, 128, 9, 32, 2),
+        (32, 1, 127, 9, 64, 3),
+        (32, 1, 128, 9, 32, 2),
+        (32, 1, 4096, 20, 32, 2),
+        (36, 1, 4096, 18, 32, 2),
+        (40, 1, 4096, 16, 64, 2),
+        (44, 1, 4096, 15, 64, 2),
+        (48, 1, 4096, 13, 64, 2),
+        (64, 1, 64, 5, 64, 3),
+        (64, 1, 128, 9, 64, 2),
+        (64, 1, 4096, 10, 64, 2),
+        (16, 2, 255, 18, 64, 3),
+        (16, 2, 256, 18, 32, 2),
+        (16, 2, 4096, 41, 32, 2),
+        (8, 4, 512, 36, 32, 2),
+        (24, 2, 2048, 27, 64, 2),
+        (16, 3, 3072, 41, 64, 2),
+        (16, 4, 256, 20, 64, 3),
+        (16, 4, 512, 36, 64, 2),
+        (16, 4, 4096, 41, 64, 2),
+        (32, 2, 128, 10, 64, 3),
+        (32, 2, 256, 18, 64, 2),
+        (32, 2, 4096, 20, 64, 2),
+        (8, 8, 2048, 83, 64, 2),
+        # Recurrent state > 4 MiB (max_seqs * heads > 64) -> 112 MiB DRAM-streaming window -> (64, 3)
+        (80, 1, 4096, 104, 64, 3),
+        (96, 1, 4096, 86, 64, 3),
+        (128, 1, 2048, 65, 64, 3),
+        (24, 4, 4096, 260, 64, 3),
+        (48, 2, 4096, 173, 64, 3),
+        (32, 4, 4096, 260, 64, 3),
+        (48, 4, 4096, 173, 64, 3),
+        (64, 4, 4096, 130, 64, 3),
+        (96, 4, 4096, 86, 64, 3),
     ],
 )
 def test_sm121_kda_prefill_default_window_and_stages(
@@ -1589,6 +1626,7 @@ def test_sm121_kda_prefill_default_window_and_stages(
     max_seqs: int,
     max_tokens: int,
     expected_window_tiles: int,
+    expected_v_split: int,
     expected_stages: int,
 ) -> None:
     from dataclasses import replace
@@ -1618,7 +1656,7 @@ def test_sm121_kda_prefill_default_window_and_stages(
     )
 
     cfg_121 = TUNING.default_config(query, sm121)
-    assert cfg_121.v_split == 64
+    assert cfg_121.v_split == expected_v_split
     assert cfg_121.k_split == 1
     assert cfg_121.stages == expected_stages
     assert cfg_121.window_tiles == expected_window_tiles
@@ -1658,22 +1696,22 @@ def test_sm121_kda_prefill_default_window_and_stages(
 
 
 @pytest.mark.parametrize(
-    ("heads", "lengths", "sm120_geometry", "sm121_window"),
+    ("heads", "lengths", "sm120_geometry", "sm121_48sm_geometry"),
     [
-        (16, [4096], (16, 4, 167), 13),
-        (32, [4096], (16, 3, 83), 20),
-        (32, [2048], (64, 3, 83), 20),
-        (48, [2048], (64, 3, 55), 13),
-        (64, [2048], (64, 3, 41), 10),
-        (96, [1024], (64, 3, 27), 65),
-        (64, [512, 512, 512, 512], (64, 3, 41), 130),
+        (16, [4096], (16, 4, 167), (64, 2, 13)),
+        (32, [4096], (16, 3, 83), (32, 2, 20)),
+        (32, [2048], (64, 3, 83), (32, 2, 20)),
+        (48, [2048], (64, 3, 55), (64, 2, 13)),
+        (64, [2048], (64, 3, 41), (64, 2, 10)),
+        (96, [1024], (64, 3, 27), (64, 3, 65)),
+        (64, [512, 512, 512, 512], (64, 3, 41), (64, 3, 130)),
     ],
 )
 def test_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     heads: int,
     lengths: list[int],
     sm120_geometry: tuple[int, int, int],
-    sm121_window: int,
+    sm121_48sm_geometry: tuple[int, int, int],
 ) -> None:
     from b12x.sequence import kda_prefill
     from tests.experimental.b12x.conftest import require_b12x
@@ -1708,8 +1746,19 @@ def test_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     plan = kda_prefill.plan(caps, invocation=inv)
     props = torch.cuda.get_device_properties(device)
     if (props.major, props.minor) == (12, 1):
-        stages = 2 if max_seqs == 1 and heads >= props.multi_processor_count else 3
-        expected = (64, stages, sm121_window)
+        if props.multi_processor_count == 48:
+            expected = sm121_48sm_geometry
+        else:
+            from b12x.preparation import detect_device
+
+            expected_cfg = plan.contract.default_config(
+                plan.query, detect_device(device).identity
+            )
+            expected = (
+                expected_cfg.v_split,
+                expected_cfg.stages,
+                expected_cfg.window_tiles,
+            )
     elif props.multi_processor_count in (170, 188):
         expected = sm120_geometry
     else:
@@ -1863,7 +1912,6 @@ def test_sm121_kda_prefill_tuning_fuzz_and_defensive_sm_count() -> None:
     sm103 = DeviceIdentity("nvidia", (10, 3), 148, "SM103")
     sm89 = DeviceIdentity("nvidia", (8, 9), 128, "SM89")
     bad_sm = SimpleNamespace(compute_capability=(12, 1), sm_count=None)
-    small_sm = DeviceIdentity("nvidia", (12, 1), 16, "SM121-Small")
 
     for heads in (4, 8, 12, 16, 20, 24, 32, 48, 64, 96):
         for max_seqs in (1, 2, 4):
@@ -1902,16 +1950,44 @@ def test_sm121_kda_prefill_tuning_fuzz_and_defensive_sm_count() -> None:
                 )
                 assert legacy_9m in default_cfgs
 
-                # Defensive sm_count handling: missing sm_count falls back to 9 MiB / stages=3.
+                # Defensive sm_count handling: missing sm_count falls back to (64, 3).
                 cfg_bad = TUNING.default_config(q, bad_sm)
                 TUNING.validate_config(q, cfg_bad, bad_sm)
+                assert cfg_bad.v_split == 64
                 assert cfg_bad.stages == 3
 
-                # Smaller SM121 SKU never admits 3 MiB window when 2*B*H > 2/3 * sm_count.
-                cfg_small = TUNING.default_config(q, small_sm)
-                TUNING.validate_config(q, cfg_small, small_sm)
-                if heads == 16 and max_seqs == 1 and max_tokens == 4096:
-                    assert cfg_small.window_tiles == 41
+                # Smaller SM121 SKUs and green-context SM partitions scale dynamically
+                # and always satisfy default_config in choices + validate_config.
+                for sms in (16, 24, 32, 33, 36, 40, 41, 44):
+                    dev_sm = DeviceIdentity("nvidia", (12, 1), sms, f"SM121-{sms}SM")
+                    cfg_sm = TUNING.default_config(q, dev_sm)
+                    TUNING.validate_config(q, cfg_sm, dev_sm)
+                    assert {
+                        c
+                        for _, c in TUNING.choices(
+                            replace(q, autotune_effort="off"), dev_sm
+                        )
+                    } == {cfg_sm}
+                    assert cfg_sm in {
+                        c
+                        for _, c in TUNING.choices(
+                            replace(q, autotune_effort="default"), dev_sm
+                        )
+                    }
+                    if (
+                        sms == 16
+                        and heads == 16
+                        and max_seqs == 1
+                        and max_tokens == 4096
+                    ):
+                        assert cfg_sm.window_tiles == 41
+                    if heads == 32 and max_seqs == 1 and max_tokens == 4096:
+                        if sms == 40:
+                            # 4*32 = 128 > 3*40 = 120 -> 2-CTA/SM v_split=64, stages=2
+                            assert (cfg_sm.v_split, cfg_sm.stages) == (64, 2)
+                        elif sms == 44:
+                            # 2*32 = 64 > 44 and 4*32 = 128 <= 3*44 = 132 -> 3-CTA/SM v_split=32, stages=2
+                            assert (cfg_sm.v_split, cfg_sm.stages) == (32, 2)
 
                 for other in (sm103, sm89, None):
                     cfg_other = TUNING.default_config(q, other)
@@ -2115,6 +2191,220 @@ def test_sm121_kda_prefill_small_window_parity_and_mutated_replay(
                 state[inputs_b["final"]],
                 ratio=2e-2,
             )
+        finally:
+            g_def.reset()
+            g_leg.reset()
+
+
+@pytest.mark.parametrize(
+    ("heads", "lengths", "checkpoint_export", "expected_48sm_geometry"),
+    [
+        (32, [2048], False, (32, 2, 20)),
+        (16, [1024, 1024], False, (32, 2, 41)),
+        (32, [1024, 1024], False, (64, 2, 20)),
+        (16, [512, 512, 512, 512], True, (64, 2, 41)),
+        (8, [1024], False, (32, 3, 65)),
+        (16, [2048], True, (64, 2, 13)),
+    ],
+)
+def test_sm121_kda_prefill_occupancy_defaults_cudagraph_parity(
+    heads: int,
+    lengths: list[int],
+    checkpoint_export: bool,
+    expected_48sm_geometry: tuple[int, int, int],
+) -> None:
+    """Verify promoted SM121 occupancy defaults match FP32 reference and legacy (64, 3) under frozen CUDAGraph."""
+    from b12x.preparation import detect_device
+    from b12x.sequence import kda_prefill
+    from b12x.sequence.kda_prefill._tuning import KdaPrefillConfig
+    from tests.experimental.b12x.conftest import require_b12x
+
+    device = require_b12x()
+    if torch.cuda.get_device_capability(device) != (12, 1):
+        pytest.skip("SM121 occupancy default parity test requires an SM121 GPU")
+
+    tokens = sum(lengths)
+    max_seqs = len(lengths)
+    ckpt = (
+        [(max(1, length // 2), 2 * max_seqs + i) for i, length in enumerate(lengths)]
+        if checkpoint_export
+        else None
+    )
+    inputs = make_inputs(
+        lengths=lengths,
+        heads=heads,
+        device=device,
+        seed=303 + heads + max_seqs + int(checkpoint_export),
+        checkpoint=ckpt,
+    )
+    ref_out, ref_pool = run_oracle(inputs)
+
+    caps = kda_prefill.Caps(
+        device=device,
+        max_tokens=tokens,
+        max_seqs=max_seqs,
+        max_state_slots=inputs["pool"].shape[0],
+        heads=heads,
+        qk_l2norm=True,
+        checkpoint_export=checkpoint_export,
+        null_state_index=None,
+    )
+    inv = kda_prefill.invocation_from_tensors(
+        A_log=inputs["A_log"],
+        dt_bias=inputs["dt_bias"],
+        initial_state_indices=inputs["initial"],
+    )
+    default_plan = kda_prefill.plan(caps, invocation=inv)
+    dev_id = detect_device(device).identity
+    default_cfg = default_plan.contract.default_config(default_plan.query, dev_id)
+    if dev_id.sm_count == 48:
+        assert (
+            default_cfg.v_split,
+            default_cfg.stages,
+            default_cfg.window_tiles,
+        ) == expected_48sm_geometry
+    legacy_cfg = KdaPrefillConfig(
+        backend="cutedsl",
+        v_split=64,
+        k_split=1,
+        stages=3,
+        window_tiles=default_cfg.window_tiles,
+    )
+    legacy_plan = kda_prefill.plan(caps, invocation=inv, override=legacy_cfg)
+
+    state_def = inputs["pool"].clone()
+    state_leg = inputs["pool"].clone()
+    out_def = torch.full(
+        (tokens, heads, HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    out_leg = torch.full(
+        (tokens, heads, HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    num_seqs = torch.tensor([max_seqs], dtype=torch.int32, device=device)
+    num_tokens = torch.tensor([tokens], dtype=torch.int32, device=device)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=4) as sess:
+        sess.prepare(
+            (
+                default_plan.request(
+                    name="kda_default",
+                    prepare_call=lambda st: PreparedCall(run=lambda: None),
+                ),
+                legacy_plan.request(
+                    name="kda_legacy",
+                    prepare_call=lambda st: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        assert default_plan.selection.config == default_cfg
+        assert legacy_plan.selection.config == legacy_cfg
+
+        scratch_def = torch.full(
+            (default_plan.memory_requirements().scratch[0].nbytes,),
+            0x5A,
+            dtype=torch.uint8,
+            device=device,
+        )
+        scratch_leg = torch.full(
+            (legacy_plan.memory_requirements().scratch[0].nbytes,),
+            0xA5,
+            dtype=torch.uint8,
+            device=device,
+        )
+        assert scratch_def.numel() == scratch_leg.numel()
+
+        binding_def = kda_prefill.bind(
+            default_plan,
+            scratch=scratch_def,
+            q=inputs["q"],
+            k=inputs["k"],
+            v=inputs["v"],
+            raw_g=inputs["raw_g"],
+            raw_beta=inputs["raw_beta"],
+            A_log=inputs["A_log"],
+            dt_bias=inputs["dt_bias"],
+            recurrent_state=state_def,
+            cu_seqlens=inputs["cu_seqlens"],
+            initial_state_indices=inputs["initial"],
+            final_state_indices=inputs["final"],
+            checkpoint_state_indices=inputs["checkpoint_slots"],
+            checkpoint_offsets=inputs["checkpoint_offsets"],
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            output=out_def,
+        )
+        binding_leg = kda_prefill.bind(
+            legacy_plan,
+            scratch=scratch_leg,
+            q=inputs["q"],
+            k=inputs["k"],
+            v=inputs["v"],
+            raw_g=inputs["raw_g"],
+            raw_beta=inputs["raw_beta"],
+            A_log=inputs["A_log"],
+            dt_bias=inputs["dt_bias"],
+            recurrent_state=state_leg,
+            cu_seqlens=inputs["cu_seqlens"],
+            initial_state_indices=inputs["initial"],
+            final_state_indices=inputs["final"],
+            checkpoint_state_indices=inputs["checkpoint_slots"],
+            checkpoint_offsets=inputs["checkpoint_offsets"],
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            output=out_leg,
+        )
+
+        # Eager verification
+        kda_prefill.run(binding_def, lower_bound=inputs["lower_bound"], eps=1e-6)
+        kda_prefill.run(binding_leg, lower_bound=inputs["lower_bound"], eps=1e-6)
+        torch.cuda.synchronize(device)
+        eager_out = out_def.clone()
+        eager_final = state_def[inputs["final"]].clone()
+
+        # Frozen CUDAGraph capture & replay with NaN-prefilled outputs and poisoned scratch
+        g_def = torch.cuda.CUDAGraph()
+        g_leg = torch.cuda.CUDAGraph()
+        with sess.capture(), torch.cuda.graph(g_def):
+            kda_prefill.run(binding_def, lower_bound=inputs["lower_bound"], eps=1e-6)
+        with sess.capture(), torch.cuda.graph(g_leg):
+            kda_prefill.run(binding_leg, lower_bound=inputs["lower_bound"], eps=1e-6)
+        sess.freeze()
+
+        try:
+            state_def.copy_(inputs["pool"])
+            state_leg.copy_(inputs["pool"])
+            out_def.fill_(float("nan"))
+            out_leg.fill_(float("nan"))
+            scratch_def.fill_(0x5A)
+            scratch_leg.fill_(0xA5)
+            g_def.replay()
+            g_leg.replay()
+            torch.cuda.synchronize(device)
+
+            assert torch.isfinite(out_def).all()
+            assert torch.equal(out_def, eager_out)
+            assert torch.equal(state_def[inputs["final"]], eager_final)
+            assert_kda_close("sm121_occ_vs_ref", ref_out, out_def, ratio=2e-2)
+            assert_kda_close("sm121_occ_vs_legacy", out_leg, out_def, ratio=5e-3)
+            assert_kda_close(
+                "sm121_occ_final_vs_ref",
+                ref_pool[inputs["final"]],
+                state_def[inputs["final"]],
+                ratio=2e-2,
+            )
+            assert_kda_close(
+                "sm121_occ_final_vs_legacy",
+                state_leg[inputs["final"]],
+                state_def[inputs["final"]],
+                ratio=5e-3,
+            )
+            if checkpoint_export:
+                assert_kda_close(
+                    "sm121_occ_ckpt_vs_ref",
+                    ref_pool[inputs["checkpoint_slots"]],
+                    state_def[inputs["checkpoint_slots"]],
+                    ratio=2e-2,
+                )
         finally:
             g_def.reset()
             g_leg.reset()

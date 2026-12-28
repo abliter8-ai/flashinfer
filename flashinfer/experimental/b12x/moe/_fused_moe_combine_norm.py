@@ -8,6 +8,7 @@ expert row. Out-of-range slots contribute zero, including on graph replay.
 from __future__ import annotations
 
 import math
+import numbers
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -15,6 +16,14 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Float64, Int32, Int64
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from b12x.preparation._tracing import (
+    is_alias_of as _is_alias_of,
+    is_fake_or_meta_tensor as _is_fake_or_meta,
+    safe_data_ptr as _safe_data_ptr,
+    safe_storage_offset as _safe_storage_offset,
+)
 
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
@@ -230,25 +239,226 @@ def _pointer(tensor: torch.Tensor, dtype) -> cute.Pointer:
     )
 
 
+def _tensor_nbytes(tensor: torch.Tensor):
+    return tensor.numel() * tensor.element_size()
+
+
+def _check_operand_types(
+    *,
+    expert_outputs: object,
+    unpermute_indices: object,
+    expert_weights: object,
+    output: object,
+    shared_expert: object = None,
+    residual: object = None,
+    norm_weight: object = None,
+) -> None:
+    for tensor, name in (
+        (expert_outputs, "expert_outputs"),
+        (unpermute_indices, "unpermute_indices"),
+        (expert_weights, "expert_weights"),
+        (output, "output"),
+    ):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
+            )
+    for tensor, name in (
+        (shared_expert, "shared_expert"),
+        (residual, "residual"),
+        (norm_weight, "norm_weight"),
+    ):
+        if tensor is not None and not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"{name} must be a torch.Tensor or None, got {type(tensor).__name__}"
+            )
+
+
+def _check_autograd_contract(
+    *,
+    output: torch.Tensor,
+    inputs: tuple[tuple[str, torch.Tensor | None], ...],
+) -> None:
+    compiling = torch.compiler.is_compiling()
+    if isinstance(output, torch.Tensor):
+        if output.requires_grad:
+            raise RuntimeError("fused MoE combine+norm output must not require grad")
+        if not compiling:
+            if output.is_inference() and not torch.is_inference_mode_enabled():
+                raise RuntimeError(
+                    "Inplace update to inference tensor outside InferenceMode is not allowed."
+                )
+            if torch.autograd.forward_ad.unpack_dual(output).tangent is not None:
+                raise RuntimeError(
+                    "fused MoE combine+norm does not support forward-mode AD dual tensors for output"
+                )
+    grad_enabled = torch.is_grad_enabled()
+    for name, tensor in inputs:
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        if (
+            not compiling
+            and torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+        ):
+            raise RuntimeError(
+                f"fused MoE combine+norm does not support forward-mode AD dual tensors for {name}"
+            )
+        if grad_enabled and tensor.requires_grad:
+            raise RuntimeError(
+                f"fused MoE combine+norm does not support autograd for {name}; "
+                "run under torch.no_grad() or torch.inference_mode()"
+            )
+
+
+def _check_no_neg_or_conj(
+    tensors: tuple[tuple[str, torch.Tensor | None], ...],
+) -> None:
+    if torch.compiler.is_compiling():
+        return
+    for name, tensor in tensors:
+        if isinstance(tensor, torch.Tensor) and (tensor.is_neg() or tensor.is_conj()):
+            raise ValueError(
+                f"{name} must not have lazy negative or conjugate bits set"
+            )
+
+
+def _bump_output_version(output: torch.Tensor) -> None:
+    if not output.is_inference():
+        torch.autograd.graph.increment_version(output)
+
+
+def _check_eps(eps: object) -> float | torch.SymFloat:
+    if isinstance(eps, bool):
+        raise TypeError("eps must be a real number, not bool")
+    if torch.compiler.is_compiling():
+        if not isinstance(eps, (int, float, torch.SymFloat, torch.SymInt)):
+            raise TypeError(f"eps must be a real number, got {type(eps).__name__}")
+        if isinstance(eps, torch.SymInt):
+            return eps * 1.0
+        if isinstance(eps, int):
+            try:
+                eps = float(eps)
+            except OverflowError as exc:
+                raise ValueError("eps must be finite and nonnegative") from exc
+        if isinstance(eps, float) and (eps < 0.0 or eps != eps or eps == float("inf")):
+            raise ValueError("eps must be finite and nonnegative")
+        return eps
+    if isinstance(eps, torch.SymFloat):
+        torch._check(eps >= 0.0)
+        torch._check(eps < float("inf"))
+        return eps
+    if isinstance(eps, torch.SymInt):
+        torch._check(eps >= 0)
+        return eps * 1.0
+    if not isinstance(eps, numbers.Real):
+        raise TypeError(f"eps must be a real number, got {type(eps).__name__}")
+    if eps < 0:
+        raise ValueError("eps must be finite and nonnegative")
+    try:
+        eps_f = float(eps)
+    except OverflowError as exc:
+        raise ValueError("eps must be finite and nonnegative") from exc
+    if not math.isfinite(eps_f) or eps_f < 0.0:
+        raise ValueError("eps must be finite and nonnegative")
+    return eps_f
+
+
+def _check_routed_rows(rows: int | torch.SymInt, top_k: int | torch.SymInt) -> None:
+    if not isinstance(rows, torch.SymInt) and not 0 < rows < 2**31:
+        raise ValueError("the routed row count must fit a positive signed int32")
+    if not isinstance(top_k, torch.SymInt) and not 0 < top_k < 2**31:
+        raise ValueError("the routed row count must fit a positive signed int32")
+    if isinstance(rows, torch.SymInt) or isinstance(top_k, torch.SymInt):
+        torch._check(rows > 0)
+        torch._check(top_k > 0)
+        torch._check(rows * top_k < 2**31)
+        return
+    if not 0 < rows * top_k < 2**31:
+        raise ValueError("the routed row count must fit a positive signed int32")
+
+
 def _validate_tensor(
     tensor: torch.Tensor,
     name: str,
     *,
     device: torch.device,
     dtype: torch.dtype | tuple[torch.dtype, ...],
-    shape: tuple[int, ...],
+    shape: tuple[int | torch.SymInt, ...],
+    allow_meta: bool = False,
+    allow_fake: bool = True,
 ) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if not allow_fake and _is_fake_or_meta(tensor):
+        raise ValueError(
+            "PreparedMoeCombineNorm.run requires materialized CUDA tensors; "
+            "use b12x.moe.combine_norm.run for FakeTensor tracing"
+        )
+    if tensor.is_neg() or tensor.is_conj():
+        raise ValueError(f"{name} must not have lazy negative or conjugate bits set")
     dtypes = dtype if isinstance(dtype, tuple) else (dtype,)
-    if (
-        tensor.device != device
-        or not tensor.is_cuda
-        or tensor.dtype not in dtypes
-        or tuple(tensor.shape) != shape
-        or not tensor.is_contiguous()
-    ):
+    device_ok = (allow_meta and tensor.is_meta) or (
+        tensor.is_cuda and tensor.device == device
+    )
+    if not device_ok or tensor.dtype not in dtypes or tensor.ndim != len(shape):
         raise ValueError(
             f"{name} must be contiguous CUDA {dtypes} with shape {shape} on {device}"
         )
+    for actual, expected in zip(tensor.shape, shape, strict=True):
+        if isinstance(actual, torch.SymInt) or isinstance(expected, torch.SymInt):
+            torch._check(actual == expected)
+        elif actual != expected:
+            raise ValueError(
+                f"{name} must be contiguous CUDA {dtypes} with shape {shape} on {device}"
+            )
+    if not tensor.is_contiguous():
+        raise ValueError(
+            f"{name} must be contiguous CUDA {dtypes} with shape {shape} on {device}"
+        )
+
+
+def _check_no_overlap(
+    output: torch.Tensor,
+    sources: tuple[torch.Tensor | None, ...],
+    *,
+    check_ptr: bool,
+) -> None:
+    out_ptr = _safe_data_ptr(output) if check_ptr else None
+    for src in sources:
+        if src is None:
+            continue
+        src_ptr = _safe_data_ptr(src) if check_ptr else None
+        if out_ptr is None or src_ptr is None:
+            if not _is_alias_of(output, src):
+                continue
+            out_bytes = _tensor_nbytes(output)
+            src_bytes = _tensor_nbytes(src)
+            if statically_known_true(out_bytes == 0) or statically_known_true(
+                src_bytes == 0
+            ):
+                continue
+            out_start = _safe_storage_offset(output) * output.element_size()
+            out_end = out_start + out_bytes
+            src_start = _safe_storage_offset(src) * src.element_size()
+            src_end = src_start + src_bytes
+            if statically_known_true(out_end <= src_start) or statically_known_true(
+                src_end <= out_start
+            ):
+                continue
+            if statically_known_true(out_start < src_end) and statically_known_true(
+                src_start < out_end
+            ):
+                raise ValueError("output must not overlap an input")
+            torch._check((out_end <= src_start) | (src_end <= out_start))
+            continue
+        if output.nbytes == 0 or src.nbytes == 0:
+            continue
+        start = out_ptr
+        end = start + output.nbytes
+        src_start = src_ptr
+        src_end = src_start + src.nbytes
+        if start < src_end and src_start < end:
+            raise ValueError("output must not overlap an input")
 
 
 class FusedMoeCombineResidualNormKernel:
@@ -373,8 +583,28 @@ class FusedMoeCombineResidualNormKernel:
         norm_weight: torch.Tensor | None = None,
         eps: float = 1.0e-6,
     ) -> torch.Tensor:
+        _check_operand_types(
+            expert_outputs=expert_outputs,
+            unpermute_indices=unpermute_indices,
+            expert_weights=expert_weights,
+            output=output,
+            shared_expert=shared_expert,
+            residual=residual,
+            norm_weight=norm_weight,
+        )
+        _check_autograd_contract(
+            output=output,
+            inputs=(
+                ("expert_outputs", expert_outputs),
+                ("unpermute_indices", unpermute_indices),
+                ("expert_weights", expert_weights),
+                ("shared_expert", shared_expert),
+                ("residual", residual),
+                ("norm_weight", norm_weight),
+            ),
+        )
         device = expert_outputs.device
-        rows = int(unpermute_indices.shape[0]) if unpermute_indices.ndim == 2 else 0
+        rows = unpermute_indices.shape[0] if unpermute_indices.ndim == 2 else 0
         shape = (rows, self.top_k)
         _validate_tensor(
             unpermute_indices,
@@ -404,10 +634,8 @@ class FusedMoeCombineResidualNormKernel:
             dtype=torch.bfloat16,
             shape=(rows, self.hidden_size),
         )
-        if not 0 < rows * self.top_k < 2**31:
-            raise ValueError("the routed row count must fit a positive signed int32")
-        if not math.isfinite(eps) or eps < 0:
-            raise ValueError("eps must be finite and nonnegative")
+        _check_routed_rows(rows, self.top_k)
+        eps_checked = _check_eps(eps)
         for tensor, name in ((shared_expert, "shared_expert"), (residual, "residual")):
             if tensor is not None:
                 _validate_tensor(
@@ -432,39 +660,26 @@ class FusedMoeCombineResidualNormKernel:
                 dtype=(torch.bfloat16, torch.float32),
                 shape=(self.hidden_size,),
             )
-        is_fake = (
-            hasattr(output, "fake_mode")
-            or output.is_meta
-            or hasattr(expert_outputs, "fake_mode")
-            or expert_outputs.is_meta
-        )
-        for src in (
+        sources = (
             expert_outputs,
             unpermute_indices,
             expert_weights,
             shared_expert,
             residual,
             norm_weight,
-        ):
-            if src is None or output.nbytes == 0 or src.nbytes == 0:
-                continue
-            if is_fake or hasattr(src, "fake_mode") or src.is_meta:
-                if torch._C._is_alias_of(output, src):
-                    out_start = output.storage_offset() * output.element_size()
-                    out_end = out_start + output.nbytes
-                    src_start = src.storage_offset() * src.element_size()
-                    src_end = src_start + src.nbytes
-                    if out_start < src_end and src_start < out_end:
-                        raise ValueError("output must not overlap an input")
-            else:
-                start = output.data_ptr()
-                end = start + output.nbytes
-                src_start = src.data_ptr()
-                src_end = src_start + src.nbytes
-                if start < src_end and src_start < end:
-                    raise ValueError("output must not overlap an input")
+        )
+        any_fake = _is_fake_or_meta(output) or any(
+            _is_fake_or_meta(src) for src in sources if src is not None
+        )
+        _check_no_overlap(output, sources, check_ptr=not any_fake)
 
         compile_only = compile_only_launches_enabled()
+        if any_fake and not compile_only:
+            raise ValueError(
+                "FusedMoeCombineResidualNormKernel.run does not execute on "
+                "FakeTensor or meta inputs outside compile_only_launches(); "
+                "use b12x.moe.combine_norm.run for compiler tracing"
+            )
         if not compile_only and device.index != torch.cuda.current_device():
             raise ValueError(
                 "select the input CUDA device before launching the MoE exit"
@@ -525,11 +740,12 @@ class FusedMoeCombineResidualNormKernel:
                     Float32 if norm_weight_dtype == torch.float32 else BFloat16,
                 ),
                 _pointer(output, BFloat16),
-                Int32(rows),
-                Float64(eps),
+                Int32(int(rows)),
+                Float64(float(eps_checked)),
                 current_cuda_stream(),
             ),
         )
+        _bump_output_version(output)
         if not capturing:
             with _LOCK:
                 if _CACHE.get(cache_key) is compiled:
@@ -556,6 +772,14 @@ def fused_moe_combine_residual_norm(
     ``residual`` is read-only: the post-addition pre-norm stream is consumed
     in registers and is not written back into ``residual``.
     """
+    if not isinstance(expert_outputs, torch.Tensor):
+        raise TypeError(
+            f"expert_outputs must be a torch.Tensor, got {type(expert_outputs).__name__}"
+        )
+    if not isinstance(unpermute_indices, torch.Tensor):
+        raise TypeError(
+            f"unpermute_indices must be a torch.Tensor, got {type(unpermute_indices).__name__}"
+        )
     if expert_outputs.ndim != 2:
         raise ValueError(
             f"expert_outputs must be 2D, got shape {tuple(expert_outputs.shape)}"

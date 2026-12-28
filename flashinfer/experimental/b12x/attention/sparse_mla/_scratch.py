@@ -582,6 +582,7 @@ def build_sparse_mla_binding(
 class _B12XSparseMLAScratchLayout:
     nbytes: int
     split: bool
+    max_chunks_per_row: int
     output_offset_bytes: int
     tmp_output_offset_bytes: int
     tmp_lse_offset_bytes: int
@@ -593,15 +594,22 @@ class _B12XSparseMLAScratchLayout:
 
 def _sparse_mla_scratch_layout(
     caps: B12XSparseMLAScratchCaps,
+    *,
+    split: bool | None = None,
+    split_chunks: int | None = None,
 ) -> _B12XSparseMLAScratchLayout:
     max_total_q = max(int(caps.max_q_rows), 1)
     num_q_heads = int(caps.num_q_heads)
     v_head_dim = int(caps.v_head_dim)
-    max_chunks_per_row = max(int(caps.max_chunks_per_row), 1)
-    # Only the split-K DECODE path needs tmp_output/tmp_lse + split control.
-    # Every mode owns output and final-LSE views so prefill never allocates its
-    # LSE output during capture.
-    split = caps.mode == "decode"
+    max_chunks_per_row = (
+        max(int(caps.max_chunks_per_row), 1)
+        if split_chunks is None
+        else max(int(split_chunks), 1)
+    )
+    # Only the split-K decode path needs tmp_output/tmp_lse + split control.
+    # Single-pass prefill_mg routes (including decode plans selecting
+    # use_prefill_mg=True) allocate only output_buffer, final_lse, and sm_scale.
+    split = (caps.mode == "decode") if split is None else bool(split)
 
     cursor = 0
     tmp_output_offset_bytes = 0
@@ -654,6 +662,7 @@ def _sparse_mla_scratch_layout(
     return _B12XSparseMLAScratchLayout(
         nbytes=max(int(cursor), SCRATCH_ALIGN_BYTES),
         split=split,
+        max_chunks_per_row=max_chunks_per_row,
         output_offset_bytes=output_offset_bytes,
         tmp_output_offset_bytes=tmp_output_offset_bytes,
         tmp_lse_offset_bytes=tmp_lse_offset_bytes,
@@ -672,7 +681,7 @@ def _materialize_sparse_mla_scratch(
     max_total_q = max(int(caps.max_q_rows), 1)
     num_q_heads = int(caps.num_q_heads)
     v_head_dim = int(caps.v_head_dim)
-    max_chunks_per_row = max(int(caps.max_chunks_per_row), 1)
+    max_chunks_per_row = max(int(layout.max_chunks_per_row), 1)
 
     tmp_output = None
     tmp_lse = None
@@ -832,11 +841,14 @@ class B12XSparseMLAScratchPlan:
 
 def plan_sparse_mla_scratch(
     caps: B12XSparseMLAScratchCaps,
+    *,
+    split: bool | None = None,
+    split_chunks: int | None = None,
 ) -> B12XSparseMLAScratchPlan:
     """Build the caller-owned scratch layout for an already selected route."""
     if not isinstance(caps, B12XSparseMLAScratchCaps):
         raise TypeError("caps must be B12XSparseMLAScratchCaps")
-    layout = _sparse_mla_scratch_layout(caps)
+    layout = _sparse_mla_scratch_layout(caps, split=split, split_chunks=split_chunks)
     return B12XSparseMLAScratchPlan(
         caps=caps,
         layout=layout,

@@ -6,6 +6,7 @@ import torch
 
 from b12x._lib.gating import default_is_supported
 from b12x.preparation import Plan
+from b12x.preparation._tracing import resolve_fake_plan_handle
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ._tuning import OPERANDS
@@ -89,6 +90,11 @@ def bind(
     stride, and input rows may have a padded outer stride with unit column
     stride; every other operand must be contiguous. Mutated buffers must not
     overlap other operands. Binding does not allocate or read device values.
+    Live slots must be unique and below ``max_state_slots`` (negative slots are
+    inactive). Decode requests carry at most ``max_speculative_tokens + 1``
+    tokens. ``num_accepted_tokens`` counts the committed token starting at 1
+    (values ``<= 1`` clamp to zero rollback); prefill requests ignore it, and
+    ``state_is_fresh`` applies to requests with positive token length.
     """
     return require_prepared(plan, "sequence.short_conv", x.device).bind(
         plan=plan,
@@ -167,7 +173,44 @@ def _pipeline_fake(
     conv_bias,
     plan_handle,
 ) -> None:
-    pass
+    from ._preparation import validate_static_tensors
+
+    tensors = (
+        x,
+        conv_weight,
+        query_start_loc,
+        state_slot_ids,
+        state_is_fresh,
+        num_accepted_tokens,
+        request_is_prefill,
+        num_seqs,
+        num_tokens,
+        conv_state,
+        out,
+        gathered_state,
+        request_ids,
+        conv_bias,
+    )
+    plan = resolve_fake_plan_handle(plan_handle, component_id="sequence.short_conv")
+    if plan is None:
+        if not isinstance(x, torch.Tensor):
+            raise ValueError(
+                f"short convolution x must be a tensor, got {type(x).__name__}"
+            )
+        if x.device.type not in ("cuda", "meta"):
+            raise ValueError("short convolution requires a CUDA device")
+        validate_static_tensors(None, x.device, tensors, allow_meta=True)
+        return
+    prepared = plan._prepared
+    if prepared is not None:
+        device = prepared.state.device
+    elif plan._device is not None:
+        device = torch.device(plan._device)
+    else:
+        raise RuntimeError("sequence.short_conv plan has no target device")
+    if device.type != "cuda":
+        raise ValueError("short convolution requires a CUDA device")
+    validate_static_tensors(plan.query, device, tensors, allow_meta=True)
 
 
 def run(binding: Binding) -> torch.Tensor:

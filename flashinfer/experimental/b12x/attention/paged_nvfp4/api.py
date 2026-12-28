@@ -40,7 +40,12 @@ from b12x.preparation.types import require_prepared
 
 from ..._lib.gating import default_is_supported
 from . import META
-from ._preparation import Binding, make_plan
+from ._preparation import (
+    Binding,
+    _parse_cuda_device,
+    _require_eligible_tensor,
+    make_plan,
+)
 from ._tuning import PagedNVFP4Config, PagedNVFP4Query, validate_query
 
 _COMPONENT = "attention.paged_nvfp4"
@@ -109,6 +114,9 @@ def bind(
     cache entries (positions ``< cache_seqlens[b]``) must be finite; unused
     page tails ``>= cache_seqlens[b]`` are masked/zero-filled before PV MMA.
     """
+    if not isinstance(plan, Plan):
+        raise TypeError("plan must be a Plan")
+    _require_eligible_tensor("q", q)
     state = require_prepared(plan, _COMPONENT, q.device)
     return state.bind(
         plan=plan,
@@ -134,12 +142,33 @@ def run(binding: Binding) -> torch.Tensor:
     """Execute a bound prepared ``paged_nvfp4`` prefill plan."""
     if not isinstance(binding, Binding):
         raise TypeError("binding must be paged_nvfp4.Binding")
-    return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(binding)
+    if not isinstance(binding.plan, Plan):
+        raise TypeError("binding.plan must be a Plan")
+    _require_eligible_tensor("q", binding.q)
+    if binding._bound_plan is not binding.plan:
+        raise ValueError("binding belongs to a different paged_nvfp4 plan")
+    if binding.plan.prepared is None:
+        raise RuntimeError(
+            "attention.paged_nvfp4 plan is not prepared or has been released"
+        )
+    return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(
+        binding, _q_eligibility_checked=True
+    )
 
 
 def is_supported(device=None) -> bool:
     """Return True if the target CUDA device supports SM120/SM121 ``paged_nvfp4``."""
-    return default_is_supported(device, requires=META.requires)
+    if device is None:
+        return default_is_supported(None, requires=META.requires)
+    try:
+        resolved = _parse_cuda_device(device)
+    except (TypeError, ValueError):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    if resolved.index is not None and resolved.index >= torch.cuda.device_count():
+        return False
+    return default_is_supported(resolved, requires=META.requires)
 
 
 def supports(
@@ -163,19 +192,19 @@ def supports(
         validate_query(
             PagedNVFP4Query(
                 kv_format=kv_format,
-                num_q_heads=int(num_q_heads),
-                num_kv_heads=int(num_kv_heads),
-                head_dim_qk=int(head_dim_qk),
-                head_dim_vo=int(head_dim_vo),
-                page_size=int(page_size),
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim_qk=head_dim_qk,
+                head_dim_vo=head_dim_vo,
+                page_size=page_size,
                 max_batch=1,
-                max_q_per_req=int(max_q_per_req),
-                window_left=int(window_left),
-                causal=bool(causal),
-                has_sinks=bool(has_sinks),
+                max_q_per_req=max_q_per_req,
+                window_left=window_left,
+                causal=causal,
+                has_sinks=has_sinks,
                 sink_layout=sink_layout,
-                has_factored_relative_bias=bool(has_factored_relative_bias),
-                msa_block_sparse=bool(msa_block_sparse),
+                has_factored_relative_bias=has_factored_relative_bias,
+                msa_block_sparse=msa_block_sparse,
             )
         )
     except (TypeError, ValueError):

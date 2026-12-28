@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 import torch
-from torch._subclasses.fake_tensor import is_fake
 from torch.fx.experimental.symbolic_shapes import (
     guard_int,
     statically_known_false,
@@ -18,6 +17,11 @@ from b12x.preparation import (
     MemoryRequirements,
     Plan,
     make_fixed_contract,
+)
+from b12x.preparation._tracing import (
+    is_fake_or_meta_tensor as _is_fake_or_meta,
+    safe_data_ptr as _safe_data_ptr,
+    unwrap_tracing_tensor as _unwrap_tracing_tensor,
 )
 
 _MAX_INT32_INDEX = 2**31 - 1
@@ -114,10 +118,6 @@ def _validate_plan_device(device) -> torch.device:
     raise TypeError("row top-k device must be a CUDA torch.device")
 
 
-def _is_fake_or_meta(tensor: object) -> bool:
-    return isinstance(tensor, torch.Tensor) and (tensor.is_meta or is_fake(tensor))
-
-
 def _check_autograd_contract(
     *,
     mutable: tuple[tuple[str, object], ...],
@@ -148,6 +148,8 @@ def _check_fake_disjoint(
     *,
     read_only: bool,
 ) -> None:
+    left = _unwrap_tracing_tensor(left)
+    right = _unwrap_tracing_tensor(right)
     if statically_known_true(left.numel() == 0) or statically_known_true(
         right.numel() == 0
     ):
@@ -236,24 +238,27 @@ def _need(name, tensor, shape, dtype, device, *, fake: bool = False):
     if tensor.device != device or not tensor.is_contiguous():
         raise ValueError(f"{name} must be contiguous on {device}")
 
-    elem_size = int(tensor.element_size())
-    required_bytes = (tensor.storage_offset() + tensor.numel()) * elem_size
-    storage_bytes = tensor.untyped_storage().nbytes()
-    if statically_known_false(required_bytes <= storage_bytes):
-        raise ValueError(f"{name} exceeds its backing storage")
-    if not statically_known_true(required_bytes <= storage_bytes):
-        cond = required_bytes <= storage_bytes
-        if isinstance(cond, torch.SymBool) and cond.node.has_hint():
-            if not bool(cond):
-                raise ValueError(f"{name} exceeds its backing storage")
-        else:
-            torch._check(
-                cond,
-                lambda _name=name: f"{_name} exceeds its backing storage",
-            )
+    raw = _unwrap_tracing_tensor(tensor)
+    elem_size = int(raw.element_size())
+    if not raw.is_meta:
+        required_bytes = (raw.storage_offset() + raw.numel()) * elem_size
+        storage_bytes = raw.untyped_storage().nbytes()
+        if statically_known_false(required_bytes <= storage_bytes):
+            raise ValueError(f"{name} exceeds its backing storage")
+        if not statically_known_true(required_bytes <= storage_bytes):
+            cond = required_bytes <= storage_bytes
+            if isinstance(cond, torch.SymBool) and cond.node.has_hint():
+                if not bool(cond):
+                    raise ValueError(f"{name} exceeds its backing storage")
+            else:
+                torch._check(
+                    cond,
+                    lambda _name=name: f"{_name} exceeds its backing storage",
+                )
 
-    if not fake and not _is_fake_or_meta(tensor):
-        if tensor.data_ptr() % elem_size != 0:
+    if not fake:
+        ptr = _safe_data_ptr(raw, unwrapped=True)
+        if ptr is not None and ptr % elem_size != 0:
             raise ValueError(f"{name} must be {elem_size}-byte aligned")
 
 
@@ -268,12 +273,35 @@ def _validate(
     *,
     fake: bool = False,
 ):
-    _need("scores", scores, (query.rows, query.width), torch.float32, device, fake=fake)
-    _need("lengths", lengths, (query.rows,), torch.int32, device, fake=fake)
+    if query is None:
+        if not isinstance(scores, torch.Tensor):
+            raise TypeError("scores must be a torch.Tensor")
+        if not isinstance(out_values, torch.Tensor):
+            raise TypeError("out_values must be a torch.Tensor")
+        if scores.ndim != 2:
+            raise ValueError("scores must be rank-2")
+        if out_values.ndim != 2:
+            raise ValueError("out_values must be rank-2")
+        rows, width = scores.shape
+        topk = out_values.shape[1]
+        supported_k = (topk == 512) | (topk == 1024) | (topk == 2048)
+        if statically_known_false(supported_k):
+            raise ValueError("row top-k supports K=512, 1024, or 2048")
+        if not statically_known_true(supported_k):
+            torch._check(
+                supported_k,
+                lambda: "row top-k supports K=512, 1024, or 2048",
+            )
+    else:
+        rows = query.rows
+        width = query.width
+        topk = query.topk
+    _need("scores", scores, (rows, width), torch.float32, device, fake=fake)
+    _need("lengths", lengths, (rows,), torch.int32, device, fake=fake)
     _need(
         "gather_table",
         gather_table,
-        (query.rows, query.width),
+        (rows, width),
         torch.int32,
         device,
         fake=fake,
@@ -281,7 +309,7 @@ def _validate(
     _need(
         "out_values",
         out_values,
-        (query.rows, query.topk),
+        (rows, topk),
         torch.float32,
         device,
         fake=fake,
@@ -289,7 +317,7 @@ def _validate(
     _need(
         "out_indices",
         out_indices,
-        (query.rows, query.topk),
+        (rows, topk),
         torch.int32,
         device,
         fake=fake,

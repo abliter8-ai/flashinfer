@@ -12,6 +12,8 @@ from b12x.preparation.types import require_prepared
 from ._kernel import bf16_vocab_projection  # noqa: F401
 from ._tuning import Bf16VocabProjectionConfig
 
+_TRITON_PTR_ALIGN_BYTES = 16
+
 
 def _canonical_device(device: torch.device | str) -> torch.device:
     result = torch.device(device)
@@ -31,10 +33,9 @@ class Caps:
     def __post_init__(self) -> None:
         object.__setattr__(self, "device", _canonical_device(self.device))
         for name in ("max_tokens", "in_features", "out_features"):
-            value = int(getattr(self, name))
-            if value <= 0:
-                raise ValueError(f"{name} must be positive, got {value}")
-            object.__setattr__(self, name, value)
+            raw = getattr(self, name)
+            if type(raw) is not int or raw <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {raw!r}")
         if self.dtype != torch.bfloat16:
             raise TypeError("BF16 vocabulary projection requires torch.bfloat16")
 
@@ -58,9 +59,13 @@ def plan(
     return make_plan(caps, invocation=invocation, override=override)
 
 
-def _bind(
-    caps: Caps, *, plan: Plan, source: torch.Tensor, weight: torch.Tensor
-) -> Binding:
+def _validate_inputs(
+    caps: Caps,
+    *,
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    triton_backend: bool = False,
+) -> None:
     if source.ndim != 2 or not 0 < source.shape[0] <= caps.max_tokens:
         raise ValueError(
             f"source must have 1..{caps.max_tokens} rows, got {tuple(source.shape)}"
@@ -71,6 +76,10 @@ def _bind(
         raise ValueError(
             f"weight must have shape {(caps.out_features, caps.in_features)}, got {tuple(weight.shape)}"
         )
+    if triton_backend and source.shape[0] * caps.out_features >= 2**31:
+        raise ValueError(
+            "Triton vocabulary projection requires rows * out_features < 2**31"
+        )
     for name, tensor in (("source", source), ("weight", weight)):
         if tensor.device != caps.device:
             raise ValueError(f"{name} must be on {caps.device}, got {tensor.device}")
@@ -78,6 +87,21 @@ def _bind(
             raise TypeError(f"{name} must have dtype {caps.dtype}, got {tensor.dtype}")
         if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
+        if triton_backend and tensor.data_ptr() % _TRITON_PTR_ALIGN_BYTES != 0:
+            raise ValueError(
+                f"{name} must be {_TRITON_PTR_ALIGN_BYTES}-byte aligned for the Triton backend"
+            )
+
+
+def _bind(
+    caps: Caps,
+    *,
+    plan: Plan,
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    triton_backend: bool = False,
+) -> Binding:
+    _validate_inputs(caps, source=source, weight=weight, triton_backend=triton_backend)
     return Binding(plan=plan, source=source, weight=weight)
 
 

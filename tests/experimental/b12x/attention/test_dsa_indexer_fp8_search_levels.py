@@ -315,7 +315,9 @@ def test_fp8_decode_search_space_races_route_and_ctas_across_sm_variants(
 
 
 @pytest.mark.parametrize("device", [SM121_48, SM121_44, SM121_40, SM120_188])
-@pytest.mark.parametrize("heads,topk", [(4, 2048), (8, 512), (14, 2048)])
+@pytest.mark.parametrize(
+    "heads,topk", [(4, 2048), (8, 512), (14, 2048), (15, 2048), (32, 2048)]
+)
 def test_fp8_prefill_search_space_races_prefill_fused_without_env_var(
     monkeypatch, device: DeviceIdentity, heads: int, topk: int
 ) -> None:
@@ -374,7 +376,8 @@ def test_fp8_prefill_ineligible_shapes_do_not_admit_prefill_fused() -> None:
         effort="default",
     )
     ineligible_queries = [
-        replace(base, num_q_heads=32),
+        replace(base, num_q_heads=33),
+        replace(base, num_q_heads=64),
         replace(base, score_mode="msa"),
         replace(base, page_size=128),
         replace(base, shared_page_table=False),
@@ -1829,3 +1832,283 @@ def test_fp8_prefill_bfloat16_autotune_default_replays_cuda(
         )
         got = torch.sort(out_s[:16], dim=-1, descending=True).values
         torch.testing.assert_close(got, ref_scores, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("device", [SM120_188, SM121_48, SM121_44, SM121_40])
+@pytest.mark.parametrize("rows", [1, 4, 8])
+def test_fp8_decode_64h_topk2048_rejects_smem_overflowing_fused_route(
+    monkeypatch, device: DeviceIdentity, rows: int
+) -> None:
+    """64-head topk=2048 FP8 fused kernel needs 106,496 B > 101,376 B on SM120/SM121."""
+    from b12x.attention.dsa_indexer.fused_indexer import (
+        DSAFusedIndexerKernel,
+        resolve_fused_indexer_path,
+        supports_fused_indexer,
+    )
+
+    monkeypatch.delenv("B12X_FUSED_INDEXER", raising=False)
+    assert not supports_fused_indexer(
+        topk=2048, num_rows=rows, width=4096, num_heads=64
+    )
+    assert supports_fused_indexer(topk=2048, num_rows=rows, width=4096, num_heads=32)
+    assert not resolve_fused_indexer_path(
+        topk=2048,
+        num_rows=rows,
+        width=4096,
+        num_heads=64,
+        compute_capability=device.compute_capability,
+    )
+
+    with pytest.raises(ValueError, match=r"106496.*101376"):
+        DSAFusedIndexerKernel(num_heads_static=64, topk=2048, mxfp4=False)
+
+    q_auto = _make_fp8_query(
+        mode="decode", rows=rows, heads=64, topk=2048, max_pages=128, effort="default"
+    )
+    default_cfg = TUNING.default_config(q_auto, device)
+    assert default_cfg.fp8_route == FP8_ROUTE_AUTO
+    assert TUNING.equivalence_key(q_auto, device, default_cfg) == FrozenMapping(
+        {"fp8_route": FP8_ROUTE_PAGED_TILED}
+    )
+
+    choices = TUNING.choices(q_auto, device)
+    assert all(cfg.fp8_route != FP8_ROUTE_PAGED_FUSED for _name, cfg in choices)
+
+    with pytest.raises(ValueError, match="paged_fused"):
+        TUNING.validate_config(
+            q_auto,
+            DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_PAGED_FUSED),
+            device,
+        )
+    q_explicit_fused = replace(q_auto, route=FP8_ROUTE_PAGED_FUSED)
+    with pytest.raises(ValueError, match="paged_fused"):
+        TUNING.validate_config(
+            q_explicit_fused,
+            DsaIndexerConfig(backend="native", fp8_route=FP8_ROUTE_AUTO),
+            device,
+        )
+
+
+@torch.no_grad()
+def test_fp8_decode_64h_topk2048_auto_executes_tiled_cuda() -> None:
+    """On SM120/SM121 CUDA, 64-head topk=2048 FP8 auto routes to paged_tiled and matches reference."""
+    device = require_b12x()
+    cap = torch.cuda.get_device_capability(device)
+    if cap not in {(12, 0), (12, 1)}:
+        pytest.skip("SM120/SM121 required")
+
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer.scratch import (
+        INDEXER_PAGED_ROUTE_FUSED,
+        INDEXER_PAGED_ROUTE_TILED,
+    )
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    rows, heads, topk, page_size, max_pages, kv_len = 2, 64, 2048, 64, 128, 4096
+    cache, k_fp8, k_scales = _make_cuda_fp8_pool(
+        max_pages + 8, page_size, device, seed=41
+    )
+    g = torch.Generator(device="cpu").manual_seed(141)
+    q_fp8 = (
+        (torch.randn((rows, heads, 128), generator=g).clamp(-2, 2))
+        .to(torch.float8_e4m3fn)
+        .to(device)
+    )
+    weights = (torch.rand((rows, heads), generator=g, dtype=torch.float32) + 0.1).to(
+        device
+    )
+    base = torch.arange(max_pages, dtype=torch.int32, device=device)
+    page_table = torch.stack(
+        [torch.roll(base, shifts=int((i * 7) % max_pages)) for i in range(rows)]
+    ).contiguous()
+    seqlens = torch.full((rows,), kv_len, dtype=torch.int32, device=device)
+    ref_scores = _fp32_topk_reference(
+        q_fp8, weights, k_fp8, k_scales, page_table, seqlens, topk
+    )
+
+    out_i = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+    out_s = torch.full((rows, topk), float("nan"), dtype=torch.float32, device=device)
+    inputs = dict(
+        q_fp8=q_fp8,
+        query_weights=weights,
+        index_k_cache=cache,
+        page_table=page_table,
+        cache_lengths=seqlens,
+        active_width=None,
+        output_indices=out_i,
+        output_scores=out_s,
+    )
+
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerScratchCaps,
+        INDEXER_SOURCE_LAYOUT_PAGED,
+        plan_indexer_scratch,
+    )
+
+    with pytest.raises(ValueError, match="fused paged indexer route is not available"):
+        plan_indexer_scratch(
+            B12XIndexerScratchCaps(
+                device=device,
+                source_layout=INDEXER_SOURCE_LAYOUT_PAGED,
+                num_q_heads=heads,
+                max_q_rows=rows,
+                max_page_table_width=max_pages,
+                topk=topk,
+                page_size=page_size,
+                mode="decode",
+                route=INDEXER_PAGED_ROUTE_FUSED,
+            )
+        )
+
+    caps = dsa_indexer.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=max_pages,
+        topk=topk,
+        page_size=page_size,
+        mode="decode",
+        route="auto",
+    )
+    plan = dsa_indexer.plan(
+        caps,
+        invocation=dsa_indexer.invocation_from_tensors(caps, **inputs),
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+
+        def _prep(state):
+            (spec,) = state.layout.scratch_specs()
+            cand_scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            runtime = state.bind(
+                scratch=cand_scratch,
+                real_page_table=page_table,
+                cache_seqlens_int32=seqlens,
+                expected_num_q_heads=heads,
+                shared_page_table=False,
+            )
+            return PreparedCall(
+                run=lambda: state.run(
+                    runtime,
+                    q_fp8=q_fp8,
+                    query_weights=weights,
+                    index_k_cache=cache,
+                    output_indices=out_i,
+                    output_scores=out_s,
+                ),
+                owners=(cand_scratch, runtime),
+            )
+
+        session.prepare(
+            (
+                plan.request(
+                    name="fp8_64h_2048_auto", prepare_call=_prep, benchmark_call=_prep
+                ),
+            )
+        )
+        (win_spec,) = dsa_indexer.scratch_specs(plan, device=q_fp8.device)
+        win_scratch = torch.empty(win_spec.shape, dtype=win_spec.dtype, device=device)
+        binding = dsa_indexer.bind(plan, scratch=win_scratch, **inputs)
+        assert binding.runtime.route == INDEXER_PAGED_ROUTE_TILED
+
+        _run_cuda_graph_replay(
+            lambda: dsa_indexer.run(binding),
+            poison=lambda: (out_i.fill_(-1), out_s.fill_(float("nan"))),
+        )
+        got = torch.sort(out_s, dim=-1, descending=True).values
+        torch.testing.assert_close(got, ref_scores, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("topk", [512, 1024, 2048])
+@pytest.mark.parametrize("num_heads", [4, 16, 32, 64])
+def test_supports_fused_indexer_matches_smem_constructibility_matrix(
+    topk: int, num_heads: int
+):
+    """Pin supports_fused_indexer against actual SharedStorage <= 101,376 B across (topk, heads)."""
+    from b12x.attention.dsa_indexer.fused_indexer import (
+        DSAFusedIndexerKernel,
+        supports_fused_indexer,
+    )
+
+    expected_ok = not (topk == 2048 and num_heads > 32)
+    assert (
+        supports_fused_indexer(topk=topk, num_rows=4, width=8192, num_heads=num_heads)
+        is expected_ok
+    )
+    if expected_ok:
+        kernel = DSAFusedIndexerKernel(
+            num_heads_static=num_heads, topk=topk, mxfp4=False
+        )
+        assert kernel._get_shared_storage_cls().size_in_bytes() <= 101376
+    else:
+        with pytest.raises(ValueError, match=r"106496.*101376"):
+            DSAFusedIndexerKernel(num_heads_static=num_heads, topk=topk, mxfp4=False)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"score_mode": "msa"},
+        {"source_layout": "contiguous"},
+        {"page_size": 128},
+    ],
+)
+def test_fp8_auto_decode_structural_exclusions_fall_back_to_paged_tiled(
+    overrides: dict,
+):
+    """Valid route='auto' decode queries excluded from paged_fused must keep default_config legal."""
+    from dataclasses import replace
+
+    from b12x.attention.dsa_indexer._tuning import (
+        FP8_ROUTE_PAGED_TILED,
+        TUNING,
+        _resolve_fp8_effective_route,
+    )
+    from b12x.attention.dsa_indexer.scratch import (
+        B12XIndexerPagedScratchCaps,
+        INDEXER_PAGED_ROUTE_TILED,
+        _resolve_indexer_paged_route,
+    )
+
+    device = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+    base_query = _make_fp8_query(
+        mode="decode",
+        rows=4,
+        heads=32,
+        topk=512,
+        max_pages=128,
+        effort="off",
+    )
+    query = replace(base_query, **overrides)
+    default_cfg = TUNING.default_config(query, device)
+    TUNING.validate_config(query, default_cfg, device)
+    assert (
+        _resolve_fp8_effective_route(query, default_cfg, device)
+        == FP8_ROUTE_PAGED_TILED
+    )
+    plan = TUNING.eligible_plan(query, device)
+    assert plan is not None
+    assert any(cfg == default_cfg for _name, cfg in TUNING.choices(query, device))
+
+    if overrides.get("source_layout") is None:
+        caps = B12XIndexerPagedScratchCaps(
+            device=torch.device("cuda:0"),
+            mode="decode",
+            num_q_heads=32,
+            topk=512,
+            max_q_rows=4,
+            max_page_table_width=128,
+            page_size=int(query.page_size),
+            score_mode=str(query.score_mode),
+            route="auto",
+        )
+        route, _ = _resolve_indexer_paged_route(
+            caps, supertile_tokens=16384, compute_capability=(12, 1)
+        )
+        assert route == INDEXER_PAGED_ROUTE_TILED

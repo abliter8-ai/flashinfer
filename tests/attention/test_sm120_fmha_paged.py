@@ -23,8 +23,8 @@ if not is_cute_dsl_experimental_available():
 _device = torch.device("cuda") if torch.cuda.is_available() else None
 
 pytestmark = pytest.mark.skipif(
-    _device is None or get_compute_capability(_device) != (12, 0),
-    reason="SM120 FMHA requires SM120 GPU (compute capability 12.0)",
+    _device is None or get_compute_capability(_device) not in ((12, 0), (12, 1)),
+    reason="SM120 FMHA requires SM120 or SM121 GPU (compute capability 12.0 or 12.1)",
 )
 
 from flashinfer.attention.cute_dsl.sm120_fmha import sm120_fmha_fp8_paged_prefill

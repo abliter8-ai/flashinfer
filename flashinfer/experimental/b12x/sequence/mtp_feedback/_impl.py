@@ -7,6 +7,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.symbolic_shapes import (
+    statically_known_false,
+    statically_known_true,
+)
 
 from b12x._lib.scratch import (
     ScratchBufferSpec,
@@ -20,11 +24,18 @@ from b12x._lib.scratch_layout import (
     materialize_scratch_view,
 )
 from b12x.preparation import FrozenMapping, Plan
+from b12x.preparation._tracing import (
+    is_fake_or_meta_tensor as _is_symbolic_storage,
+    safe_data_ptr as _safe_data_ptr,
+    unwrap_tracing_tensor as _unwrap_tracing_tensor,
+)
 from b12x.preparation.types import require_prepared
 
 from ._cute_prefill_config import (
+    MAX_MTP_TOKENS,
     QWEN_HIDDEN_SIZES,
     QWEN_STREAMS,
+    TMA_ALIGNMENT_BYTES,
     is_qwen_projection_contract,
     projection_capacity_rows,
 )
@@ -39,10 +50,22 @@ def _canonical_device(device: torch.device | str) -> torch.device:
 
 
 def _positive(name: str, value: int) -> int:
-    result = int(value)
-    if result <= 0:
-        raise ValueError(f"{name} must be positive, got {result}")
-    return result
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return value
+
+
+def _validate_eps(eps: float) -> float:
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+        raise TypeError(
+            f"eps must be a finite positive float, got {type(eps).__name__}"
+        )
+    eps_value = float(eps)
+    if not math.isfinite(eps_value) or eps_value <= 0.0:
+        raise ValueError(f"eps must be finite and positive, got {eps_value}")
+    return eps_value
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -60,6 +83,11 @@ class Caps:
         if device.type != "cuda":
             raise ValueError(f"MTP feedback requires a CUDA device, got {device}")
         max_tokens = _positive("max_tokens", self.max_tokens)
+        if max_tokens > MAX_MTP_TOKENS:
+            raise ValueError(
+                f"max_tokens must be <= {MAX_MTP_TOKENS} to stay within int32 "
+                f"projection bounds, got {max_tokens}"
+            )
         hidden_size = _positive("hidden_size", self.hidden_size)
         streams = _positive("streams", self.streams)
         if not is_qwen_projection_contract(streams=streams, hidden_size=hidden_size):
@@ -107,12 +135,15 @@ class _Layout:
         return self.output_shape()
 
     def _live_tokens(self, tokens: int | None) -> int:
-        live_tokens = self.caps.max_tokens if tokens is None else int(tokens)
-        if live_tokens < 0 or live_tokens > self.caps.max_tokens:
-            raise ValueError(
-                f"tokens={live_tokens} exceeds capacity {self.caps.max_tokens}"
+        if tokens is None:
+            return self.caps.max_tokens
+        if isinstance(tokens, bool) or not isinstance(tokens, int):
+            raise TypeError(
+                f"tokens must be an integer or None, got {type(tokens).__name__}"
             )
-        return live_tokens
+        if tokens < 0 or tokens > self.caps.max_tokens:
+            raise ValueError(f"tokens={tokens} must be in [0, {self.caps.max_tokens}]")
+        return tokens
 
 
 @dataclass(frozen=True)
@@ -140,31 +171,66 @@ class Binding:
     plan: Plan | None = None
 
 
-def _materialize_layout(caps: Caps, config: MtpFeedbackConfig) -> _Layout:
+def _scratch_nbytes(
+    *,
+    max_tokens: int,
+    streams: int,
+    hidden_size: int,
+    dtype: torch.dtype = torch.bfloat16,
+) -> tuple[int, int, int, int, int, int, int]:
     token_projection_rows, state_projection_rows = projection_capacity_rows(
-        max_tokens=caps.max_tokens,
-        streams=caps.streams,
-        hidden_size=caps.hidden_size,
+        max_tokens=max_tokens,
+        streams=streams,
+        hidden_size=hidden_size,
     )
-    h = caps.hidden_size
-    s = caps.streams
     token_normalized_offset_bytes = align_up(0, SCRATCH_ALIGN_BYTES)
     cursor = token_normalized_offset_bytes + (
-        token_projection_rows * h * dtype_nbytes(caps.dtype)
+        token_projection_rows * hidden_size * dtype_nbytes(dtype)
     )
     state_partial_sums_offset_bytes = align_up(cursor, SCRATCH_ALIGN_BYTES)
     cursor = state_partial_sums_offset_bytes + (
-        caps.max_tokens * s * dtype_nbytes(torch.float32)
+        max_tokens * streams * dtype_nbytes(torch.float32)
     )
     state_normalized_offset_bytes = align_up(cursor, SCRATCH_ALIGN_BYTES)
     cursor = state_normalized_offset_bytes + (
-        state_projection_rows * h * dtype_nbytes(caps.dtype)
+        state_projection_rows * hidden_size * dtype_nbytes(dtype)
     )
     token_path_offset_bytes = align_up(cursor, SCRATCH_ALIGN_BYTES)
     cursor = token_path_offset_bytes + (
-        token_projection_rows * h * dtype_nbytes(caps.dtype)
+        token_projection_rows * hidden_size * dtype_nbytes(dtype)
     )
-    spec = scratch_buffer_spec("mtp_feedback", nbytes=cursor, device=caps.device)
+    return (
+        token_projection_rows,
+        state_projection_rows,
+        token_normalized_offset_bytes,
+        state_partial_sums_offset_bytes,
+        state_normalized_offset_bytes,
+        token_path_offset_bytes,
+        cursor,
+    )
+
+
+def _materialize_layout(caps: Caps, config: MtpFeedbackConfig) -> _Layout:
+    (
+        token_projection_rows,
+        state_projection_rows,
+        token_normalized_offset_bytes,
+        state_partial_sums_offset_bytes,
+        state_normalized_offset_bytes,
+        token_path_offset_bytes,
+        cursor,
+    ) = _scratch_nbytes(
+        max_tokens=caps.max_tokens,
+        streams=caps.streams,
+        hidden_size=caps.hidden_size,
+        dtype=caps.dtype,
+    )
+    spec = scratch_buffer_spec(
+        "mtp_feedback",
+        nbytes=cursor,
+        device=caps.device,
+        alignment=TMA_ALIGNMENT_BYTES,
+    )
     result = _Layout(
         caps=caps,
         token_normalized_offset_bytes=token_normalized_offset_bytes,
@@ -204,30 +270,94 @@ def _require_tensor(
     name: str,
     tensor: torch.Tensor,
     *,
-    shape: tuple[int, ...],
-    caps: Caps,
+    shape: tuple[int | torch.SymInt, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    allow_meta: bool = False,
 ) -> None:
-    if tuple(tensor.shape) != shape:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if tensor.layout != torch.strided:
+        raise ValueError(f"{name} must have strided layout, got {tensor.layout}")
+    if tensor.ndim != len(shape):
         raise ValueError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
-    if tensor.dtype != caps.dtype:
-        raise TypeError(f"{name} must have dtype {caps.dtype}, got {tensor.dtype}")
-    if tensor.device != caps.device:
-        raise ValueError(f"{name} must be on {caps.device}, got {tensor.device}")
+    for actual, expected in zip(tensor.shape, shape, strict=True):
+        dim_matches = actual == expected
+        if statically_known_false(dim_matches):
+            raise ValueError(
+                f"{name} must have shape {shape}, got {tuple(tensor.shape)}"
+            )
+        if not statically_known_true(dim_matches):
+            torch._check(
+                dim_matches,
+                lambda: f"{name} must have shape {shape}, got {tuple(tensor.shape)}",
+            )
+    if tensor.dtype != dtype:
+        raise TypeError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
+    if not (allow_meta and tensor.device.type == "meta"):
+        if tensor.device != device:
+            raise ValueError(f"{name} must be on {device}, got {tensor.device}")
     if not tensor.is_contiguous():
         raise ValueError(f"{name} must be contiguous")
 
 
+def _relative_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    tensor = _unwrap_tracing_tensor(tensor)
+    start = int(tensor.storage_offset()) * int(tensor.element_size())
+    if tensor.numel() == 0:
+        return start, start
+    max_offset = sum(
+        (int(size) - 1) * int(stride)
+        for size, stride in zip(tensor.shape, tensor.stride())
+        if int(size) > 1
+    )
+    return start, start + (max_offset + 1) * int(tensor.element_size())
+
+
 def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
-    start = int(tensor.untyped_storage().data_ptr()) + int(
-        tensor.storage_offset()
-    ) * int(tensor.element_size())
-    return start, start + int(tensor.numel()) * int(tensor.element_size())
+    tensor = _unwrap_tracing_tensor(tensor)
+    base = int(tensor.untyped_storage().data_ptr())
+    rel_start, rel_end = _relative_byte_span(tensor)
+    return base + rel_start, base + rel_end
 
 
 def _overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
+    left = _unwrap_tracing_tensor(left)
+    right = _unwrap_tracing_tensor(right)
+    if left.numel() == 0 or right.numel() == 0:
+        return False
+    left_sym = _is_symbolic_storage(left)
+    right_sym = _is_symbolic_storage(right)
+    if left_sym or right_sym:
+        if left_sym != right_sym:
+            return False
+        if left.untyped_storage()._cdata != right.untyped_storage()._cdata:
+            return False
+        left_start, left_end = _relative_byte_span(left)
+        right_start, right_end = _relative_byte_span(right)
+        return left_start < right_end and right_start < left_end
     left_start, left_end = _byte_interval(left)
     right_start, right_end = _byte_interval(right)
     return left_start < right_end and right_start < left_end
+
+
+def _require_disjoint_buffers(
+    *,
+    mutable: tuple[tuple[str, torch.Tensor], ...],
+    read_only: tuple[tuple[str, torch.Tensor], ...],
+) -> None:
+    for index, (left_name, left) in enumerate(mutable):
+        for right_name, right in mutable[index + 1 :]:
+            if _overlaps(left, right):
+                raise ValueError(
+                    f"mutable buffers {left_name} and {right_name} must not overlap"
+                )
+        for right_name, right in read_only:
+            if _overlaps(left, right):
+                raise ValueError(
+                    f"mutable buffer {left_name} must not overlap read-only "
+                    f"tensor {right_name}"
+                )
 
 
 def _bind(
@@ -301,24 +431,28 @@ def _bind(
         "output": output,
     }
     for name, shape in capacity_shapes.items():
-        _require_tensor(name, tensors[name], shape=shape, caps=caps)
+        _require_tensor(
+            name,
+            tensors[name],
+            shape=shape,
+            dtype=caps.dtype,
+            device=caps.device,
+        )
+    for name in ("embedding_fc_weight", "hidden_fc_weight", "output"):
+        tensor = tensors[name]
+        ptr = _safe_data_ptr(tensor) if tensor.numel() else None
+        if ptr is not None and ptr % TMA_ALIGNMENT_BYTES != 0:
+            raise ValueError(
+                f"MTP {name} must start at a {TMA_ALIGNMENT_BYTES}-byte aligned "
+                f"address; got {ptr}"
+            )
 
-    mutable = (("scratch", scratch_storage), ("output", output))
-    read_only = tuple(
-        (name, tensor) for name, tensor in tensors.items() if name != "output"
+    _require_disjoint_buffers(
+        mutable=(("scratch", scratch_storage), ("output", output)),
+        read_only=tuple(
+            (name, tensor) for name, tensor in tensors.items() if name != "output"
+        ),
     )
-    for index, (left_name, left) in enumerate(mutable):
-        for right_name, right in mutable[index + 1 :]:
-            if _overlaps(left, right):
-                raise ValueError(
-                    f"mutable buffers {left_name} and {right_name} must not overlap"
-                )
-        for right_name, right in read_only:
-            if _overlaps(left, right):
-                raise ValueError(
-                    f"mutable buffer {left_name} must not overlap read-only "
-                    f"tensor {right_name}"
-                )
 
     return Binding(
         _state=plan,
@@ -343,11 +477,12 @@ def run(binding: Binding, *, eps: float = 1e-6) -> torch.Tensor:
     """Write and return the caller-owned BF16 ``[T,S,H]`` draft input."""
     if not isinstance(binding, Binding):
         raise TypeError(f"binding must be Binding, got {type(binding)!r}")
-    eps_value = float(eps)
-    if not math.isfinite(eps_value) or eps_value <= 0.0:
-        raise ValueError(f"eps must be finite and positive, got {eps_value}")
+    eps_value = _validate_eps(eps)
     if binding.plan is None:
         raise TypeError("MTP run requires a session-prepared binding")
+    state = require_prepared(binding.plan, "sequence.mtp_feedback")
+    if binding._state is not state.layout:
+        raise ValueError("binding belongs to another prepared MTP layout")
     from ._kernels import run_mtp_feedback
 
     run_mtp_feedback(

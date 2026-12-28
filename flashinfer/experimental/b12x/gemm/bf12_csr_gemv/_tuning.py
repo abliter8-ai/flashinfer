@@ -19,13 +19,14 @@ from b12x.preparation._efficiency import (
 
 from ._weight import (
     BF12_CHUNK_K,
-    BF12_LUT_SIZE,
     BF12_MAX_K,
+    BF12_MAX_N,
     BF12_MAX_STATIC_SMEM_BYTES,
     BF12_MAX_WARPS_PER_CTA,
-    BF12_OUTLIER_CODE,
     BF12_TILE_N,
     MAX_SINGLE_LAUNCH_M as _MAX_SINGLE_LAUNCH_M,
+    _normalize_exp_lut,
+    _require_exact_int,
     effective_schedule as _effective_schedule,
     schedule_smem_bytes as _schedule_smem_bytes,
     select_schedule as _default_schedule,
@@ -49,10 +50,19 @@ class BF12CSRGemvQuery:
 
     def __post_init__(self) -> None:
         object.__setattr__(
+            self, "max_rows", _require_exact_int("max_rows", self.max_rows)
+        )
+        object.__setattr__(
+            self, "in_features", _require_exact_int("in_features", self.in_features)
+        )
+        object.__setattr__(
+            self, "out_features", _require_exact_int("out_features", self.out_features)
+        )
+        object.__setattr__(
             self, "autotune_effort", AutotuneEffort(self.autotune_effort).value
         )
-        if self.exp_lut is not None and not isinstance(self.exp_lut, tuple):
-            object.__setattr__(self, "exp_lut", tuple(int(v) for v in self.exp_lut))
+        if self.exp_lut is not None:
+            object.__setattr__(self, "exp_lut", _normalize_exp_lut(self.exp_lut))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,9 +79,9 @@ class BF12CSRGemvConfig:
                 "BF12 + CSR GEMV configs require warps_per_n, n_groups, and smem_m_tiles"
             )
         return cls(
-            warps_per_n=int(payload["warps_per_n"]),
-            n_groups=int(payload["n_groups"]),
-            smem_m_tiles=int(payload["smem_m_tiles"]),
+            warps_per_n=_require_exact_int("warps_per_n", payload["warps_per_n"]),
+            n_groups=_require_exact_int("n_groups", payload["n_groups"]),
+            smem_m_tiles=_require_exact_int("smem_m_tiles", payload["smem_m_tiles"]),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -111,37 +121,31 @@ def _validate_query(
 ) -> None:
     if not isinstance(query, BF12CSRGemvQuery):
         raise TypeError("query must be BF12CSRGemvQuery")
+    max_rows = _require_exact_int("max_rows", query.max_rows)
+    in_features = _require_exact_int("in_features", query.in_features)
+    out_features = _require_exact_int("out_features", query.out_features)
     if query.output_dtype not in _VALID_OUTPUT_DTYPES:
         raise ValueError(
             f"BF12 + CSR GEMV output_dtype must be bfloat16 or float32, got {query.output_dtype!r}"
         )
-    if not 0 < query.max_rows < (1 << 31):
+    if not 0 < max_rows < (1 << 31):
         raise ValueError("max_rows must be positive and fit Int32")
-    if query.out_features <= 0 or query.out_features % BF12_TILE_N != 0:
-        raise ValueError(
-            f"out_features must be positive and divisible by {BF12_TILE_N}, "
-            f"got {query.out_features}"
-        )
     if (
-        query.in_features <= 0
-        or query.in_features % BF12_CHUNK_K != 0
-        or query.in_features > BF12_MAX_K
+        out_features <= 0
+        or out_features % BF12_TILE_N != 0
+        or out_features > BF12_MAX_N
     ):
         raise ValueError(
+            f"out_features must be positive, divisible by {BF12_TILE_N}, "
+            f"and <= {BF12_MAX_N}, got {out_features}"
+        )
+    if in_features <= 0 or in_features % BF12_CHUNK_K != 0 or in_features > BF12_MAX_K:
+        raise ValueError(
             f"in_features must be positive, divisible by {BF12_CHUNK_K}, "
-            f"and <= {BF12_MAX_K}, got {query.in_features}"
+            f"and <= {BF12_MAX_K}, got {in_features}"
         )
     if query.exp_lut is not None:
-        if len(query.exp_lut) != BF12_LUT_SIZE:
-            raise ValueError(
-                f"exp_lut must have length {BF12_LUT_SIZE}, got {len(query.exp_lut)}"
-            )
-        if any(not 0 <= int(v) <= 255 for v in query.exp_lut):
-            raise ValueError("exp_lut entries must lie in [0, 255]")
-        if int(query.exp_lut[BF12_OUTLIER_CODE]) != 0:
-            raise ValueError(
-                f"exp_lut[{BF12_OUTLIER_CODE}] must be 0, got {query.exp_lut[BF12_OUTLIER_CODE]}"
-            )
+        _normalize_exp_lut(query.exp_lut)
 
 
 def _is_legal_tuple(
@@ -167,16 +171,19 @@ def _validate_config(
 ) -> None:
     if not isinstance(config, BF12CSRGemvConfig):
         raise TypeError("config must be BF12CSRGemvConfig")
-    if config.warps_per_n <= 0 or config.n_groups <= 0 or config.smem_m_tiles <= 0:
+    warps_per_n = _require_exact_int("warps_per_n", config.warps_per_n)
+    n_groups = _require_exact_int("n_groups", config.n_groups)
+    smem_m_tiles = _require_exact_int("smem_m_tiles", config.smem_m_tiles)
+    if warps_per_n <= 0 or n_groups <= 0 or smem_m_tiles <= 0:
         raise ValueError("BF12 + CSR GEMV config parameters must be positive")
-    if config.warps_per_n * config.n_groups > BF12_MAX_WARPS_PER_CTA:
+    if warps_per_n * n_groups > BF12_MAX_WARPS_PER_CTA:
         raise ValueError(f"warps_per_n * n_groups must be <= {BF12_MAX_WARPS_PER_CTA}")
     smem_bytes = _schedule_smem_bytes(
         query.max_rows,
         query.in_features,
-        config.warps_per_n,
-        config.n_groups,
-        config.smem_m_tiles,
+        warps_per_n,
+        n_groups,
+        smem_m_tiles,
     )
     if smem_bytes > BF12_MAX_STATIC_SMEM_BYTES:
         raise ValueError(

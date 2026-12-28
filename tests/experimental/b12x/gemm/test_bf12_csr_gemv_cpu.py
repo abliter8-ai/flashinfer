@@ -667,6 +667,68 @@ def test_parallel_soa_smem_reduction_exact_conflict_free_and_race_free(
     assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
 
 
+def test_bf12_csr_zero_padded_trailing_capacity_cpu() -> None:
+    """Multi-rank TP callers zero-pad csr_col_val to the cross-rank max nnz."""
+    torch.manual_seed(17)
+    n, k = 32, 128
+    weight = torch.randn((n, k), dtype=torch.bfloat16)
+    # Inject outliers outside the top-15 exponents so nnz > 0.
+    weight[0, 3] = torch.tensor(1e-12, dtype=torch.bfloat16)
+    weight[7, 91] = torch.tensor(1e12, dtype=torch.bfloat16)
+    packed = pack_bf12_csr_weight(weight)
+    nnz = int(packed.csr_row_ptr[-1].item())
+    assert nnz > 0
+
+    # Zero-padded trailing capacity (as in TP > 1 AOT shape parity) must validate and unpack bit-exactly.
+    padded_col_val = torch.zeros((nnz + 8,), dtype=packed.csr_col_val.dtype)
+    padded_col_val[:nnz].copy_(packed.csr_col_val)
+    padded = BF12CSRWeight.from_tensors(
+        packed.packed_dense,
+        packed.csr_row_ptr,
+        padded_col_val,
+        exp_lut=packed.exp_lut,
+    )
+    unpacked = unpack_bf12_csr_weight(padded)
+    assert torch.equal(unpacked.view(torch.uint16), weight.view(torch.uint16))
+
+    # Zero-nnz rank padded to positive cross-rank capacity must also validate and unpack bit-exactly.
+    dense_only = torch.ones((n, k), dtype=torch.bfloat16)
+    packed_zero = pack_bf12_csr_weight(dense_only)
+    assert int(packed_zero.csr_row_ptr[-1].item()) == 0
+    zero_padded = BF12CSRWeight.from_tensors(
+        packed_zero.packed_dense,
+        packed_zero.csr_row_ptr,
+        torch.zeros((4,), dtype=torch.uint32),
+        exp_lut=packed_zero.exp_lut,
+    )
+    assert torch.equal(
+        unpack_bf12_csr_weight(zero_padded).view(torch.uint16),
+        dense_only.view(torch.uint16),
+    )
+
+    # Non-zero trailing entries past csr_row_ptr[-1] must still be rejected.
+    corrupt_pad = padded_col_val.clone()
+    corrupt_pad[nnz] = 0x3F800001
+    with pytest.raises(ValueError, match="zero-padded"):
+        BF12CSRWeight.from_tensors(
+            packed.packed_dense,
+            packed.csr_row_ptr,
+            corrupt_pad,
+            exp_lut=packed.exp_lut,
+        )
+
+    # Terminal row pointer exceeding csr_col_val length must still be rejected.
+    row_ptr_overflow = packed.csr_row_ptr.clone()
+    row_ptr_overflow[-1] = nnz + 1
+    with pytest.raises(ValueError, match="csr_col_val length"):
+        BF12CSRWeight.from_tensors(
+            packed.packed_dense,
+            row_ptr_overflow,
+            packed.csr_col_val,
+            exp_lut=packed.exp_lut,
+        )
+
+
 @pytest.mark.parametrize("warps_per_n", [1, 2, 3, 6, 8, 12, 24, 32])
 @pytest.mark.parametrize("row_nnz", [0, 1, 5, 24, 25, 140])
 def test_distributed_csr_striding_partitions_row_exactly_once(

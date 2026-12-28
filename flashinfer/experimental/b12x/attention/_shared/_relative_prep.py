@@ -5,6 +5,7 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 import torch
+from cutlass.cute.core import make_swizzle
 from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.device_constants import allocate_constant
@@ -32,7 +33,9 @@ def fake_operand(dtype, rank: int, align: int):
 
 def kernel_operand(tensor: torch.Tensor, dtype, align: int):
     """Convert a runtime tensor into a dynamic-layout CuTe operand."""
-    storage = tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor
+    storage = (
+        tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor
+    )
     converted = from_dlpack(storage, assumed_align=align)
     converted.element_type = dtype
     return converted.mark_layout_dynamic(leading_dim=tensor.ndim - 1)
@@ -91,6 +94,28 @@ def compile_key(contract, query, config) -> tuple:
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 
 
+def fixed_kv_tma_plane_layout(stage_tile_rows: int, kv_tma_plane_head_dim: int):
+    """Pinned 128-byte swizzled plane layout matching consumer addressing."""
+    return cute.make_composed_layout(
+        make_swizzle(3, 4, 3),
+        0,
+        cute.make_layout(
+            (stage_tile_rows, kv_tma_plane_head_dim),
+            stride=(kv_tma_plane_head_dim, 1),
+        ),
+    )
+
+
+def fixed_kv_tma_plane_stage_layout(
+    stage_tile_rows: int, kv_tma_plane_head_dim: int, num_stages: int
+):
+    return cute.tile_to_shape(
+        fixed_kv_tma_plane_layout(stage_tile_rows, kv_tma_plane_head_dim),
+        (stage_tile_rows, kv_tma_plane_head_dim, num_stages),
+        (0, 1, 2),
+    )
+
+
 def relative_scratch_specs(
     prefix: str,
     *,
@@ -100,6 +125,8 @@ def relative_scratch_specs(
     max_splits: int,
     head_dim: int,
     device: torch.device,
+    o_alignment: int = 1,
+    lse_alignment: int = 1,
 ) -> tuple[ScratchBufferSpec, ...]:
     """FP32 split-KV partial buffer specifications sized for planned row capacity."""
     if not split_kv:
@@ -110,12 +137,14 @@ def relative_scratch_specs(
             shape=(max_total_q, num_q_heads, max_splits, head_dim),
             dtype=torch.float32,
             device=device,
+            alignment=o_alignment,
         ),
         ScratchBufferSpec(
             name=f"{prefix}.lse_part",
             shape=(max_total_q, num_q_heads, max_splits),
             dtype=torch.float32,
             device=device,
+            alignment=lse_alignment,
         ),
     )
 
@@ -138,6 +167,8 @@ __all__ = [
     "LAUNCH_ONLY_FIELDS",
     "compile_key",
     "fake_operand",
+    "fixed_kv_tma_plane_layout",
+    "fixed_kv_tma_plane_stage_layout",
     "kernel_operand",
     "make_dummy_part",
     "relative_scratch_specs",

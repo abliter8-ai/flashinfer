@@ -12,12 +12,68 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
-from b12x.preparation._efficiency import capture_autotune_effort
+from b12x.preparation._efficiency import AutotuneEffort, capture_autotune_effort
 
 from .._shared._relative_constants import SMEM_LIMIT
 
 MAX_SPLITS = 32
 _CUDA_MAX_GRID_YZ = 65535
+_INT32_MAX = (1 << 31) - 1
+_STAGE_ROWS = 64
+_MAX_STAGED_CAPACITY = (_INT32_MAX // _STAGE_ROWS) * _STAGE_ROWS
+
+
+def _require_int(name: str, value: object) -> int:
+    if type(value) is not int:
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    return value
+
+
+def _require_bool(name: str, value: object) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _max_ragged_slots(max_total_q: int, max_batch: int, q_tile_tokens: int) -> int:
+    return (max_total_q - 1) // q_tile_tokens + max_batch
+
+
+def _min_legal_grid_pair(query: RelativePrefillQuery) -> tuple[int, bool]:
+    """Return the (q_tile_tokens, grouped) pair that minimizes flattened launch grid."""
+    if query.group_size <= 12:
+        grouped_q_tile = (
+            64 if query.group_size <= 3 else (32 if query.group_size <= 6 else 16)
+        )
+        grouped_grid = (
+            _max_ragged_slots(query.max_total_q, query.max_batch, grouped_q_tile)
+            * query.num_kv_heads
+        )
+        if query.num_q_heads <= _CUDA_MAX_GRID_YZ:
+            ungrouped_grid = (
+                _max_ragged_slots(query.max_total_q, query.max_batch, 64)
+                * query.num_q_heads
+            )
+            if ungrouped_grid < grouped_grid:
+                return (64, False)
+        return (grouped_q_tile, True)
+    return (64, False)
+
+
+def _grid_fits_int32(
+    query: RelativePrefillQuery,
+    *,
+    q_tile_tokens: int,
+    grouped: bool,
+    max_splits: int = 1,
+) -> bool:
+    head_grid = query.num_kv_heads if grouped else query.num_q_heads
+    if head_grid > _CUDA_MAX_GRID_YZ:
+        return False
+    if query.max_batch * max_splits > _CUDA_MAX_GRID_YZ:
+        return False
+    max_slots = _max_ragged_slots(query.max_total_q, query.max_batch, q_tile_tokens)
+    return max_slots * head_grid * max_splits <= _INT32_MAX
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -68,8 +124,17 @@ class RelativePrefillConfig:
 
 
 def validate_query(query: RelativePrefillQuery) -> None:
-    if not isinstance(query, RelativePrefillQuery):
+    if type(query) is not RelativePrefillQuery:
         raise TypeError("relative_prefill query must be RelativePrefillQuery")
+    _require_int("num_q_heads", query.num_q_heads)
+    _require_int("num_kv_heads", query.num_kv_heads)
+    _require_int("head_dim", query.head_dim)
+    _require_int("page_size", query.page_size)
+    _require_int("rel_extent", query.rel_extent)
+    _require_int("max_batch", query.max_batch)
+    _require_int("max_total_q", query.max_total_q)
+    _require_int("sm_count", query.sm_count)
+    _require_int("window_left", query.window_left)
     if query.head_dim != 128:
         raise ValueError(f"head_dim must be 128, got {query.head_dim}")
     if (
@@ -78,14 +143,29 @@ def validate_query(query: RelativePrefillQuery) -> None:
         or query.num_q_heads % query.num_kv_heads
     ):
         raise ValueError("num_q_heads must be a positive multiple of num_kv_heads")
-    if query.page_size <= 0 or query.page_size % 64 != 0:
-        raise ValueError("page_size must be a positive multiple of 64")
-    if query.rel_extent <= 0:
-        raise ValueError("rel_extent must be positive")
+    if (
+        query.page_size <= 0
+        or query.page_size % 64 != 0
+        or query.page_size > _INT32_MAX
+    ):
+        raise ValueError("page_size must be a positive multiple of 64 within int32")
+    if query.rel_extent <= 0 or query.rel_extent > _INT32_MAX:
+        raise ValueError("rel_extent must be a positive int32")
     if query.window_left < -1:
         raise ValueError("window_left must be -1 (full) or non-negative")
     if query.max_batch <= 0 or query.max_total_q <= 0 or query.sm_count <= 0:
         raise ValueError("max_batch, max_total_q and sm_count must be positive")
+    if query.max_total_q > _INT32_MAX:
+        raise ValueError(
+            f"max_total_q {query.max_total_q} exceeds signed int32 limit {_INT32_MAX}"
+        )
+    if (
+        query.window_left >= 0
+        and query.window_left + 1 + query.max_total_q > _MAX_STAGED_CAPACITY
+    ):
+        raise ValueError(
+            "window_left + 1 + max_total_q exceeds aligned signed int32 staged capacity"
+        )
     if query.max_batch > _CUDA_MAX_GRID_YZ:
         raise ValueError(
             f"max_batch {query.max_batch} exceeds CUDA grid.z limit {_CUDA_MAX_GRID_YZ}"
@@ -99,9 +179,20 @@ def validate_query(query: RelativePrefillQuery) -> None:
             f"num_q_heads {query.num_q_heads} exceeds CUDA grid.y limit {_CUDA_MAX_GRID_YZ} "
             f"and group_size {query.group_size} cannot use grouped mode (max 12 compute warps)"
         )
-    if query.autotune_effort not in ("off", "default", "audit"):
+    min_q_tile, min_grouped = _min_legal_grid_pair(query)
+    min_head = query.num_kv_heads if min_grouped else query.num_q_heads
+    min_slots = _max_ragged_slots(query.max_total_q, query.max_batch, min_q_tile)
+    if min_slots * min_head > _INT32_MAX:
         raise ValueError(
-            f"autotune_effort must be 'off', 'default', or 'audit', got {query.autotune_effort!r}"
+            f"minimum legal flattened launch grid ({min_slots * min_head}) "
+            f"exceeds signed int32 limit {_INT32_MAX}"
+        )
+    effort = query.autotune_effort
+    if (
+        type(effort) is not str and type(effort) is not AutotuneEffort
+    ) or effort not in ("off", "default", "audit"):
+        raise ValueError(
+            f"autotune_effort must be 'off', 'default', or 'audit', got {effort!r}"
         )
 
 
@@ -134,7 +225,9 @@ def _default_split_count(
         splits = 2
     else:
         splits = 1
-    return min(splits, _split_kv_max_splits(query))
+    max_slots = _max_ragged_slots(query.max_total_q, query.max_batch, q_tile_tokens)
+    grid_split_cap = max(1, _INT32_MAX // max(1, max_slots * head_ctas))
+    return min(splits, _split_kv_max_splits(query), grid_split_cap)
 
 
 def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
@@ -163,6 +256,9 @@ def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
             q_tile_tokens = 16
             grouped = False
             q_in_smem = False
+        if not _grid_fits_int32(query, q_tile_tokens=q_tile_tokens, grouped=grouped):
+            q_tile_tokens, grouped = _min_legal_grid_pair(query)
+            q_in_smem = grouped and q_tile_tokens == 64 and group_size <= 3
         return RelativePrefillConfig(
             q_tile_tokens=q_tile_tokens,
             grouped=grouped,
@@ -190,6 +286,8 @@ def _base_default_config(query: RelativePrefillQuery) -> RelativePrefillConfig:
         q_tile_tokens = 64 if query.max_total_q >= 64 else 16
         grouped = False
         bn_sub = 64
+    if not _grid_fits_int32(query, q_tile_tokens=q_tile_tokens, grouped=grouped):
+        q_tile_tokens, grouped = _min_legal_grid_pair(query)
     splits = _default_split_count(query, q_tile_tokens=q_tile_tokens, grouped=grouped)
     split_kv = splits > 1
     return RelativePrefillConfig(
@@ -229,6 +327,7 @@ def _default_config(
         getattr(device, "compute_capability", None) != (12, 1)
         or query.sm_count <= 0
         or query.num_q_heads > _CUDA_MAX_GRID_YZ
+        or not _grid_fits_int32(query, q_tile_tokens=64, grouped=False)
     ):
         return base
     # On SM121 (GB10, 48 SMs, 99 KiB opt-in SMEM, 273 GB/s LPDDR5X), ungrouped
@@ -287,16 +386,27 @@ def _default_config(
 def _validate_config(
     query: RelativePrefillQuery, config: RelativePrefillConfig
 ) -> None:
-    if config.q_tile_tokens < 16 or config.q_tile_tokens % 16 != 0:
-        raise ValueError("q_tile_tokens must be a positive multiple of 16")
+    if type(config) is not RelativePrefillConfig:
+        raise TypeError("relative_prefill config must be RelativePrefillConfig")
+    _require_int("q_tile_tokens", config.q_tile_tokens)
+    _require_bool("grouped", config.grouped)
+    _require_int("stage_rows", config.stage_rows)
+    _require_int("bn_sub", config.bn_sub)
+    _require_int("num_stages", config.num_stages)
+    _require_bool("split_kv", config.split_kv)
+    _require_int("max_splits", config.max_splits)
+    _require_int("min_stages_per_split", config.min_stages_per_split)
+    _require_bool("q_in_smem", config.q_in_smem)
+    if config.q_tile_tokens not in (16, 32, 64):
+        raise ValueError("q_tile_tokens must be one of (16, 32, 64)")
     if config.stage_rows != 64 or query.page_size % config.stage_rows != 0:
         raise ValueError("stage_rows must be 64 and divide page_size")
     if config.bn_sub != 64:
         raise ValueError("bn_sub must be 64")
     if config.num_stages < 1:
         raise ValueError("num_stages must be >= 1")
-    if config.min_stages_per_split < 1:
-        raise ValueError("min_stages_per_split must be >= 1")
+    if config.min_stages_per_split < 1 or config.min_stages_per_split > _INT32_MAX:
+        raise ValueError("min_stages_per_split must be a positive int32")
     if config.split_kv and query.window_left >= 0:
         raise ValueError("staged-window relative_prefill does not support split_kv")
     if not 1 <= config.max_splits <= MAX_SPLITS:
@@ -318,6 +428,14 @@ def _validate_config(
         raise ValueError(
             f"max_batch * max_splits ({query.max_batch * config.max_splits}) "
             f"exceeds CUDA grid.z limit {_CUDA_MAX_GRID_YZ}"
+        )
+    max_slots = _max_ragged_slots(
+        query.max_total_q, query.max_batch, config.q_tile_tokens
+    )
+    if max_slots * head_grid * config.max_splits > _INT32_MAX:
+        raise ValueError(
+            f"flattened launch grid ({max_slots * head_grid * config.max_splits}) "
+            f"exceeds signed int32 limit {_INT32_MAX}"
         )
     warps_per_head = config.q_tile_tokens // 16
     ncw = (query.group_size * warps_per_head) if config.grouped else warps_per_head
@@ -454,7 +572,15 @@ def _tuning_parameters(
                 return False
             if not 2 <= int(p["max_splits"]) <= split_cap:
                 return False
+            eff_splits = int(p["max_splits"])
         elif int(p["max_splits"]) != 1:
+            return False
+        else:
+            eff_splits = 1
+        max_slots = _max_ragged_slots(
+            query.max_total_q, query.max_batch, int(p["q_tile_tokens"])
+        )
+        if max_slots * head_grid * eff_splits > _INT32_MAX:
             return False
         warps_per_head = int(p["q_tile_tokens"]) // 16
         ncw = (query.group_size * warps_per_head) if p["grouped"] else warps_per_head

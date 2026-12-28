@@ -61,6 +61,7 @@ def test_native_nvfp4_tiles_graph_replay(
         tile_k=tile_k,
         load_path="tma",
         swap_ab=swap_ab,
+        evict_first=False if swap_ab else dense.evict_first,
         target_occupancy=occupancy,
     )
     config = BlockscaledConfig(mode="quantized", dense_config=asdict(dense))

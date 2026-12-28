@@ -116,7 +116,7 @@ def test_prefill_route_reduction_does_not_change_other_codec_epilogues(weight_la
 def test_w4a16_prefill_reduction_freezes_caller_scratch_contract(monkeypatch):
     from b12x.moe.fused_moe._tuning import MoeDecodeConfig
 
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 188)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 188)
     weight_plan = _weight_plan(
         "w4a16",
         source_format="fp4_e8m0_k32",
@@ -529,7 +529,7 @@ def test_w4a8_mx_tp6_prefill_scratch_uses_repacked_n128_extent(
 ) -> None:
     """GLM TP6 plans logical N=352 but launches its repacked N=384 extent."""
 
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 188)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 188)
     monkeypatch.setattr(tp_moe_impl, "_current_compute_capability", lambda: (12, 0))
     weight_plan = _weight_plan(
         "w4a8_mx",
@@ -636,7 +636,7 @@ def test_nvfp4_mid_atom_gate_boundary_caps_dynamic_tile_m(
 def test_w4a16_scratch_plan_uses_route_pack_capacity_buckets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 120)
 
     weight_plan = _weight_plan(
         "w4a16",
@@ -683,7 +683,7 @@ def test_trellis_scratch_plan_preserves_exact_fixed_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Trellis must not pay the generic W4A16 compile-bucket memory cost."""
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 188)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 188)
     weight_plan = plan_b12x_fp4_moe_weights(
         quant_modes="w4a16",
         source_format="exl3",
@@ -733,7 +733,7 @@ def test_trellis_scratch_plan_preserves_exact_fixed_capacity(
 def test_trellis_scratch_plan_resolves_default_route_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 188)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 188)
     monkeypatch.setattr(
         tp_moe_impl,
         "_plan_full_rotation_w4a16_launches",
@@ -873,7 +873,7 @@ def test_trellis_scratch_plan_prewarms_without_forcing_runtime_dispatch(
         for ids_dtype in (torch.int32, torch.int64)
         for mapped in (False, True)
     )
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 188)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 188)
     monkeypatch.setattr(
         tp_moe_impl,
         "_plan_full_rotation_w4a16_launches",
@@ -957,7 +957,7 @@ def test_w4a16_decode_scratch_covers_direct_topk_geometry(
         select_route_block_size_m,
     )
 
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 120)
     topk = 8
     hidden_size = 7168
     intermediate_size = 256
@@ -1008,7 +1008,7 @@ def test_w4a16_decode_scratch_covers_direct_topk_geometry(
 def test_w4a16_topk6_bucket_binds_with_planned_scratch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 120)
     weight_plan = _weight_plan(
         "w4a16",
         w4a16_layout=PreparedWeightLayout.MMA_PACKED,
@@ -1060,7 +1060,7 @@ def test_w4a16_materialize_can_prewarm_activation_amax_variant(
         }
         workspace.planned_collect_activation_amax = bool(collect_activation_amax)
 
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 120)
     monkeypatch.setattr(
         tp_moe_impl,
         "_prewarm_w4a16_planned_launches",
@@ -1391,7 +1391,7 @@ def test_tp_moe_scratch_plan_bind_does_not_materialize_workspace_pool(
         "_materialize_workspace_from_core_arena",
         _fail_materialize,
     )
-    monkeypatch.setattr(tp_moe_impl, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(tp_moe_impl, "get_active_sm_count", lambda _device, **_kw: 120)
     weight_plan = _weight_plan(
         "w4a16",
         w4a16_layout=PreparedWeightLayout.MMA_PACKED,

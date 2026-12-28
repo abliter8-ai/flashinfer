@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import math
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -270,6 +271,95 @@ def _launch(
                 _WARMED[key] = compiled
 
 
+_MAX_GRID_X = (1 << 31) - 1
+
+
+def _require_pos_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return value
+
+
+def _validate_eps(eps: float) -> float:
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+        raise TypeError(
+            f"eps must be a finite positive float, got {type(eps).__name__}"
+        )
+    eps_value = float(eps)
+    if not math.isfinite(eps_value) or eps_value <= 0.0:
+        raise ValueError(f"eps must be finite and positive, got {eps_value}")
+    return eps_value
+
+
+def _overlaps_real(left: torch.Tensor, right: torch.Tensor) -> bool:
+    if left.numel() == 0 or right.numel() == 0:
+        return False
+    left_start = int(left.data_ptr())
+    left_end = left_start + int(left.numel()) * int(left.element_size())
+    right_start = int(right.data_ptr())
+    right_end = right_start + int(right.numel()) * int(right.element_size())
+    return left_start < right_end and right_start < left_end
+
+
+def _validate_norm_tensors(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    source_shape: tuple[int, ...],
+    weight_shape: tuple[int, ...],
+    eps: float,
+) -> tuple[int, float]:
+    eps_value = _validate_eps(eps)
+    for name, tensor in (("source", source), ("weight", weight), ("output", output)):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"{name} must be a torch.Tensor, got {type(tensor).__name__}"
+            )
+        if tensor.layout != torch.strided:
+            raise ValueError(f"{name} must have strided layout, got {tensor.layout}")
+        if tensor.dtype != torch.bfloat16:
+            raise TypeError(
+                f"{name} must have dtype torch.bfloat16, got {tensor.dtype}"
+            )
+        if not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA tensor, got {tensor.device}")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    if weight.device != source.device:
+        raise ValueError(f"weight must be on {source.device}, got {weight.device}")
+    if output.device != source.device:
+        raise ValueError(f"output must be on {source.device}, got {output.device}")
+    if tuple(source.shape) != source_shape:
+        raise ValueError(
+            f"source must have shape {source_shape}, got {tuple(source.shape)}"
+        )
+    if tuple(weight.shape) != weight_shape:
+        raise ValueError(
+            f"weight must have shape {weight_shape}, got {tuple(weight.shape)}"
+        )
+    if tuple(output.shape) != source_shape:
+        raise ValueError(
+            f"output must have shape {source_shape}, got {tuple(output.shape)}"
+        )
+    tokens = int(source_shape[0])
+    if tokens > _MAX_GRID_X:
+        raise ValueError(
+            f"tokens must be <= {_MAX_GRID_X} for CUDA grid.x, got {tokens}"
+        )
+    if _overlaps_real(output, weight):
+        raise ValueError("output must not overlap weight")
+    if (
+        output.numel()
+        and int(output.data_ptr()) != int(source.data_ptr())
+        and _overlaps_real(output, source)
+    ):
+        raise ValueError("output must not partially overlap source")
+    return tokens, eps_value
+
+
 def token_norm(
     source: torch.Tensor,
     weight: torch.Tensor,
@@ -278,17 +368,33 @@ def token_norm(
     eps: float,
     hidden_size: int,
 ) -> None:
-    tokens = int(source.shape[0])
-    _launch(
-        "token",
-        _TokenNorm(hidden_size),
+    hidden = _require_pos_int("hidden_size", hidden_size)
+    if not isinstance(source, torch.Tensor):
+        raise TypeError(f"source must be a torch.Tensor, got {type(source).__name__}")
+    if source.ndim != 2:
+        raise ValueError(
+            f"source must have shape [tokens, {hidden}], got {tuple(source.shape)}"
+        )
+    tokens, eps_value = _validate_norm_tensors(
         source,
         weight,
         output,
-        eps,
+        source_shape=(int(source.shape[0]), hidden),
+        weight_shape=(hidden,),
+        eps=eps,
+    )
+    if tokens == 0:
+        return
+    _launch(
+        "token",
+        _TokenNorm(hidden),
+        source,
+        weight,
+        output,
+        eps_value,
         tokens=tokens,
         streams=1,
-        hidden_size=hidden_size,
+        hidden_size=hidden,
     )
 
 
@@ -301,17 +407,35 @@ def state_norm(
     streams: int,
     hidden_size: int,
 ) -> None:
-    tokens = int(source.shape[0])
-    _launch(
-        "state",
-        _StateNorm(streams, hidden_size),
+    stream_count = _require_pos_int("streams", streams)
+    hidden = _require_pos_int("hidden_size", hidden_size)
+    if not isinstance(source, torch.Tensor):
+        raise TypeError(f"source must be a torch.Tensor, got {type(source).__name__}")
+    if source.ndim != 3:
+        raise ValueError(
+            f"source must have shape [tokens, {stream_count}, {hidden}], got "
+            f"{tuple(source.shape)}"
+        )
+    tokens, eps_value = _validate_norm_tensors(
         source,
         weight,
         output,
-        eps,
+        source_shape=(int(source.shape[0]), stream_count, hidden),
+        weight_shape=(stream_count * hidden,),
+        eps=eps,
+    )
+    if tokens == 0:
+        return
+    _launch(
+        "state",
+        _StateNorm(stream_count, hidden),
+        source,
+        weight,
+        output,
+        eps_value,
         tokens=tokens,
-        streams=streams,
-        hidden_size=hidden_size,
+        streams=stream_count,
+        hidden_size=hidden,
     )
 
 

@@ -406,6 +406,7 @@ def test_materialize_and_run_tensors_honor_selected_config_on_cpu(monkeypatch):
         compile_calls.append((dict(query_payload), dict(config_payload), ordinal))
         return ("prog0",)
 
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
     monkeypatch.setattr(prep, "compile_pipeline", fake_compile)
     monkeypatch.setattr(prep, "load_programs", lambda programs: None)
     monkeypatch.setattr(
@@ -456,7 +457,6 @@ def test_materialize_and_run_tensors_honor_selected_config_on_cpu(monkeypatch):
 
             return _invoke
 
-    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
     prefill_cfg = ShortConvConfig(
         backend="triton", block_c=64, token_block=16, num_warps=2
     )

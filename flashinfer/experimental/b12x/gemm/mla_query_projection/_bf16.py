@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -12,7 +11,7 @@ import triton.language as tl
 from b12x.preparation import Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 
-from .._shared.mxfp8_bmm import _overlaps, _torch_stream
+from .._shared.mxfp8_bmm import _has_internal_overlap, _overlaps, _torch_stream
 
 _NOPE_DIM = 192
 _LATENT_DIM = 512
@@ -169,6 +168,29 @@ def _validate(
     ):
         if int(tensor.stride(-1)) != 1:
             raise ValueError(f"{name} innermost dimension must be contiguous")
+        if tensor.data_ptr() % 16:
+            raise ValueError(f"{name} base pointer must be 16-byte aligned")
+        if (int(tensor.shape[0]) > 1 and int(tensor.stride(0)) % 16) or (
+            int(tensor.shape[1]) > 1 and int(tensor.stride(1)) % 16
+        ):
+            raise ValueError(
+                f"{name} outer strides {tensor.stride(0)}/{tensor.stride(1)} "
+                "must be multiples of 16 elements for the prepared BF16 kernel"
+            )
+        max_offset = (
+            (int(tensor.shape[0]) - 1) * int(tensor.stride(0))
+            + (int(tensor.shape[1]) - 1) * int(tensor.stride(1))
+            + (int(tensor.shape[2]) - 1)
+        )
+        if max_offset >= 2**31:
+            raise ValueError(
+                f"{name} element offset span {max_offset} exceeds int32 indexing "
+                "for the prepared BF16 kernel"
+            )
+    if _has_internal_overlap(out):
+        raise ValueError("out must not have internal storage overlap")
+    if output_fp8 and q_scale is not None and q_scale.data_ptr() % 4:
+        raise ValueError("q_scale base pointer must be 4-byte aligned")
     sources = [
         ("q_nope", q_nope),
         ("weight", weight),
@@ -193,28 +215,40 @@ def _run_prepared(
     launcher: object,
     block_m: int,
     output_fp8: bool,
+    expected_heads: Optional[int] = None,
+    expected_m: Optional[int] = None,
     stream: Optional[object] = None,
 ) -> torch.Tensor:
     heads, m, actual_output_fp8 = _validate(q_nope, weight, q_pe, q_scale, out)
-    if actual_output_fp8 != output_fp8 or block_m != (16 if m <= 16 else 32):
+    if (
+        actual_output_fp8 != output_fp8
+        or block_m != (16 if m <= 16 else 32)
+        or (expected_heads is not None and heads != expected_heads)
+        or (expected_m is not None and m != expected_m)
+    ):
         raise ValueError("MLA query plan differs from its prepared specialization")
     target = _torch_stream(stream, q_nope.device) if stream is not None else None
-    context = torch.cuda.stream(target) if target is not None else nullcontext()
+    context = (
+        torch.cuda.stream(target)
+        if target is not None
+        else torch.cuda.device(q_nope.device)
+    )
     with context:
+        # Unused singleton M strides need not fit Triton's aligned int32 arguments.
         launcher[(_LATENT_DIM // _BLOCK_N, heads, 1)](
             q_nope,
             weight,
             q_pe,
-            q_scale if q_scale is not None else out,
+            q_scale if output_fp8 and q_scale is not None else out,
             out,
             m,
             q_nope.stride(0),
-            q_nope.stride(1),
+            q_nope.stride(1) if m > 1 else 0,
             weight.stride(0),
             weight.stride(1),
-            q_pe.stride(0),
+            q_pe.stride(0) if m > 1 else 0,
             q_pe.stride(1),
-            out.stride(0),
+            out.stride(0) if m > 1 else 0,
             out.stride(1),
             output_fp8,
             _NOPE_DIM,
@@ -227,7 +261,7 @@ def _run_prepared(
         if target is not None:
             for tensor in (q_nope, weight, q_pe, out):
                 tensor.record_stream(target)
-            if q_scale is not None:
+            if output_fp8 and q_scale is not None:
                 q_scale.record_stream(target)
     return out
 
@@ -281,7 +315,7 @@ def run(
             q_nope, weight, q_pe, q_scale, out, plan.handle
         )
         tensors = [q_nope, weight, q_pe, out]
-        if q_scale is not None:
+        if out.dtype == torch.float8_e4m3fn and q_scale is not None:
             tensors.append(q_scale)
         for tensor in tensors:
             tensor.record_stream(target)
