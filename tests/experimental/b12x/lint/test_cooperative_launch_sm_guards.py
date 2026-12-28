@@ -57,6 +57,10 @@ _COOPERATIVE_SITE_LAUNCHERS: dict[tuple[str, str], tuple[tuple[str, str], ...]] 
         "moe/_shared/kernels/w4a16/mixed_trellis.py",
         "W4A16MixedTrellis3Kernel.__call__",
     ): (("moe/_shared/kernels/w4a16/mixed_trellis.py", "run_bound_mixed_trellis3"),),
+    (
+        "moe/_shared/kernels/w4a16/mixed_trellis.py",
+        "W4A16MixedTrellis4Kernel.__call__",
+    ): (("moe/_shared/kernels/w4a16/mixed_trellis.py", "run_bound_mixed_trellis4"),),
     ("moe/fused_moe/_impl.py", "_launch_compact_micro_flat"): (
         ("moe/_shared/kernels/micro/kernel.py", "MoEMicroKernelBackend.launch"),
     ),

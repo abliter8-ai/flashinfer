@@ -636,10 +636,10 @@ def test_capture_kernel_sm_scope_bounds_attribution_at_stream_joins(
     assert box["kernel_launches"] == []
 
 
-def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
+def test_w4a16_mixed_trellis_guards_cooperative_sms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """W4A16MixedTrellisKernel and W4A16MixedTrellis3Kernel enforce SM guards with a single SM probe."""
+    """All mixed-Trellis launchers enforce SM guards with a single SM probe."""
     from b12x.moe._shared.kernels.w4a16 import mixed_trellis as mt
 
     active_state = {"sms": 40, "probes": 0}
@@ -706,7 +706,7 @@ def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
         blocks_per_sm=2,
         sms=188,
         reserve_sms=4,
-        trellis_lut=torch.zeros(16, dtype=torch.uint8),
+        trellis_lut_ptr=0,
         tier0_num_experts=4,
         tier1_num_experts=4,
         topk_sum=SimpleNamespace(
@@ -732,6 +732,7 @@ def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
         fc2_counts=(4, 4),
         gate_counts=(4, 4),
         up_counts=(4, 4),
+        trellis_lut_ptr=0,
     )
 
     launch3 = SimpleNamespace(
@@ -745,7 +746,7 @@ def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
         blocks_per_sm=2,
         sms=188,
         reserve_sms=4,
-        trellis_lut=torch.zeros(16, dtype=torch.uint8),
+        trellis_lut_ptr=0,
         tier0_num_experts=3,
         tier1_num_experts=3,
         tier2_num_experts=2,
@@ -776,6 +777,48 @@ def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
         fc2_counts=(3, 3, 2),
         gate_counts=(3, 3, 2),
         up_counts=(3, 3, 2),
+        trellis_lut_ptr=0,
+    )
+
+    launch4 = SimpleNamespace(
+        compiled=lambda *args, **kwargs: launched.append(("t4", int(args[-2]))),
+        rotation_input_dtype="bf16",
+        route_ids_dtype=torch.int32,
+        size_m=4,
+        moe_block_size=8,
+        top_k=2,
+        max_m_blocks=16,
+        blocks_per_sm=2,
+        sms=188,
+        reserve_sms=4,
+        tier0_num_experts=2,
+        tier1_num_experts=2,
+        tier2_num_experts=2,
+        tier3_num_experts=2,
+        topk_sum=SimpleNamespace(
+            compiled=lambda *a, **kw: None,
+            num_experts=8,
+            route_num_experts=8,
+        ),
+        hidden_size=128,
+        output_dtype="bf16",
+    )
+    binding4 = SimpleNamespace(
+        launch=launch4,
+        device=torch.device("cuda", 0),
+        route_num_experts=8,
+        global_to_combined=None,
+        global_to_combined_ptr=0,
+        down_svh_ptr=0,
+        tier_pointers=((0, 0, 0, 0, 0, 0),) * 4,
+        descriptor_map_ptr=0,
+        intermediate_rotations_ptr=0,
+        gate_suh_ptr=0,
+        up_suh_ptr=0,
+        fc2_counts=(2, 2, 2, 2),
+        gate_counts=(2, 2, 2, 2),
+        up_counts=(2, 2, 2, 2),
+        trellis_lut_ptr=0,
     )
 
     dev = torch.device("cuda", 0)
@@ -786,6 +829,7 @@ def test_w4a16_mixed_trellis_and_mixed_trellis3_guard_cooperative_sms(
     for tag, owner, runner, binding in (
         ("t2", "W4A16MixedTrellisKernel", mt.run_bound_mixed_trellis, binding2),
         ("t3", "W4A16MixedTrellis3Kernel", mt.run_bound_mixed_trellis3, binding3),
+        ("t4", "W4A16MixedTrellis4Kernel", mt.run_bound_mixed_trellis4, binding4),
     ):
         recorded_calls.clear()
         launched.clear()
