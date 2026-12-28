@@ -13291,14 +13291,20 @@ def _resolve_trellis_route_block_size(
     props = torch.cuda.get_device_properties(caps.device)
     budget = int(props.shared_memory_per_block_optin) - 512
     is_mixed = _uses_projection_mixed_trellis(caps.weight_plan)
-    max_mixed_bsm = (
-        mixed_trellis_max_route_block_size(
+    if is_mixed:
+        from b12x.moe.fused_moe.trellis import resolve_mixed_trellis_tiers
+
+        resolved_tier_bits = resolve_mixed_trellis_tiers(
+            caps.weight_plan.trellis_codebook or "mcg",
             caps.weight_plan.trellis_tier_bits,
+        )
+        max_mixed_bsm = mixed_trellis_max_route_block_size(
+            resolved_tier_bits,
             default=_PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE,
         )
-        if is_mixed
-        else _PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE
-    )
+    else:
+        resolved_tier_bits = None
+        max_mixed_bsm = _PROJECTION_MIXED_TRELLIS_MAX_ROUTE_BLOCK_SIZE
     candidates = route_block_sizes_for_capacity(
         max_tokens=max(token_counts),
         topk=caps.num_topk,
@@ -13307,7 +13313,7 @@ def _resolve_trellis_route_block_size(
     if is_mixed:
         candidates = tuple(b for b in candidates if b <= max_mixed_bsm)
     planner_bits = (
-        mixed_trellis_max_planner_bits(caps.weight_plan.trellis_tier_bits)
+        mixed_trellis_max_planner_bits(resolved_tier_bits)
         if is_mixed
         else trellis_planner_weight_bits(caps.weight_plan.trellis_bits or 3)
     )
