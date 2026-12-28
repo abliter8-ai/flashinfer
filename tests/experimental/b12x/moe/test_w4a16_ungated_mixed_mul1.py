@@ -666,7 +666,6 @@ def test_gpu_mixed_mul1_hardware_autotuning(tmp_path) -> None:
     assert cos > 0.9999, f"Autotuned mixed MUL1 cosine similarity {cos} below threshold"
 
 
-
 def test_cpu_mixed_trellis4_cache_key_includes_tier2_and_tier3() -> None:
     from b12x.moe._shared.kernels.w4a16.kernel.fused import W4A16FusedMoeKernel
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import W4A16MixedTrellis4Kernel
@@ -776,7 +775,9 @@ def test_cpu_untiered_mcg_per_expert_projection_default_tile_and_guards() -> Non
         w13_layout="packed",
         trellis_bits=3,
     )
-    with pytest.raises(ValueError, match="ungated intermediate_rotation requires full_rotation"):
+    with pytest.raises(
+        ValueError, match="ungated intermediate_rotation requires full_rotation"
+    ):
         W4A16FusedMoeKernel(
             **base_kw,
             activation="clamped_relu2",
@@ -786,7 +787,9 @@ def test_cpu_untiered_mcg_per_expert_projection_default_tile_and_guards() -> Non
             full_rotation=False,
         )
 
-    with pytest.raises(ValueError, match="intermediate Hadamard requires a gated activation"):
+    with pytest.raises(
+        ValueError, match="intermediate Hadamard requires a gated activation"
+    ):
         W4A16FusedMoeKernel(
             **base_kw,
             activation="relu2",
@@ -915,7 +918,9 @@ def test_gpu_non_full_rotation_clamped_relu2_and_arena_prewarm() -> None:
             intermediate_cache13=bufs.intermediate_cache13,
             intermediate_cache2=bufs.intermediate_cache2,
             output=out,
-            activation_amax=torch.zeros((1, num_experts, 2), dtype=torch.float32, device=device),
+            activation_amax=torch.zeros(
+                (1, num_experts, 2), dtype=torch.float32, device=device
+            ),
             layer_idx=0,
             relu2_clamp_scale=clamp_scale,
         )
@@ -971,7 +976,9 @@ def test_gpu_non_full_rotation_clamped_relu2_and_arena_prewarm() -> None:
         w13_layout="w13",
     )
     assert not torch.allclose(ref.float(), ref_unclamped.float(), rtol=0.05, atol=0.5)
-    cos = F.cosine_similarity(out.float().reshape(1, -1), ref.float().reshape(1, -1)).item()
+    cos = F.cosine_similarity(
+        out.float().reshape(1, -1), ref.float().reshape(1, -1)
+    ).item()
     assert cos > 0.999, f"non-full-rotation clamped_relu2 cosine {cos} below 0.999"
 
     # Untiered MCG per_expert_projection route-block resolution succeeds
@@ -1182,7 +1189,9 @@ def test_gpu_mixed_mul1_multicta_carveout_prefill_and_tp_extent(
         _mt_mod._cooperative_smem_carveout = _spy_carveout
 
     try:
-        with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=1
+        ) as sess:
             sess.prepare((req,))
             scratch = _alloc_scratch(ep_active.scratch_specs())
     finally:
@@ -1234,13 +1243,17 @@ def test_gpu_mixed_mul1_multicta_carveout_prefill_and_tp_extent(
             eid = int(ids[row, col].item())
             w1_nk, w2_nk = deq_cache[eid]
             h1 = x[row].to(torch.float32) @ w1_nk.T
-            clamped = (16.0 * torch.tanh(h1 / 16.0)).to(torch.bfloat16).to(torch.float32)
+            clamped = (
+                (16.0 * torch.tanh(h1 / 16.0)).to(torch.bfloat16).to(torch.float32)
+            )
             act = (torch.relu(clamped) ** 2).to(torch.float16).to(torch.float32)
             acc = acc + float(w[row, col].item()) * (act @ w2_nk.T)
         ref[row] = acc
 
     cos = F.cosine_similarity(out.float().reshape(1, -1), ref.reshape(1, -1)).item()
-    assert cos > 0.9999, f"cosine similarity {cos} below 0.9999 (m={m}, first_slot={first_slot})"
+    assert cos > 0.9999, (
+        f"cosine similarity {cos} below 0.9999 (m={m}, first_slot={first_slot})"
+    )
 
 
 @pytest.mark.skipif(not _sm12x_available(), reason="requires SM120 or SM121 GPU")
@@ -1253,7 +1266,9 @@ def test_gpu_mixed_mul1_zero_lut_and_cold_cudagraph_capture(
     from b12x._lib.device_constants import clear_device_constants
 
     def _forbid_lut(*_args, **_kwargs):
-        raise AssertionError("table-free MUL1 mixed-Trellis must never materialize E4M3 LUT")
+        raise AssertionError(
+            "table-free MUL1 mixed-Trellis must never materialize E4M3 LUT"
+        )
 
     monkeypatch.setattr(mixed_trellis_mod, "_trellis256_execution_lut", _forbid_lut)
     clear_device_constants()
@@ -1323,7 +1338,9 @@ def test_gpu_mixed_mul1_zero_lut_and_cold_cudagraph_capture(
         return PreparedCall(run=lambda: state.run(binding=bnd), produce=lambda: None)
 
     with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
-        sess.prepare((ep.request(name=f"cold_cap_{len(tier_bits)}", prepare_call=_make_call),))
+        sess.prepare(
+            (ep.request(name=f"cold_cap_{len(tier_bits)}", prepare_call=_make_call),)
+        )
         scratch = _alloc_scratch(ep.scratch_specs())
 
     # Clear constants again right before bind + CUDA graph capture with NO prior eager launch.

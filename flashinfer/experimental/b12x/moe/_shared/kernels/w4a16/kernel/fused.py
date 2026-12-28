@@ -3519,8 +3519,7 @@ class W4A16FusedMoeKernel:
                     cscale = cutlass.Float32(self.relu2_clamp_scale)
                     inv_cscale = cutlass.Float32(1.0 / self.relu2_clamp_scale)
                     x = self._cast_elem(
-                        cscale
-                        * cute.math.tanh(x * inv_cscale, fastmath=self.fast_math)
+                        cscale * cute.math.tanh(x * inv_cscale, fastmath=self.fast_math)
                     ).to(cutlass.Float32)
                 if x < cutlass.Float32(0.0):
                     x = cutlass.Float32(0.0)

@@ -106,7 +106,6 @@ class MixedTrellisCompileResult:
     route_pack_launches: object | None = None
 
 
-
 @dataclass(frozen=True, kw_only=True)
 class MixedTrellis3CompileResult(MixedTrellisCompileResult):
     """Launch metadata for three-tier mixed-bitrate Trellis execution."""
@@ -5036,11 +5035,11 @@ def run_bound_mixed_trellis4(
     with sm_scope:
         launch.compiled(
             make_ptr(
-            _cutlass_element_dtype(launch.rotation_input_dtype),
-            x.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        ),
+                _cutlass_element_dtype(launch.rotation_input_dtype),
+                x.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
             buffers.rotation_gate.view(-1),
             (
                 buffers.rotation_up.view(-1)
