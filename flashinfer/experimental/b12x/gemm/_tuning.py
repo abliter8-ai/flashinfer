@@ -1428,6 +1428,32 @@ def _parameters(query, device):
             return False
         return True
 
+    def ip652_row_scale_tactic_guard(p):
+        import os as _os_rs
+        if _os_rs.environ.get("IP652_FUSED_DB_1P") != "1":
+            return True
+        if (
+            query.recipe == "mxfp8"
+            and query.output_dtype == "bfloat16"
+            and query.batch == 1
+            and int(query.out_features) in (9216, 18432)
+            and int(query.in_features) == 3072
+        ):
+            is_p128 = (
+                p["tile_m"] == 128
+                and p["tile_n"] == 256
+                and p["tile_k"] == 64
+                and p["load_path"] == "tma"
+                and not p["swap_ab"]
+                and p["split_k_slices"] == 1
+                and not p["programmatic_serialization"]
+                and not p["evict_first"]
+            )
+            if int(query.max_rows) >= 1024 and int(query.max_rows) % 128 == 0 and not query.strided_a:
+                return is_p128
+            return not is_p128
+        return True
+
     constrained = not query.overrides and query.batch == 1
     preds = (
         (
@@ -1436,6 +1462,7 @@ def _parameters(query, device):
             valid_prefill_variant,
             valid_preserve_raster,
             dependent_loads,
+            ip652_row_scale_tactic_guard,
             short_unswapped_async,
             bounded_prefill_k_tile,
         )
@@ -1446,6 +1473,7 @@ def _parameters(query, device):
             valid_prefill_variant,
             valid_preserve_raster,
             dependent_loads,
+            ip652_row_scale_tactic_guard,
         )
     )
     base_eff = (

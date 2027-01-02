@@ -906,14 +906,18 @@ def set_ip652_row_scale_tensor(t):
     global _IP652_ROW_SCALE_TENSOR
     _IP652_ROW_SCALE_TENSOR = t
 
-def _ip652_row_scale_active(quantize_c: bool, n: int, k: int) -> bool:
+def _ip652_row_scale_active(quantize_c: bool, n: int, k: int, m: Optional[int] = None) -> bool:
     import os as _os
-    return (
-        _os.environ.get("IP652_FUSED_DB_1P") == "1"
-        and not quantize_c
-        and int(n) in (9216, 18432)
-        and int(k) == 3072
-    )
+    if (
+        _os.environ.get("IP652_FUSED_DB_1P") != "1"
+        or quantize_c
+        or int(n) not in (9216, 18432)
+        or int(k) != 3072
+    ):
+        return False
+    if m is not None:
+        return int(m) >= 1024 and int(m) % 128 == 0
+    return True
 
 class _Prefill128x256Launch(_DenseGemmLaunch):
     """Dedicated 288-thread Prefill128x256 launch with transient Stream-K scratch & lock pointers.
@@ -3141,9 +3145,23 @@ def _get_compiled_dense_gemm(
                     owner="Prefill128x256Mxfp8Kernel (Stream-K)",
                 )
             _qc_arg = quant_c_tensors
-            if _ip652_row_scale_active(quantize_c, n, k):
+            _rs_m = _ip652_row_scale_active(quantize_c, n, k, m)
+            _rs_c = _ip652_row_scale_active(quantize_c, n, k)
+            if _rs_c != _rs_m:
+                raise RuntimeError(
+                    f"IP652_FUSED_DB_1P=1 compiled Prefill128x256 with row_scale={_rs_c} "
+                    f"but runtime m={m} expects row_scale={_rs_m} (n={n}, k={k})"
+                )
+            if _rs_m:
+                if strided_a:
+                    raise RuntimeError("IP652_FUSED_DB_1P=1 does not support strided_a")
                 if _IP652_ROW_SCALE_TENSOR is None:
                     raise RuntimeError("IP652_FUSED_DB_1P=1 requires set_ip652_row_scale_tensor()")
+                if int(_IP652_ROW_SCALE_TENSOR.numel()) < int(m):
+                    raise RuntimeError(
+                        f"IP652_FUSED_DB_1P=1 row_scale tensor has {int(_IP652_ROW_SCALE_TENSOR.numel())} "
+                        f"elements < m={m}"
+                    )
                 _qc_arg = [_IP652_ROW_SCALE_TENSOR, _IP652_ROW_SCALE_TENSOR, _IP652_ROW_SCALE_TENSOR]
             ptrs = _make_p128x256_ptrs(
                 [
@@ -3170,6 +3188,11 @@ def _get_compiled_dense_gemm(
                 compiled_kernel(*ptrs, m, max_sk_slots, resolved_stream)
             return result_tensor
 
+        if _ip652_row_scale_active(quantize_c, n, k, m):
+            raise RuntimeError(
+                f"IP652_FUSED_DB_1P=1 requires Prefill128x256 tactic to consume rstd for m={m} n={n} k={k}, "
+                f"but non-128x256 launch was selected"
+            )
         ptrs = _make_runtime_pointers(
             [
                 a_tensor_gpu,
