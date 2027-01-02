@@ -38,6 +38,7 @@ _NAMES = (
     "B12X_DEBUG_BF16_EXTEND_DIRECT_STORE",
     *DECODE_GRAPH_CHUNK_POLICY_CONTROLS,
     "B12X_DEBUG_PAGED_POLICY",
+    "B12X_SELECTED_FORWARD_FP8",
 )
 _CURRENT: ContextVar[Mapping[str, str | None] | None] = ContextVar(
     "paged_controls", default=None

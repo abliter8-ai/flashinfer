@@ -160,6 +160,7 @@ class _DenseGemmLaunch:
         prefill_atom_241: Optional[bool] = None,
         prefill_streamk: Optional[bool] = None,
         prefill_streamk_pdl: Optional[bool] = None,
+        clamped_relu2_scale: float = 0.0,
     ):
         self._weight_only = weight_only
         self._weight_codec = weight_codec
@@ -176,6 +177,24 @@ class _DenseGemmLaunch:
         self._rope_dim = int(rope_dim)
         self._rope_split = bool(rope_split)
         self._rope_inverse = bool(rope_inverse)
+        if (
+            __import__("os").environ.get("IP652_P128_OPT") == "1"
+            and tuple(mma_tiler_mn) == (128, 256)
+            and tile_k == 64
+            and ab_dtype == cutlass.Float8E4M3FN
+            and c_dtype == cutlass.BFloat16
+            and l == 1
+        ):
+            _ip652_p128 = {
+                (18432, 3072): (16, True, True),
+                (4096, 3072): (4, False, True),
+                (3072, 4096): (6, True, True),
+                (12288, 3072): (4, True, True),
+                (3072, 6144): (8, True, True),
+                (3072, 1536): (6, True, True),
+            }.get((int(n), int(k)))
+            if _ip652_p128 is not None:
+                swizzle_cap, prefill_streamk, prefill_atom_241 = _ip652_p128
         self._swizzle_cap = int(swizzle_cap)
         self._split_k_all_m = bool(split_k_all_m)
         self._exact_swizzle = _DENSE_GEMM_EXACT_SWIZZLE
@@ -218,6 +237,7 @@ class _DenseGemmLaunch:
         self._b_tile_major = b_tile_major
         self._quantize_c = quantize_c
         self._quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
+        self._clamped_relu2_scale = float(clamped_relu2_scale)
         self._alpha_is_one = alpha_is_one
         self._direct_sfa_live16 = direct_sfa_live16
         self._direct_m1_wo_a_inputs = direct_m1_wo_a_inputs
@@ -395,6 +415,10 @@ class _DenseGemmLaunch:
             )
         if self._quantize_c:
             key = key + ("quantize_c_v2", self._quantize_c_write_scale_rows)
+            if self._clamped_relu2_scale > 0.0:
+                key = key + (("clamped_relu2_scale", self._clamped_relu2_scale),)
+        if _ip652_row_scale_active(self._quantize_c, self._n, self._k):
+            key = key + (("ip652_use_row_scale", True),)
         if self._has_residual or self._rope_dim > 0:
             key = key + (
                 "epilogue_ext",
@@ -875,6 +899,22 @@ class _StridedADenseGemmLaunch(_DenseGemmLaunch):
         )
 
 
+
+_IP652_ROW_SCALE_TENSOR = None
+
+def set_ip652_row_scale_tensor(t):
+    global _IP652_ROW_SCALE_TENSOR
+    _IP652_ROW_SCALE_TENSOR = t
+
+def _ip652_row_scale_active(quantize_c: bool, n: int, k: int) -> bool:
+    import os as _os
+    return (
+        _os.environ.get("IP652_FUSED_DB_1P") == "1"
+        and not quantize_c
+        and int(n) in (9216, 18432)
+        and int(k) == 3072
+    )
+
 class _Prefill128x256Launch(_DenseGemmLaunch):
     """Dedicated 288-thread Prefill128x256 launch with transient Stream-K scratch & lock pointers.
 
@@ -923,10 +963,17 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
         )
         quant_c_width = self._n * self._l
         quant_c_chunks = max(1, (quant_c_width + 31) // 32)
-        quant_c_values_tensor = cute.make_tensor(
-            quant_c_values_ptr,
-            layout=cute.make_ordered_layout((m, quant_c_width), order=(1, 0)),
-        )
+        use_rs_flag = _ip652_row_scale_active(self._quantize_c, self._n, self._k)
+        if cutlass.const_expr(use_rs_flag):
+            quant_c_values_tensor = cute.make_tensor(
+                quant_c_values_ptr,
+                layout=cute.make_ordered_layout((m,), order=(0,)),
+            )
+        else:
+            quant_c_values_tensor = cute.make_tensor(
+                quant_c_values_ptr,
+                layout=cute.make_ordered_layout((m, quant_c_width), order=(1, 0)),
+            )
         quant_c_scale_rows_tensor = cute.make_tensor(
             quant_c_scale_rows_ptr,
             layout=cute.make_ordered_layout((m, quant_c_chunks), order=(1, 0)),
@@ -958,6 +1005,8 @@ class _Prefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+            clamped_relu2_scale=self._clamped_relu2_scale,
+            use_row_scale=use_rs_flag,
         )(
             a_tensor,
             b_tensor,
@@ -1073,6 +1122,7 @@ class _StridedAPrefill128x256Launch(_DenseGemmLaunch):
             use_pdl=self._prefill_128x256_streamk_pdl,
             quantize_c=self._quantize_c,
             quantize_c_write_scale_rows=self._quantize_c_write_scale_rows,
+            clamped_relu2_scale=self._clamped_relu2_scale,
         )(
             a_tensor,
             b_tensor,
@@ -2725,6 +2775,7 @@ def _get_compiled_dense_gemm(
     prefill_v15: Optional[bool] = None,
     prefill_atom_241: Optional[bool] = None,
     prefill_streamk: Optional[bool] = None,
+    clamped_relu2_scale: float = 0.0,
 ) -> Callable:
     def _make_runtime_pointers(
         input_tensors: Optional[List[torch.Tensor]],
@@ -2862,6 +2913,7 @@ def _get_compiled_dense_gemm(
         b_tile_major=b_tile_major,
         quantize_c=quantize_c,
         quantize_c_write_scale_rows=quantize_c_write_scale_rows,
+        clamped_relu2_scale=clamped_relu2_scale,
         alpha_is_one=alpha_is_one,
         direct_sfa_live16=direct_sfa_live16,
         direct_m1_wo_a_inputs=direct_m1_wo_a_inputs,
@@ -2928,6 +2980,9 @@ def _get_compiled_dense_gemm(
         sk_locks_tensor: Optional[torch.Tensor],
     ) -> List[cute.Pointer]:
         base = _make_runtime_pointers(input_tensors, quant_c_tensors)[:-2]
+        if _ip652_row_scale_active(quantize_c, n, k):
+            rs_addr = 16 if (quant_c_tensors is None or quant_c_tensors[0] is None) else quant_c_tensors[0].data_ptr()
+            base[5] = make_ptr(cutlass.Float32, rs_addr, cute.AddressSpace.gmem, assumed_align=16)
         sk_p_ptr = 16 if sk_partials_tensor is None else sk_partials_tensor.data_ptr()
         sk_l_ptr = 16 if sk_locks_tensor is None else sk_locks_tensor.data_ptr()
         return [
@@ -3082,6 +3137,11 @@ def _get_compiled_dense_gemm(
                     stream=resolved_stream,
                     owner="Prefill128x256Mxfp8Kernel (Stream-K)",
                 )
+            _qc_arg = quant_c_tensors
+            if _ip652_row_scale_active(quantize_c, n, k):
+                if _IP652_ROW_SCALE_TENSOR is None:
+                    raise RuntimeError("IP652_FUSED_DB_1P=1 requires set_ip652_row_scale_tensor()")
+                _qc_arg = [_IP652_ROW_SCALE_TENSOR, _IP652_ROW_SCALE_TENSOR, _IP652_ROW_SCALE_TENSOR]
             ptrs = _make_p128x256_ptrs(
                 [
                     a_tensor_gpu,
@@ -3091,7 +3151,7 @@ def _get_compiled_dense_gemm(
                     c_launch_gpu,
                     alpha_tensor_gpu,
                 ],
-                quant_c_tensors,
+                _qc_arg,
                 sk_partials if sk_partials is not None else alpha_tensor_gpu,
                 sk_locks if sk_locks is not None else alpha_tensor_gpu,
             )

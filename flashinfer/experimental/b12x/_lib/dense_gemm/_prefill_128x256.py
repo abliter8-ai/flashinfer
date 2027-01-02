@@ -264,6 +264,24 @@ def _f32_as_u32(value: Float32, *, loc=None, ip=None) -> Uint32:
     )
 
 
+@dsl_user_op
+def _tanh_approx_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    """Fast tanh via PTX tanh.approx.f32 (SM120 MUFU.TANH)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "tanh.approx.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def _decode_strip_tile(
     linear_idx: Int32,
@@ -336,6 +354,8 @@ class Prefill128x256Mxfp8Kernel:
         quantize_c: bool = False,
         quantize_c_write_scale_rows: bool = True,
         b_pingpong: bool = True,
+        clamped_relu2_scale: float = 0.0,
+        use_row_scale: bool = False,
     ):
         if sf_vec_size != 32:
             raise ValueError(
@@ -362,6 +382,11 @@ class Prefill128x256Mxfp8Kernel:
         self.use_pdl = bool(self.use_streamk and resolved_pdl)
         self.quantize_c = bool(quantize_c)
         self.quantize_c_write_scale_rows = bool(quantize_c_write_scale_rows)
+        self.clamped_relu2_scale = float(clamped_relu2_scale)
+        self.use_row_scale = bool(use_row_scale)
+        self.clamped_relu2_inv_scale = (
+            1.0 / self.clamped_relu2_scale if self.clamped_relu2_scale > 0.0 else 0.0
+        )
         # Certified SM120 defaults:
         # - runtime-opaque 241 k_len + unified SK-guarded CFG for v15_241_DP
         # - 187-tile tail cap + 2-wave Stream-K
@@ -1710,6 +1735,7 @@ class Prefill128x256Mxfp8Kernel:
         tRS_rAcc,
         tRS_rD_layout,
         tRS_sD,
+        tRS_cEpi,
         quantC_values,
         quantC_scale_rows,
         quantC_scale_mma,
@@ -1762,27 +1788,48 @@ class Prefill128x256Mxfp8Kernel:
 
             for epi_m in cutlass.range_constexpr(epi_rest_m):
                 for epi_n in cutlass.range_constexpr(epi_rest_n):
-                    tRS_rD = cute.make_rmem_tensor(tRS_rD_layout.shape, self.acc_dtype)
-                    for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
-                        for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
-                            mma_n = (epi_n * MmaNPerEpiN) + mma_n_in_epi
-                            mma_m = (epi_m * MmaMPerEpiM) + mma_m_in_epi
-                            tRS_rD_slice = tRS_rD[(None, mma_m_in_epi, mma_n_in_epi)]
-                            tRS_rAcc_slice = tRS_rAcc[(None, mma_m, mma_n)]
-                            for elem_idx in cutlass.range_constexpr(
-                                cute.size(tRS_rD_slice)
-                            ):
-                                tRS_rD_slice[elem_idx] = tRS_rAcc_slice[elem_idx]
-
                     tRS_rD_out = cute.make_rmem_tensor(
                         tRS_rD_layout.shape, self.c_dtype
                     )
-                    acc_vec = tRS_rD.load()
-                    if cutlass.const_expr(self.alpha_is_one):
-                        acc_vec = acc_vec.to(self.c_dtype)
+                    if cutlass.const_expr(self.clamped_relu2_scale > 0.0):
+                        cr2_s = Float32(self.clamped_relu2_scale)
+                        cr2_inv = Float32(self.clamped_relu2_inv_scale)
+                        for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
+                            for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
+                                mma_n = (epi_n * MmaNPerEpiN) + mma_n_in_epi
+                                mma_m = (epi_m * MmaMPerEpiM) + mma_m_in_epi
+                                tRS_rD_out_slice = tRS_rD_out[
+                                    (None, mma_m_in_epi, mma_n_in_epi)
+                                ]
+                                tRS_rAcc_slice = tRS_rAcc[(None, mma_m, mma_n)]
+                                for elem_idx in cutlass.range_constexpr(
+                                    cute.size(tRS_rD_out_slice)
+                                ):
+                                    vx = tRS_rAcc_slice[elem_idx]
+                                    if cutlass.const_expr(not self.alpha_is_one):
+                                        vx = alpha_value * vx
+                                    cl = cr2_s * _tanh_approx_f32(vx * cr2_inv)
+                                    rl = fmax_f32(Float32(0.0), cl)
+                                    tRS_rD_out_slice[elem_idx] = BFloat16(rl * rl)
                     else:
-                        acc_vec = (alpha_value * acc_vec).to(self.c_dtype)
-                    tRS_rD_out.store(acc_vec)
+                        tRS_rD = cute.make_rmem_tensor(tRS_rD_layout.shape, self.acc_dtype)
+                        for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
+                            for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
+                                mma_n = (epi_n * MmaNPerEpiN) + mma_n_in_epi
+                                mma_m = (epi_m * MmaMPerEpiM) + mma_m_in_epi
+                                tRS_rD_slice = tRS_rD[(None, mma_m_in_epi, mma_n_in_epi)]
+                                tRS_rAcc_slice = tRS_rAcc[(None, mma_m, mma_n)]
+                                for elem_idx in cutlass.range_constexpr(
+                                    cute.size(tRS_rD_slice)
+                                ):
+                                    tRS_rD_slice[elem_idx] = tRS_rAcc_slice[elem_idx]
+
+                        acc_vec = tRS_rD.load()
+                        if cutlass.const_expr(self.alpha_is_one):
+                            acc_vec = acc_vec.to(self.c_dtype)
+                        else:
+                            acc_vec = (alpha_value * acc_vec).to(self.c_dtype)
+                        tRS_rD_out.store(acc_vec)
 
                     epi_buffer = (epi_m * epi_rest_n + epi_n) % self.epi_stage
                     if cutlass.const_expr(not skip_pre_r2s_barrier):
@@ -2213,6 +2260,9 @@ class Prefill128x256Mxfp8Kernel:
         for epi_m in cutlass.range_constexpr(epi_rest_m):
             for epi_n in cutlass.range_constexpr(epi_rest_n):
                 tRS_rD = cute.make_rmem_tensor(tRS_rD_layout.shape, self.acc_dtype)
+                if cutlass.const_expr(self.use_row_scale):
+                    rs_m_limit = Int32(directC_mnl.shape[0])
+                    rs_row_base = tile_m * Int32(self.TILE_M) + Int32(epi_m * self.epi_tile[0])
                 for mma_n_in_epi in cutlass.range_constexpr(MmaNPerEpiN):
                     for mma_m_in_epi in cutlass.range_constexpr(MmaMPerEpiM):
                         mma_n = (epi_n * MmaNPerEpiN) + mma_n_in_epi
@@ -2222,7 +2272,16 @@ class Prefill128x256Mxfp8Kernel:
                         for elem_idx in cutlass.range_constexpr(
                             cute.size(tRS_rD_slice)
                         ):
-                            tRS_rD_slice[elem_idx] = tRS_rAcc_slice[elem_idx]
+                            if cutlass.const_expr(self.use_row_scale):
+                                rs_gr = rs_row_base + Int32(
+                                    tRS_cEpi[(elem_idx, mma_m_in_epi, mma_n_in_epi)][0]
+                                )
+                                rs_v = Float32(1.0)
+                                if rs_gr < rs_m_limit:
+                                    rs_v = Float32(quantC_values[rs_gr])
+                                tRS_rD_slice[elem_idx] = tRS_rAcc_slice[elem_idx] * rs_v
+                            else:
+                                tRS_rD_slice[elem_idx] = tRS_rAcc_slice[elem_idx]
 
                 tRS_rD_out = cute.make_rmem_tensor(tRS_rD_layout.shape, self.c_dtype)
                 acc_vec = tRS_rD.load()
@@ -2532,6 +2591,8 @@ class Prefill128x256Mxfp8Kernel:
             tRS_rAcc = tiled_copy_r2s.retile(accumulators)
             rD_shape = cute.shape(thr_copy_r2s.partition_S(sC))
             tRS_rD_layout = cute.make_layout(rD_shape[:3])
+            cEpi_id = cute.make_identity_tensor((self.epi_tile[0], self.epi_tile[1]))
+            tRS_cEpi = thr_copy_r2s.partition_S(cEpi_id)
             sepi_for_tma = cute.group_modes(sC, 0, 2)
 
             tma_store_pipeline = None
@@ -2683,6 +2744,7 @@ class Prefill128x256Mxfp8Kernel:
                         tRS_rAcc,
                         tRS_rD_layout,
                         tRS_sD,
+                        tRS_cEpi,
                         quantC_values,
                         quantC_scale_rows,
                         quantC_scale_mma,

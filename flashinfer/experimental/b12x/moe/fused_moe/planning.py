@@ -576,7 +576,8 @@ def plan_weights(
             None
             if trellismx
             else (128, 128, 128, 128)
-            if expert.kind == "intermediate_hadamard" and bits == 2
+            if source.tier_bits is not None
+            or (expert.kind == "intermediate_hadamard" and bits == 2)
             else (128, 256, 64, 256)
             if config.codebook.value == "mcg" and source.uniform_bits is None
             else (64, 256, 64, 256)
@@ -600,6 +601,7 @@ def plan_weights(
             intermediate_hadamard=expert.kind == "intermediate_hadamard",
             trellis_codebook=config.codebook.value,
             trellis_rate_granularity=config.rate.granularity.value,
+            trellis_tier_bits=source.tier_bits,
             intermediate_hadamard_blocks=(
                 None
                 if expert.kind == "none"

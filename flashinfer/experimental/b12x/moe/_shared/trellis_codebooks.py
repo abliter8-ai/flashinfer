@@ -41,9 +41,9 @@ from typing import TypeAlias
 
 TrellisBits: TypeAlias = int | float
 
-TRELLIS256_INTEGER_BITS: tuple[int, ...] = (2, 3, 4, 5, 6)
+TRELLIS256_INTEGER_BITS: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
 TRELLIS256_HALF_BITS: tuple[float, ...] = (1.5, 2.5, 3.5)
-TRELLIS256_BITS: tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+TRELLIS256_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
 
 MCG = "mcg"
 MUL1 = "mul1"

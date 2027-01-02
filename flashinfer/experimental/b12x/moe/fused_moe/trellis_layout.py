@@ -38,8 +38,19 @@ class TrellisStaging:
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"TrellisStaging.{name} must be a positive integer")
 
-    def batch_size(self, *, slots: int, hidden_size: int, bits: int | float) -> int:
-        expert_bytes = slots * 3 * (hidden_size // 16) * 32 * trellis_half_bits(bits)
+    def batch_size(
+        self,
+        *,
+        slots: int,
+        hidden_size: int,
+        bits: int | float,
+        projections: int = 3,
+    ) -> int:
+        if projections not in (2, 3):
+            raise ValueError("trellis projections must be 2 or 3")
+        expert_bytes = (
+            slots * projections * (hidden_size // 16) * 32 * trellis_half_bits(bits)
+        )
         if expert_bytes <= 0:
             raise ValueError("trellis staging geometry must be positive")
         count = min(self.max_experts, self.max_bytes // expert_bytes)
@@ -60,6 +71,7 @@ def assemble_uniform_slots(
     device: torch.device | str,
     staging: TrellisStaging = TrellisStaging(),
     allocate=None,
+    projections: int = 3,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Assemble FC1/FC2 int16 carriers without decoding or rounding weights.
 
@@ -87,23 +99,28 @@ def assemble_uniform_slots(
     hidden_tiles = hidden_size // 16
     half_bits = trellis_half_bits(bits)
     tile_i16 = trellis_tile_i16(bits)
+    if projections not in (2, 3):
+        raise ValueError("trellis projections must be 2 or 3")
     section = hidden_tiles * 32 * half_bits
-    payload = num_experts * 3 * section
+    payload = num_experts * projections * section
     if codes.shape[1] != payload or codes.stride(1) != 1:
         raise ValueError(f"codes must have {payload} contiguous bytes per logical row")
-    batch_size = staging.batch_size(slots=slots, hidden_size=hidden_size, bits=bits)
-    alloc = torch.empty if allocate is None else allocate
-    w13 = alloc(
-        (2, num_experts, hidden_tiles, 2 * slots, tile_i16),
-        dtype=torch.int16,
-        device=device,
+    batch_size = staging.batch_size(
+        slots=slots, hidden_size=hidden_size, bits=bits, projections=projections
     )
+    alloc = torch.empty if allocate is None else allocate
+    w13_shape = (
+        (2, num_experts, hidden_tiles, 2 * slots, tile_i16)
+        if projections == 3
+        else (num_experts, hidden_tiles, 2 * slots, tile_i16)
+    )
+    w13 = alloc(w13_shape, dtype=torch.int16, device=device)
     w2 = alloc(
         (num_experts, 2 * slots, hidden_tiles, tile_i16),
         dtype=torch.int16,
         device=device,
     )
-    bundles = codes.unflatten(1, (num_experts, 3 * section))
+    bundles = codes.unflatten(1, (num_experts, projections * section))
     for first in range(0, num_experts, batch_size):
         count = min(batch_size, num_experts - first)
         chunk = (
@@ -111,16 +128,25 @@ def assemble_uniform_slots(
             .contiguous()
             .to(device=device)
             .view(torch.int16)
-            .reshape(slots, count, 3, 2, hidden_tiles, tile_i16)
+            .reshape(slots, count, projections, 2, hidden_tiles, tile_i16)
         )
-        for matrix in range(2):
-            w13[matrix, first : first + count].copy_(
-                chunk[:, :, matrix]
+        if projections == 3:
+            for matrix in range(2):
+                w13[matrix, first : first + count].copy_(
+                    chunk[:, :, matrix]
+                    .permute(1, 3, 0, 2, 4)
+                    .reshape(count, hidden_tiles, 2 * slots, tile_i16)
+                )
+            w2_idx = 2
+        else:
+            w13[first : first + count].copy_(
+                chunk[:, :, 0]
                 .permute(1, 3, 0, 2, 4)
                 .reshape(count, hidden_tiles, 2 * slots, tile_i16)
             )
+            w2_idx = 1
         w2[first : first + count].copy_(
-            chunk[:, :, 2]
+            chunk[:, :, w2_idx]
             .permute(1, 0, 2, 3, 4)
             .reshape(count, 2 * slots, hidden_tiles, tile_i16)
         )

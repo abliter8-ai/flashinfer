@@ -747,7 +747,7 @@ def packed_dequant_mul1_to_half2x4(
     and 3.5 whose four-window groups fit in a 32-bit funnel window.
     """
     try:
-        bits = normalize_trellis_bits(bits, allowed=(1.5, 2, 2.5, 3, 3.5, 4, 5))
+        bits = normalize_trellis_bits(bits, allowed=(1, 1.5, 2, 2.5, 3, 3.5, 4, 5))
     except ValueError as exc:
         raise ValueError(
             f"unsupported 32-bit window MUL1 bitrate {bits!r}; expected one of "

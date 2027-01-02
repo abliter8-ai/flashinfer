@@ -319,6 +319,7 @@ def dense_gemm(
     rope_dim: int = 0,
     rope_split: bool = False,
     rope_inverse: bool = False,
+    clamped_relu2_scale: float = 0.0,
 ) -> Optional[torch.Tensor]:
     """Execute dense block-scaled GEMM for one expert-major batch stack.
 
@@ -1102,6 +1103,7 @@ def dense_gemm(
             b_tile_major=rhs_values_tiled is not None,
             quantize_c=True,
             quantize_c_write_scale_rows=quantize_c_write_scale_rows,
+            clamped_relu2_scale=clamped_relu2_scale,
             alpha_is_one=alpha_is_one,
             direct_sfa_live16=_use_direct_sfa_live16(
                 m=m,

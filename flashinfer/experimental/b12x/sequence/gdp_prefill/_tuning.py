@@ -30,7 +30,7 @@ STAGE_CHOICES = (2, 3, 4)
 # 96 MiB L2; 8 MiB keeps prepared records resident inside SM121's 24 MiB L2
 # alongside streaming Q/K/V/output and FP32 recurrent state.
 SM120_WINDOW_BYTES_BUDGET = 72 << 20
-SM121_WINDOW_BYTES_BUDGET = 8 << 20
+SM121_WINDOW_BYTES_BUDGET = 6 << 20  # IP-652: wt=12 beats wt=16 (-8.0 ms, diff=0.0)
 
 
 def _align(value: int, multiple: int) -> int:
@@ -299,6 +299,14 @@ def _validate_config(
 
 def _tuning_parameters(query: GdpPrefillQuery, device: DeviceIdentity | None):
     default = _default_config(query, device)
+    import os
+    if os.environ.get("IP652_GDP_LOCK_WINNER", "0") == "1" and device is not None and device.compute_capability == (12, 1):
+        return {
+            "backend": (BACKEND,),
+            "v_split": (32,),
+            "stages": (2,),
+            "window_tiles": (default.window_tiles,),
+        }
     return {
         "backend": (BACKEND,),
         "v_split": V_SPLIT_CHOICES,

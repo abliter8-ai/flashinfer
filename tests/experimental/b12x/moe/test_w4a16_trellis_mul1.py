@@ -453,7 +453,7 @@ def test_mul1_unsupported_paths_fail_closed() -> None:
             geometry=MoEGeometry(num_experts=8, hidden_size=512, intermediate_size=256),
         )
 
-    with pytest.raises(ValueError, match="only the MCG codebook"):
+    with pytest.raises(ValueError, match="MCG or MUL1"):
         compile_mixed_trellis3(
             size_m=1,
             hidden_size=512,
@@ -465,7 +465,7 @@ def test_mul1_unsupported_paths_fail_closed() -> None:
             tier0_bits=3,
             tier1_bits=4,
             tier2_bits=5,
-            trellis_codebook=MUL1,
+            trellis_codebook="procedural_npk",
             max_m_blocks=2,
             force_tile_config=(128, 128, 128, 128),
             sms=120,

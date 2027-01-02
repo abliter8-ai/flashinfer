@@ -83,7 +83,7 @@ def trellis256_lane_geom_bits(
         normalize_trellis_bits,
     )
 
-    canonical_bits = int(normalize_trellis_bits(bits, allowed=TRELLIS256_INTEGER_BITS))
+    canonical_bits = int(normalize_trellis_bits(bits, allowed=(1,) + TRELLIS256_INTEGER_BITS))
     bits_i32 = Int32(canonical_bits)
     ring_u32 = Int32(8 * canonical_bits)
     t_offset = Int32(8) * lane + Int32(weight_offset)

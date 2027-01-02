@@ -1085,7 +1085,10 @@ class MoEDynamicKernelBackend:
                 nrv2_rescale_scales=self.nrv2_rescale_scales,
             )
         else:
+            import os as _os_ip652
+            _ip652_w4a8_opt = _os_ip652.environ.get("IP652_W4A8_OPT", "0") == "1"
             self.materialized_phase1_kernel = W4A8MaterializedPhase1Kernel(
+                icache_v2=True if _ip652_w4a8_opt else False,
                 fast_math=self.fast_math,
                 cta_budget=(
                     4 if self.w4a8_m32_materialized else materialized_fc1_cta_budget
@@ -1098,7 +1101,7 @@ class MoEDynamicKernelBackend:
                 n64_tail=self.w4a8_n64_tail,
                 n256_tma_b=self.w4a8_n256_tma,
                 l2_multitile=self.w4a8_l2_multitile,
-                p1_group_n=self.w4a8_p1_group_n,
+                p1_group_n=8 if _os_ip652.environ.get('IP652_W4A8_P1_GN8', '0') == '1' else self.w4a8_p1_group_n,
                 use_pdl=self.w4a8_pdl,
                 pdl_consumer_only=bool(self.w4a8_pdl and self.split_phase_launch != 0),
                 weight_pack=self.w4a8_weight_pack,
@@ -1127,6 +1130,7 @@ class MoEDynamicKernelBackend:
                 ),
             )
             self.materialized_phase2_kernel = W4A8MaterializedPhase2Kernel(
+                p2_prologue_overlap=True if _os_ip652.environ.get('IP652_W4A8_P2_PROL', '0') == '1' else None,
                 source_tile_m=materialized_source_tile_m,
                 deterministic_output=bool(deterministic_output),
                 n64_repacked=self.w4a8_n64_repacked,

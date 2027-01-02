@@ -81,6 +81,9 @@ def fp8_prefill_fused_carry_cap(topk: int) -> int:
         raise ValueError(
             f"fp8 prefill fused indexer requires 0 < topk <= {_FP8_PREFILL_FUSED_TOPK_MAX}, got {topk}"
         )
+    _ov = int(os.environ.get("IP652_DSA_CARRY_CAP", "0"))
+    if _ov > topk + _FP8_PREFILL_FUSED_STEP_TOKENS:
+        return _align_up(_ov, 512)
     return _align_up(max(2 * topk, topk + 1024), 512)
 
 

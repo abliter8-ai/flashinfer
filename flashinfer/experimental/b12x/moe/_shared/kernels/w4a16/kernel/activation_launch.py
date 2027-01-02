@@ -7,7 +7,10 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.utils.device import current_cuda_stream
 import cutlass.cute as cute
-from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.activations import (
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
+)
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.program_cache import register_program_cache
 from dataclasses import replace
@@ -38,6 +41,7 @@ def compile_w4a16_activation(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    relu2_clamp_scale: float | None = None,
 ) -> W4A16ActivationCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     activation = normalize_moe_activation(activation)
@@ -47,6 +51,9 @@ def compile_w4a16_activation(
         swiglu_limit,
         swiglu_alpha,
         swiglu_beta,
+    )
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
     )
     kernel = W4A16ActivationKernel(
         rows=rows,
@@ -58,6 +65,7 @@ def compile_w4a16_activation(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
     )
     cache_key = (
         "w4a16_activation",
@@ -103,6 +111,7 @@ def compile_w4a16_activation(
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
+        relu2_clamp_scale=relu2_clamp_scale,
     )
     _ACTIVATION_CACHE[cache_key] = result
     return result

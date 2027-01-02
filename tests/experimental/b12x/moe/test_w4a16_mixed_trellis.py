@@ -808,7 +808,7 @@ def test_mixed_k3_k4_k5_partition_reuses_one_compiled_object() -> None:
 @pytest.mark.parametrize(
     ("codebook", "bits", "message"),
     [
-        ("lut_e4m3", (3, 4, 5), "only the MCG codebook"),
+        ("lut_e4m3", (3, 4, 5), "only the MCG or MUL1 codebook"),
         ("mcg", (3, 4, 6), "one K3, one K4, and one K5 tier"),
         ("mcg", (3, 3, 5), "one K3, one K4, and one K5 tier"),
     ],
@@ -1340,7 +1340,7 @@ def test_build_tiered_maps_repeats_projection_independent_descriptor_row() -> No
     route, descriptor = build_tiered_maps((2, 0), (3, 1), device=torch.device("cpu"))
     assert route.tolist() == [1, 3, 0, 2]
     rows = descriptor.reshape(3, 4)
-    assert rows[0].tolist() == [0, 1, 1 << 8, (1 << 8) | 1]
+    assert rows[0].tolist() == [0, 1, 1 << 16, (1 << 16) | 1]
     assert torch.equal(rows[0], rows[1])
     assert torch.equal(rows[0], rows[2])
 
@@ -1363,11 +1363,11 @@ def test_projection_tiered_maps_pad_each_row_to_slot_stride() -> None:
     rows = descriptor.reshape(3, 257)
     assert torch.equal(rows[:, -1], torch.full((3,), -1, dtype=torch.int32))
     assert rows[0, 128].item() == 128
-    assert rows[0, 129].item() == 1 << 8
+    assert rows[0, 129].item() == 1 << 16
     assert rows[1, 127].item() == 127
-    assert rows[1, 128].item() == 1 << 8
+    assert rows[1, 128].item() == 1 << 16
     assert rows[2, 76].item() == 76
-    assert rows[2, 77].item() == 1 << 8
+    assert rows[2, 77].item() == 1 << 16
 
 
 def test_projection_route_namespace_must_match_the_map() -> None:
@@ -1435,17 +1435,17 @@ def test_projection_tiered_maps_support_an_empty_tier() -> None:
     assert rows[:, 255].tolist() == [255, 255, 255]
 
 
-@pytest.mark.parametrize("slots", [(256,), (256, 0, 0, 0)])
+@pytest.mark.parametrize("slots", [(256,), (256, 0, 0, 0, 0)])
 def test_projection_tiered_maps_reject_wrong_slot_arity(slots) -> None:
-    with pytest.raises(ValueError, match="exactly two or three"):
+    with pytest.raises(ValueError, match="two, three, or four"):
         build_projection_tiered_maps(
             [0], [0], [0], tier_slots=slots, device=torch.device("cpu")
         )
 
 
-@pytest.mark.parametrize("slots", [(-1, 2), (300, -44)])
+@pytest.mark.parametrize("slots", [(-1, 2), (70000, -44)])
 def test_projection_tiered_maps_reject_invalid_slots(slots) -> None:
-    with pytest.raises(ValueError, match=r"\[0, 256\]"):
+    with pytest.raises(ValueError, match=r"\[0, 65536\]"):
         build_projection_tiered_maps(
             [0], [0], [0], tier_slots=slots, device=torch.device("cpu")
         )
@@ -1462,9 +1462,9 @@ def test_projection_tiered_maps_encode_gate_up_and_down_independently() -> None:
 
     assert route.tolist() == [0, 1, 2, 3]
     assert descriptor.view(3, 6).tolist() == [
-        [0, 1 << 8, 1, 2 << 8, -1, -1],
-        [1 << 8, (1 << 8) | 1, 2 << 8, 0, -1, -1],
-        [2 << 8, 0, (2 << 8) | 1, 1 << 8, -1, -1],
+        [0, 1 << 16, 1, 2 << 16, -1, -1],
+        [1 << 16, (1 << 16) | 1, 2 << 16, 0, -1, -1],
+        [2 << 16, 0, (2 << 16) | 1, 1 << 16, -1, -1],
     ]
     assert descriptor._mt_projection_counts == ((2, 1, 1), (1, 2, 1))
 

@@ -40,12 +40,20 @@ from .host import (
     max_packed_route_slots,
     packed_gemm_scratch_elements,
     route_pack_warmup_token_counts,
+    validate_activation,
+)
+from b12x.moe._shared.kernels.activations import (
+    normalize_moe_activation,
+    normalize_relu2_clamp_scale_for_activation,
 )
 from b12x.moe._shared.trellis_codebooks import (
     MUL1,
+    TRELLIS256_BITS,
     TRELLIS256_INTEGER_BITS,
     is_half_bit_trellis,
     normalize_trellis_bits,
+    trellis_tile_u32,
+    validate_codebook_bits,
 )
 from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _LUT_E4M3_VALUE_TABLE_ENTRIES,
@@ -63,15 +71,14 @@ from b12x.moe._shared.kernels.w4a16.kernel.execution import pack_topk_routes_by_
 class MixedTrellisCompileResult:
     compiled: object
     topk_sum: object
-    trellis_lut: torch.Tensor
     size_m: int
     hidden_size: int
     intermediate_size: int
     top_k: int
     tier0_num_experts: int
     tier1_num_experts: int
-    tier0_bits: int
-    tier1_bits: int
+    tier0_bits: int | float
+    tier1_bits: int | float
     trellis_codebook: str
     fc1_tile_k: int
     fc1_tile_n: int
@@ -89,21 +96,39 @@ class MixedTrellisCompileResult:
     broadcast_suh: bool
     broadcast_svh: bool
     reserve_sms: int = 0
+    activation: str = "silu"
+    relu2_clamp_scale: float | None = None
+    route_pack_launches: object | None = None
+
+    @property
+    def trellis_lut(self) -> torch.Tensor:
+        return _trellis256_execution_lut(
+            torch.device("cuda", torch.cuda.current_device()),
+            self.trellis_codebook,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
 class MixedTrellis3CompileResult(MixedTrellisCompileResult):
-    """Launch metadata for the K3/K4/K5 three-tier specialization."""
+    """Launch metadata for three-tier mixed-bitrate Trellis execution."""
 
     tier2_num_experts: int
-    tier2_bits: int
+    tier2_bits: int | float
+
+
+@dataclass(frozen=True, kw_only=True)
+class MixedTrellis4CompileResult(MixedTrellis3CompileResult):
+    """Launch metadata for four-tier mixed-bitrate Trellis execution."""
+
+    tier3_num_experts: int
+    tier3_bits: int | float
 
 
 @dataclass(frozen=True)
 class MixedTrellisRotations:
     intermediate: torch.Tensor
     gate_suh: torch.Tensor
-    up_suh: torch.Tensor
+    up_suh: torch.Tensor | None
     down_svh: torch.Tensor
 
 
@@ -155,10 +180,34 @@ class MixedTrellis3Binding:
     down_svh_ptr: object
 
 
+@dataclass(frozen=True)
+class MixedTrellis4Binding:
+    """Validated fixed artifacts for a four-tier launch."""
+
+    launch: MixedTrellis4CompileResult
+    tiers: tuple[MixedTrellisTier, MixedTrellisTier, MixedTrellisTier, MixedTrellisTier]
+    global_to_combined: torch.Tensor
+    descriptor_map: torch.Tensor
+    rotations: MixedTrellisRotations
+    gate_counts: tuple[int, int, int, int]
+    up_counts: tuple[int, int, int, int]
+    fc2_counts: tuple[int, int, int, int]
+    total_experts: int
+    route_num_experts: int
+    device: torch.device
+    tier_pointers: tuple[tuple[object, ...], ...]
+    descriptor_map_ptr: object
+    intermediate_rotations_ptr: object
+    gate_suh_ptr: object
+    up_suh_ptr: object
+    global_to_combined_ptr: object
+    down_svh_ptr: object
+
+
 @dataclass
 class MixedTrellisBuffers:
     rotation_gate: torch.Tensor
-    rotation_up: torch.Tensor
+    rotation_up: torch.Tensor | None
     fc1: torch.Tensor
     activated: torch.Tensor
     fc2: torch.Tensor
@@ -195,7 +244,7 @@ class W4A16MixedTrellisKernel:
 
     # Persistent compile keys do not include launch source text. Change this
     # version whenever the compiled argument or tensor-layout contract changes.
-    ABI_VERSION = 13
+    ABI_VERSION = 14
 
     def __init__(
         self,
@@ -264,8 +313,11 @@ class W4A16MixedTrellisKernel:
                 "mixed Trellis FC2 schedule factor must divide one packed "
                 f"route block: factor={fc2_factor}, maximum={expected_factor}"
             )
-        if tier0.num_experts > 256 or tier1.num_experts > 256:
-            raise ValueError("tier-local expert ids must fit in eight bits")
+        if (
+            tier0.num_experts > _MAX_TIER_EXPERTS
+            or tier1.num_experts > _MAX_TIER_EXPERTS
+        ):
+            raise ValueError("tier-local expert ids must fit in sixteen bits")
         if driver.num_experts != tier0.num_experts + tier1.num_experts:
             raise ValueError("driver expert count must equal the sum of both tiers")
         self.driver = driver
@@ -427,8 +479,8 @@ class W4A16MixedTrellisKernel:
                 descriptor_row * total_experts + combined_expert
             ].to(Int32)
             if descriptor >= Int32(0):
-                tier = descriptor >> Int32(8)
-                local_expert = descriptor & Int32(0xFF)
+                tier = descriptor >> Int32(_TIER_SHIFT)
+                local_expert = descriptor & Int32(_LOCAL_EXPERT_MASK)
                 # FC1 is bounded by the tier's FC1 slot count; FC2 by its own
                 # independent count, since per-projection membership lets the
                 # two differ. Both remain real bounds.
@@ -958,7 +1010,7 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
     """
 
     # The three-tier ABI has an independent persistent compile namespace.
-    ABI_VERSION = 6
+    ABI_VERSION = 7
 
     def __init__(
         self,
@@ -980,15 +1032,12 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
                 raise ValueError(f"mixed Trellis {name} requires native t256 weights")
             if moe.element_dtype != "fp16":
                 raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
-            if moe.trellis_codebook == MUL1:
+            if moe.trellis_codebook not in ("mcg", MUL1):
                 raise ValueError(
-                    f"mixed Trellis {name} does not support codebook='mul1'"
+                    f"mixed Trellis {name} supports only 'mcg' or 'mul1', "
+                    f"got {moe.trellis_codebook!r}"
                 )
-            if is_half_bit_trellis(moe.trellis_bits):
-                raise ValueError(
-                    f"mixed Trellis {name} does not support half-bit rate "
-                    f"{moe.trellis_bits}"
-                )
+            validate_codebook_bits(moe.trellis_codebook, moe.trellis_bits)
         for attr in (
             "size_m",
             "hidden_size",
@@ -997,6 +1046,7 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
             "top_k",
             "moe_block_size",
             "activation",
+            "relu2_clamp_scale",
             "rotation_input_dtype",
             "broadcast_suh",
             "trellis_codebook",
@@ -1033,9 +1083,9 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
             )
         tiers = (tier0, tier1, tier2)
         if any(tier.num_experts > _MAX_TIER_EXPERTS for tier in tiers):
-            raise ValueError("tier-local expert ids must fit in eight bits")
+            raise ValueError("tier-local expert ids must fit in sixteen bits")
         if driver.num_experts != sum(tier.num_experts for tier in tiers):
-            raise ValueError("driver expert count must equal the sum of all tiers")
+            raise ValueError("driver expert count must match the sum of all tiers")
         self.driver = driver
         self.tier0 = tier0
         self.tier1 = tier1
@@ -1122,22 +1172,24 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
         total_experts = tier0_num_experts + tier1_num_experts + tier2_num_experts
         descriptor_row = Int32(2)
         if cutlass.const_expr(is_fc1):
-            fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
             descriptor_row = Int32(0)
-            if output_n_tile >= fc1_half_tiles:
-                descriptor_row = Int32(1)
+            if cutlass.const_expr(self.driver.activation_is_gated):
+                fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
+                if output_n_tile >= fc1_half_tiles:
+                    descriptor_row = Int32(1)
         if combined_expert >= Int32(0) and combined_expert < total_experts:
             descriptor = descriptor_map[
                 descriptor_row * total_experts + combined_expert
             ].to(Int32)
             if descriptor >= Int32(0):
-                tier = descriptor >> Int32(8)
-                local_expert = descriptor & Int32(0xFF)
+                tier = descriptor >> Int32(_TIER_SHIFT)
+                local_expert = descriptor & Int32(_LOCAL_EXPERT_MASK)
 
                 if cutlass.const_expr(is_fc1):
                     t0_in_bounds = local_expert < tier0_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
-                        t0_in_bounds = local_expert < tier0_up_experts
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        if output_n_tile >= fc1_half_tiles:
+                            t0_in_bounds = local_expert < tier0_up_experts
                 else:
                     t0_in_bounds = local_expert < tier0_fc2_experts
                 if tier == Int32(0) and t0_in_bounds:
@@ -1173,8 +1225,9 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
 
                 if cutlass.const_expr(is_fc1):
                     t1_in_bounds = local_expert < tier1_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
-                        t1_in_bounds = local_expert < tier1_up_experts
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        if output_n_tile >= fc1_half_tiles:
+                            t1_in_bounds = local_expert < tier1_up_experts
                 else:
                     t1_in_bounds = local_expert < tier1_fc2_experts
                 if tier == Int32(1) and t1_in_bounds:
@@ -1210,8 +1263,9 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
 
                 if cutlass.const_expr(is_fc1):
                     t2_in_bounds = local_expert < tier2_gate_experts
-                    if output_n_tile >= fc1_half_tiles:
-                        t2_in_bounds = local_expert < tier2_up_experts
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        if output_n_tile >= fc1_half_tiles:
+                            t2_in_bounds = local_expert < tier2_up_experts
                 else:
                     t2_in_bounds = local_expert < tier2_fc2_experts
                 if tier == Int32(2) and t2_in_bounds:
@@ -1322,42 +1376,42 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
             tier0_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier0.trellis_bits),
+            * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
         )
         t0_w2 = weight_tensor(
             t0_w2_ptr,
             tier0_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier0.trellis_bits),
+            * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
         )
         t1_w13 = weight_tensor(
             t1_w13_ptr,
             tier1_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier1.trellis_bits),
+            * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
         )
         t1_w2 = weight_tensor(
             t1_w2_ptr,
             tier1_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier1.trellis_bits),
+            * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
         )
         t2_w13 = weight_tensor(
             t2_w13_ptr,
             tier2_gate
             * cutlass.Int64(self.hidden_size // 16)
             * cutlass.Int64(self.driver.fc1_cols // 16)
-            * cutlass.Int64(8 * self.tier2.trellis_bits),
+            * cutlass.Int64(trellis_tile_u32(self.tier2.trellis_bits)),
         )
         t2_w2 = weight_tensor(
             t2_w2_ptr,
             tier2_fc2
             * cutlass.Int64(self.intermediate_size // 16)
             * cutlass.Int64(self.hidden_size // 16)
-            * cutlass.Int64(8 * self.tier2.trellis_bits),
+            * cutlass.Int64(trellis_tile_u32(self.tier2.trellis_bits)),
         )
 
         t0_w13_scales = weight_tensor(
@@ -1405,9 +1459,14 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
         descriptor_map = weight_tensor(
             descriptor_map_ptr, cutlass.Int64(3) * total_experts
         )
+        rot_cols = (
+            3 * self.intermediate_size
+            if self.driver.activation_is_gated
+            else 2 * self.intermediate_size
+        )
         intermediate_rotations = weight_tensor(
             intermediate_rotations_ptr,
-            total_experts * cutlass.Int64(3 * self.intermediate_size),
+            total_experts * cutlass.Int64(rot_cols),
         )
         suh_rows = total_experts
         if cutlass.const_expr(self.driver.broadcast_suh):
@@ -1674,10 +1733,865 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
         )
 
 
+class W4A16MixedTrellis4Kernel(W4A16MixedTrellisKernel):
+    """One cooperative grid over four native Trellis bitrates."""
+
+    ABI_VERSION = 1
+
+    def __init__(
+        self,
+        *,
+        driver: W4A16FusedMoeKernel,
+        tier0: W4A16FusedMoeKernel,
+        tier1: W4A16FusedMoeKernel,
+        tier2: W4A16FusedMoeKernel,
+        tier3: W4A16FusedMoeKernel,
+    ):
+        kernels = (driver, tier0, tier1, tier2, tier3)
+        for name, moe in zip(
+            ("driver", "tier0", "tier1", "tier2", "tier3"), kernels, strict=True
+        ):
+            if not moe.full_rotation or not moe.intermediate_rotation:
+                raise ValueError(f"mixed Trellis {name} requires full rotation")
+            if moe.direct_topk_routes or moe.tc_decode_fused_sum:
+                raise ValueError(f"mixed Trellis {name} requires route packing")
+            if moe.weight_layout != "trellis_t256":
+                raise ValueError(f"mixed Trellis {name} requires native t256 weights")
+            if moe.element_dtype != "fp16":
+                raise ValueError(f"mixed Trellis {name} requires fp16 GEMM operands")
+            if moe.trellis_codebook not in ("mcg", MUL1):
+                raise ValueError(
+                    f"mixed Trellis {name} supports only 'mcg' or 'mul1', "
+                    f"got {moe.trellis_codebook!r}"
+                )
+            validate_codebook_bits(moe.trellis_codebook, moe.trellis_bits)
+        for attr in (
+            "size_m",
+            "hidden_size",
+            "intermediate_size",
+            "fc1_cols",
+            "top_k",
+            "moe_block_size",
+            "activation",
+            "relu2_clamp_scale",
+            "rotation_input_dtype",
+            "broadcast_suh",
+            "trellis_codebook",
+            "cta_threads",
+            "sms",
+        ):
+            values = tuple(getattr(moe, attr) for moe in kernels)
+            if values[1:] != values[:-1]:
+                raise ValueError(f"mixed Trellis kernels disagree on {attr}: {values}")
+        for phase in ("fc1", "fc2"):
+            gemms = tuple(getattr(moe, phase) for moe in kernels)
+            geometry = tuple(
+                (
+                    gemm.n_tiles,
+                    gemm.k_tiles,
+                    gemm.tile_n,
+                    gemm.tile_k,
+                    gemm.cta_threads,
+                    gemm.moe_block_size,
+                    gemm.schedule_route_block_factor,
+                )
+                for gemm in gemms
+            )
+            if geometry[1:] != geometry[:-1]:
+                raise ValueError(
+                    f"mixed Trellis kernels disagree on {phase} geometry: {geometry}"
+                )
+        fc2_factor = int(driver.fc2.schedule_route_block_factor)
+        expected_factor = int(driver.moe_block_size // driver.fc2.moe_block_size)
+        if fc2_factor < 1 or expected_factor % fc2_factor != 0:
+            raise ValueError(
+                "mixed Trellis FC2 schedule factor must divide one packed "
+                f"route block: factor={fc2_factor}, maximum={expected_factor}"
+            )
+        tiers = (tier0, tier1, tier2, tier3)
+        if any(tier.num_experts > _MAX_TIER_EXPERTS for tier in tiers):
+            raise ValueError("tier-local expert ids must fit in sixteen bits")
+        if driver.num_experts != sum(tier.num_experts for tier in tiers):
+            raise ValueError("driver expert count must match the sum of all tiers")
+        self.driver = driver
+        self.tier0 = tier0
+        self.tier1 = tier1
+        self.tier2 = tier2
+        self.tier3 = tier3
+        self.size_m = driver.size_m
+        self.hidden_size = driver.hidden_size
+        self.intermediate_size = driver.intermediate_size
+        self.top_k = driver.top_k
+        self.cta_threads = driver.cta_threads
+        self.sms = driver.sms
+        self.blocks_per_sm = min(tier.blocks_per_sm for tier in kernels)
+        self.shared_words = max(tier.shared_words for tier in kernels)
+        self.lut_e4m3_smem_off = max(tier.lut_e4m3_smem_off for tier in kernels)
+        self._cache_key = (
+            self.ABI_VERSION,
+            self.driver.__cache_key__,
+            self.tier0.__cache_key__,
+            self.tier1.__cache_key__,
+            self.tier2.__cache_key__,
+            self.tier3.__cache_key__,
+            self.blocks_per_sm,
+            self.shared_words,
+        )
+
+    @cute.jit
+    def _emit_tier_tile4(
+        self,
+        is_fc1: cutlass.Constexpr,
+        a_flat: cute.Tensor,
+        a_alt_flat: cute.Tensor,
+        t0_b_flat: cute.Tensor,
+        t0_scales_flat: cute.Tensor,
+        t0_global_scale: cute.Tensor,
+        t1_b_flat: cute.Tensor,
+        t1_scales_flat: cute.Tensor,
+        t1_global_scale: cute.Tensor,
+        t2_b_flat: cute.Tensor,
+        t2_scales_flat: cute.Tensor,
+        t2_global_scale: cute.Tensor,
+        t3_b_flat: cute.Tensor,
+        t3_scales_flat: cute.Tensor,
+        t3_global_scale: cute.Tensor,
+        c_flat: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        descriptor_map: cute.Tensor,
+        topk_weights: cute.Tensor,
+        c_tmp: cute.Tensor,
+        locks: cute.Tensor,
+        trellis_lut_addr: Int64,
+        smem_base: Int32,
+        tid: Int32,
+        active_size_m: Int32,
+        tier0_num_experts: Int32,
+        tier1_num_experts: Int32,
+        tier2_num_experts: Int32,
+        tier3_num_experts: Int32,
+        tier0_fc2_experts: Int32,
+        tier1_fc2_experts: Int32,
+        tier2_fc2_experts: Int32,
+        tier3_fc2_experts: Int32,
+        tier0_gate_experts: Int32,
+        tier1_gate_experts: Int32,
+        tier2_gate_experts: Int32,
+        tier3_gate_experts: Int32,
+        tier0_up_experts: Int32,
+        tier1_up_experts: Int32,
+        tier2_up_experts: Int32,
+        tier3_up_experts: Int32,
+        route_block_idx: Int32,
+        output_n_tile: Int32,
+        reduce_k_tile: Int32,
+        reduce_tile_count: Int32,
+        reduce_slice_count: Int32,
+        reduce_slice_idx: Int32,
+        lock_slot: Int32,
+    ):
+        metadata_block_idx = route_block_idx
+        if cutlass.const_expr(not is_fc1):
+            metadata_block_idx = route_block_idx // Int32(
+                self.driver.moe_block_size
+                // (
+                    self.driver.fc2.moe_block_size
+                    * self.driver.fc2.schedule_route_block_factor
+                )
+            )
+        combined_expert = block_expert_ids[metadata_block_idx].to(Int32)
+        total_experts = (
+            tier0_num_experts
+            + tier1_num_experts
+            + tier2_num_experts
+            + tier3_num_experts
+        )
+        descriptor_row = Int32(2)
+        if cutlass.const_expr(is_fc1):
+            descriptor_row = Int32(0)
+            if cutlass.const_expr(self.driver.activation_is_gated):
+                fc1_half_tiles = Int32(self.driver.fc1.n_tiles // 2)
+                if output_n_tile >= fc1_half_tiles:
+                    descriptor_row = Int32(1)
+        if combined_expert >= Int32(0) and combined_expert < total_experts:
+            descriptor = descriptor_map[
+                descriptor_row * total_experts + combined_expert
+            ].to(Int32)
+            if descriptor >= Int32(0):
+                tier = descriptor >> Int32(_TIER_SHIFT)
+                local_expert = descriptor & Int32(_LOCAL_EXPERT_MASK)
+
+                if cutlass.const_expr(is_fc1):
+                    t0_in_bounds = local_expert < tier0_gate_experts
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        if output_n_tile >= fc1_half_tiles:
+                            t0_in_bounds = local_expert < tier0_up_experts
+                else:
+                    t0_in_bounds = local_expert < tier0_fc2_experts
+                if tier == Int32(0) and t0_in_bounds:
+                    gemm = (
+                        self.tier0.fc1 if cutlass.const_expr(is_fc1) else self.tier0.fc2
+                    )
+                    self._dispatch_tier_gemm(
+                        gemm,
+                        a_flat,
+                        a_alt_flat,
+                        t0_b_flat,
+                        c_flat,
+                        t0_scales_flat,
+                        t0_global_scale,
+                        packed_route_indices,
+                        topk_weights,
+                        c_tmp,
+                        locks,
+                        trellis_lut_addr,
+                        smem_base,
+                        tid,
+                        route_block_idx,
+                        local_expert,
+                        output_n_tile,
+                        reduce_k_tile,
+                        reduce_tile_count,
+                        reduce_slice_count,
+                        reduce_slice_idx,
+                        lock_slot,
+                        active_size_m,
+                    )
+
+                if cutlass.const_expr(is_fc1):
+                    t1_in_bounds = local_expert < tier1_gate_experts
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        if output_n_tile >= fc1_half_tiles:
+                            t1_in_bounds = local_expert < tier1_up_experts
+                else:
+                    t1_in_bounds = local_expert < tier1_fc2_experts
+                if tier == Int32(1) and t1_in_bounds:
+                    gemm = (
+                        self.tier1.fc1 if cutlass.const_expr(is_fc1) else self.tier1.fc2
+                    )
+                    self._dispatch_tier_gemm(
+                        gemm,
+                        a_flat,
+                        a_alt_flat,
+                        t1_b_flat,
+                        c_flat,
+                        t1_scales_flat,
+                        t1_global_scale,
+                        packed_route_indices,
+                        topk_weights,
+                        c_tmp,
+                        locks,
+                        trellis_lut_addr,
+                        smem_base,
+                        tid,
+                        route_block_idx,
+                        local_expert,
+                        output_n_tile,
+                        reduce_k_tile,
+                        reduce_tile_count,
+                        reduce_slice_count,
+                        reduce_slice_idx,
+                        lock_slot,
+                        active_size_m,
+                    )
+
+                if cutlass.const_expr(is_fc1):
+                    t2_in_bounds = local_expert < tier2_gate_experts
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        if output_n_tile >= fc1_half_tiles:
+                            t2_in_bounds = local_expert < tier2_up_experts
+                else:
+                    t2_in_bounds = local_expert < tier2_fc2_experts
+                if tier == Int32(2) and t2_in_bounds:
+                    gemm = (
+                        self.tier2.fc1 if cutlass.const_expr(is_fc1) else self.tier2.fc2
+                    )
+                    self._dispatch_tier_gemm(
+                        gemm,
+                        a_flat,
+                        a_alt_flat,
+                        t2_b_flat,
+                        c_flat,
+                        t2_scales_flat,
+                        t2_global_scale,
+                        packed_route_indices,
+                        topk_weights,
+                        c_tmp,
+                        locks,
+                        trellis_lut_addr,
+                        smem_base,
+                        tid,
+                        route_block_idx,
+                        local_expert,
+                        output_n_tile,
+                        reduce_k_tile,
+                        reduce_tile_count,
+                        reduce_slice_count,
+                        reduce_slice_idx,
+                        lock_slot,
+                        active_size_m,
+                    )
+
+                if cutlass.const_expr(is_fc1):
+                    t3_in_bounds = local_expert < tier3_gate_experts
+                    if cutlass.const_expr(self.driver.activation_is_gated):
+                        if output_n_tile >= fc1_half_tiles:
+                            t3_in_bounds = local_expert < tier3_up_experts
+                else:
+                    t3_in_bounds = local_expert < tier3_fc2_experts
+                if tier == Int32(3) and t3_in_bounds:
+                    gemm = (
+                        self.tier3.fc1 if cutlass.const_expr(is_fc1) else self.tier3.fc2
+                    )
+                    self._dispatch_tier_gemm(
+                        gemm,
+                        a_flat,
+                        a_alt_flat,
+                        t3_b_flat,
+                        c_flat,
+                        t3_scales_flat,
+                        t3_global_scale,
+                        packed_route_indices,
+                        topk_weights,
+                        c_tmp,
+                        locks,
+                        trellis_lut_addr,
+                        smem_base,
+                        tid,
+                        route_block_idx,
+                        local_expert,
+                        output_n_tile,
+                        reduce_k_tile,
+                        reduce_tile_count,
+                        reduce_slice_count,
+                        reduce_slice_idx,
+                        lock_slot,
+                        active_size_m,
+                    )
+
+    @cute.jit
+    def __call__(
+        self,
+        rotation_input_ptr: cute.Pointer,
+        rotation_gate: cute.Tensor,
+        rotation_up: cute.Tensor,
+        t0_w13_ptr: cute.Pointer,
+        t0_w2_ptr: cute.Pointer,
+        t0_w13_scales_ptr: cute.Pointer,
+        t0_w2_scales_ptr: cute.Pointer,
+        t0_w13_global_ptr: cute.Pointer,
+        t0_w2_global_ptr: cute.Pointer,
+        t1_w13_ptr: cute.Pointer,
+        t1_w2_ptr: cute.Pointer,
+        t1_w13_scales_ptr: cute.Pointer,
+        t1_w2_scales_ptr: cute.Pointer,
+        t1_w13_global_ptr: cute.Pointer,
+        t1_w2_global_ptr: cute.Pointer,
+        t2_w13_ptr: cute.Pointer,
+        t2_w2_ptr: cute.Pointer,
+        t2_w13_scales_ptr: cute.Pointer,
+        t2_w2_scales_ptr: cute.Pointer,
+        t2_w13_global_ptr: cute.Pointer,
+        t2_w2_global_ptr: cute.Pointer,
+        t3_w13_ptr: cute.Pointer,
+        t3_w2_ptr: cute.Pointer,
+        t3_w13_scales_ptr: cute.Pointer,
+        t3_w2_scales_ptr: cute.Pointer,
+        t3_w13_global_ptr: cute.Pointer,
+        t3_w2_global_ptr: cute.Pointer,
+        fc1: cute.Tensor,
+        activated: cute.Tensor,
+        fc2: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        descriptor_map_ptr: cute.Pointer,
+        topk_weights_ptr: cute.Pointer,
+        fc1_scratch: cute.Tensor,
+        fc2_scratch: cute.Tensor,
+        workspace: cute.Tensor,
+        intermediate_rotations_ptr: cute.Pointer,
+        gate_suh_ptr: cute.Pointer,
+        up_suh_ptr: cute.Pointer,
+        trellis_lut_ptr: cute.Pointer,
+        tier0_num_experts: cutlass.Int32,
+        tier1_num_experts: cutlass.Int32,
+        tier2_num_experts: cutlass.Int32,
+        tier3_num_experts: cutlass.Int32,
+        tier0_fc2_experts: cutlass.Int32,
+        tier1_fc2_experts: cutlass.Int32,
+        tier2_fc2_experts: cutlass.Int32,
+        tier3_fc2_experts: cutlass.Int32,
+        active_m: cutlass.Int32,
+        grid_x: cutlass.Int32,
+        stream: cuda.CUstream,
+        tier0_gate_experts: cutlass.Int32,
+        tier1_gate_experts: cutlass.Int32,
+        tier2_gate_experts: cutlass.Int32,
+        tier3_gate_experts: cutlass.Int32,
+        tier0_up_experts: cutlass.Int32,
+        tier1_up_experts: cutlass.Int32,
+        tier2_up_experts: cutlass.Int32,
+        tier3_up_experts: cutlass.Int32,
+    ):
+        tier0_experts = cutlass.Int64(tier0_num_experts)
+        tier1_experts = cutlass.Int64(tier1_num_experts)
+        tier2_experts = cutlass.Int64(tier2_num_experts)
+        tier3_experts = cutlass.Int64(tier3_num_experts)
+        tier0_fc2 = cutlass.Int64(tier0_fc2_experts)
+        tier1_fc2 = cutlass.Int64(tier1_fc2_experts)
+        tier2_fc2 = cutlass.Int64(tier2_fc2_experts)
+        tier3_fc2 = cutlass.Int64(tier3_fc2_experts)
+        tier0_gate = cutlass.Int64(tier0_gate_experts)
+        tier1_gate = cutlass.Int64(tier1_gate_experts)
+        tier2_gate = cutlass.Int64(tier2_gate_experts)
+        tier3_gate = cutlass.Int64(tier3_gate_experts)
+        total_experts = tier0_experts + tier1_experts + tier2_experts + tier3_experts
+
+        def weight_tensor(ptr, elements):
+            return cute.make_tensor(
+                ptr,
+                layout=cute.make_layout((elements,), stride=(1,)),
+            )
+
+        h_tiles = cutlass.Int64(self.hidden_size // 16)
+        fc1_n_tiles = cutlass.Int64(self.driver.fc1_cols // 16)
+        i_tiles = cutlass.Int64(self.intermediate_size // 16)
+
+        t0_w13 = weight_tensor(
+            t0_w13_ptr,
+            tier0_gate
+            * h_tiles
+            * fc1_n_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
+        )
+        t0_w2 = weight_tensor(
+            t0_w2_ptr,
+            tier0_fc2
+            * i_tiles
+            * h_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
+        )
+        t1_w13 = weight_tensor(
+            t1_w13_ptr,
+            tier1_gate
+            * h_tiles
+            * fc1_n_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
+        )
+        t1_w2 = weight_tensor(
+            t1_w2_ptr,
+            tier1_fc2
+            * i_tiles
+            * h_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
+        )
+        t2_w13 = weight_tensor(
+            t2_w13_ptr,
+            tier2_gate
+            * h_tiles
+            * fc1_n_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier2.trellis_bits)),
+        )
+        t2_w2 = weight_tensor(
+            t2_w2_ptr,
+            tier2_fc2
+            * i_tiles
+            * h_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier2.trellis_bits)),
+        )
+        t3_w13 = weight_tensor(
+            t3_w13_ptr,
+            tier3_gate
+            * h_tiles
+            * fc1_n_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier3.trellis_bits)),
+        )
+        t3_w2 = weight_tensor(
+            t3_w2_ptr,
+            tier3_fc2
+            * i_tiles
+            * h_tiles
+            * cutlass.Int64(trellis_tile_u32(self.tier3.trellis_bits)),
+        )
+
+        t0_w13_scales = weight_tensor(
+            t0_w13_scales_ptr,
+            tier0_experts
+            * cutlass.Int64(self.tier0.fc1.scale_k_groups)
+            * cutlass.Int64(self.tier0.fc1.scale_size_n // 4),
+        )
+        t0_w2_scales = weight_tensor(
+            t0_w2_scales_ptr,
+            tier0_experts
+            * cutlass.Int64(self.tier0.fc2.scale_k_groups)
+            * cutlass.Int64(self.tier0.fc2.scale_size_n // 4),
+        )
+        t1_w13_scales = weight_tensor(
+            t1_w13_scales_ptr,
+            tier1_experts
+            * cutlass.Int64(self.tier1.fc1.scale_k_groups)
+            * cutlass.Int64(self.tier1.fc1.scale_size_n // 4),
+        )
+        t1_w2_scales = weight_tensor(
+            t1_w2_scales_ptr,
+            tier1_experts
+            * cutlass.Int64(self.tier1.fc2.scale_k_groups)
+            * cutlass.Int64(self.tier1.fc2.scale_size_n // 4),
+        )
+        t2_w13_scales = weight_tensor(
+            t2_w13_scales_ptr,
+            tier2_experts
+            * cutlass.Int64(self.tier2.fc1.scale_k_groups)
+            * cutlass.Int64(self.tier2.fc1.scale_size_n // 4),
+        )
+        t2_w2_scales = weight_tensor(
+            t2_w2_scales_ptr,
+            tier2_experts
+            * cutlass.Int64(self.tier2.fc2.scale_k_groups)
+            * cutlass.Int64(self.tier2.fc2.scale_size_n // 4),
+        )
+        t3_w13_scales = weight_tensor(
+            t3_w13_scales_ptr,
+            tier3_experts
+            * cutlass.Int64(self.tier3.fc1.scale_k_groups)
+            * cutlass.Int64(self.tier3.fc1.scale_size_n // 4),
+        )
+        t3_w2_scales = weight_tensor(
+            t3_w2_scales_ptr,
+            tier3_experts
+            * cutlass.Int64(self.tier3.fc2.scale_k_groups)
+            * cutlass.Int64(self.tier3.fc2.scale_size_n // 4),
+        )
+
+        t0_w13_global = weight_tensor(t0_w13_global_ptr, tier0_experts)
+        t0_w2_global = weight_tensor(t0_w2_global_ptr, tier0_fc2)
+        t1_w13_global = weight_tensor(t1_w13_global_ptr, tier1_experts)
+        t1_w2_global = weight_tensor(t1_w2_global_ptr, tier1_fc2)
+        t2_w13_global = weight_tensor(t2_w13_global_ptr, tier2_experts)
+        t2_w2_global = weight_tensor(t2_w2_global_ptr, tier2_fc2)
+        t3_w13_global = weight_tensor(t3_w13_global_ptr, tier3_experts)
+        t3_w2_global = weight_tensor(t3_w2_global_ptr, tier3_fc2)
+
+        descriptor_map = weight_tensor(
+            descriptor_map_ptr, cutlass.Int64(3) * total_experts
+        )
+        rot_cols = (
+            3 * self.intermediate_size
+            if self.driver.activation_is_gated
+            else 2 * self.intermediate_size
+        )
+        intermediate_rotations = weight_tensor(
+            intermediate_rotations_ptr,
+            total_experts * cutlass.Int64(rot_cols),
+        )
+        suh_rows = total_experts
+        if cutlass.const_expr(self.driver.broadcast_suh):
+            suh_rows = cutlass.Int64(1)
+        gate_suh = weight_tensor(
+            gate_suh_ptr, suh_rows * cutlass.Int64(self.hidden_size)
+        )
+        up_suh = weight_tensor(up_suh_ptr, suh_rows * cutlass.Int64(self.hidden_size))
+        trellis_lut = weight_tensor(
+            trellis_lut_ptr, Int64(_LUT_E4M3_VALUE_TABLE_ENTRIES)
+        )
+        trellis_lut_addr = get_ptr_as_int64(trellis_lut, Int32(0))
+        rotation_input = weight_tensor(
+            rotation_input_ptr,
+            active_m.to(cutlass.Int64) * cutlass.Int64(self.hidden_size),
+        )
+        topk_weights = weight_tensor(
+            topk_weights_ptr,
+            active_m.to(cutlass.Int64) * cutlass.Int64(self.top_k),
+        )
+        self.kernel4(
+            rotation_input,
+            rotation_gate,
+            rotation_up,
+            t0_w13,
+            t0_w2,
+            t0_w13_scales,
+            t0_w2_scales,
+            t0_w13_global,
+            t0_w2_global,
+            t1_w13,
+            t1_w2,
+            t1_w13_scales,
+            t1_w2_scales,
+            t1_w13_global,
+            t1_w2_global,
+            t2_w13,
+            t2_w2,
+            t2_w13_scales,
+            t2_w2_scales,
+            t2_w13_global,
+            t2_w2_global,
+            t3_w13,
+            t3_w2,
+            t3_w13_scales,
+            t3_w2_scales,
+            t3_w13_global,
+            t3_w2_global,
+            fc1,
+            activated,
+            fc2,
+            packed_route_indices,
+            block_expert_ids,
+            packed_route_count,
+            descriptor_map,
+            topk_weights,
+            fc1_scratch,
+            fc2_scratch,
+            workspace,
+            intermediate_rotations,
+            gate_suh,
+            up_suh,
+            trellis_lut_addr,
+            tier0_num_experts,
+            tier1_num_experts,
+            tier2_num_experts,
+            tier3_num_experts,
+            tier0_fc2_experts,
+            tier1_fc2_experts,
+            tier2_fc2_experts,
+            tier3_fc2_experts,
+            tier0_gate_experts,
+            tier1_gate_experts,
+            tier2_gate_experts,
+            tier3_gate_experts,
+            tier0_up_experts,
+            tier1_up_experts,
+            tier2_up_experts,
+            tier3_up_experts,
+            active_m,
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=[self.cta_threads, 1, 1],
+            min_blocks_per_mp=self.blocks_per_sm,
+            cooperative=True,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel4(
+        self,
+        rotation_input: cute.Tensor,
+        rotation_gate: cute.Tensor,
+        rotation_up: cute.Tensor,
+        t0_w13: cute.Tensor,
+        t0_w2: cute.Tensor,
+        t0_w13_scales: cute.Tensor,
+        t0_w2_scales: cute.Tensor,
+        t0_w13_global: cute.Tensor,
+        t0_w2_global: cute.Tensor,
+        t1_w13: cute.Tensor,
+        t1_w2: cute.Tensor,
+        t1_w13_scales: cute.Tensor,
+        t1_w2_scales: cute.Tensor,
+        t1_w13_global: cute.Tensor,
+        t1_w2_global: cute.Tensor,
+        t2_w13: cute.Tensor,
+        t2_w2: cute.Tensor,
+        t2_w13_scales: cute.Tensor,
+        t2_w2_scales: cute.Tensor,
+        t2_w13_global: cute.Tensor,
+        t2_w2_global: cute.Tensor,
+        t3_w13: cute.Tensor,
+        t3_w2: cute.Tensor,
+        t3_w13_scales: cute.Tensor,
+        t3_w2_scales: cute.Tensor,
+        t3_w13_global: cute.Tensor,
+        t3_w2_global: cute.Tensor,
+        fc1: cute.Tensor,
+        activated: cute.Tensor,
+        fc2: cute.Tensor,
+        packed_route_indices: cute.Tensor,
+        block_expert_ids: cute.Tensor,
+        packed_route_count: cute.Tensor,
+        descriptor_map: cute.Tensor,
+        topk_weights: cute.Tensor,
+        fc1_scratch: cute.Tensor,
+        fc2_scratch: cute.Tensor,
+        workspace: cute.Tensor,
+        intermediate_rotations: cute.Tensor,
+        gate_suh: cute.Tensor,
+        up_suh: cute.Tensor,
+        trellis_lut_addr: Int64,
+        tier0_num_experts: cutlass.Int32,
+        tier1_num_experts: cutlass.Int32,
+        tier2_num_experts: cutlass.Int32,
+        tier3_num_experts: cutlass.Int32,
+        tier0_fc2_experts: cutlass.Int32,
+        tier1_fc2_experts: cutlass.Int32,
+        tier2_fc2_experts: cutlass.Int32,
+        tier3_fc2_experts: cutlass.Int32,
+        tier0_gate_experts: cutlass.Int32,
+        tier1_gate_experts: cutlass.Int32,
+        tier2_gate_experts: cutlass.Int32,
+        tier3_gate_experts: cutlass.Int32,
+        tier0_up_experts: cutlass.Int32,
+        tier1_up_experts: cutlass.Int32,
+        tier2_up_experts: cutlass.Int32,
+        tier3_up_experts: cutlass.Int32,
+        active_m: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        grid_x_raw, _, _ = cute.arch.grid_dim()
+        tid = Int32(tidx)
+        cta = Int32(bidx)
+        grid_x = Int32(grid_x_raw)
+        smem = cutlass.utils.SmemAllocator()
+
+        @cute.struct
+        class Storage:
+            words: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint32, self.shared_words], 1024
+            ]
+
+        storage = smem.allocate(Storage)
+        smem_base = shared_ptr_to_u32(storage.words.data_ptr())
+        phase_lut_addr = trellis_lut_addr
+        if cutlass.const_expr(self.driver.lut_e4m3_smem):
+            self.driver._lut_smem_copy(
+                trellis_lut_addr,
+                smem_base + Int32(self.lut_e4m3_smem_off),
+                _LUT_E4M3_SMEM_REGION_BYTES,
+                tid,
+            )
+            cute.arch.sync_threads()
+            phase_lut_addr = Int64(smem_base + Int32(self.lut_e4m3_smem_off))
+        common = (
+            packed_route_indices,
+            block_expert_ids,
+            descriptor_map,
+            topk_weights,
+        )
+        counts = (
+            tier0_num_experts,
+            tier1_num_experts,
+            tier2_num_experts,
+            tier3_num_experts,
+            tier0_fc2_experts,
+            tier1_fc2_experts,
+            tier2_fc2_experts,
+            tier3_fc2_experts,
+            tier0_gate_experts,
+            tier1_gate_experts,
+            tier2_gate_experts,
+            tier3_gate_experts,
+            tier0_up_experts,
+            tier1_up_experts,
+            tier2_up_experts,
+            tier3_up_experts,
+        )
+        fc1_emit = partial(
+            self._emit_tier_tile4,
+            True,
+            rotation_gate,
+            rotation_up,
+            t0_w13,
+            t0_w13_scales,
+            t0_w13_global,
+            t1_w13,
+            t1_w13_scales,
+            t1_w13_global,
+            t2_w13,
+            t2_w13_scales,
+            t2_w13_global,
+            t3_w13,
+            t3_w13_scales,
+            t3_w13_global,
+            fc1,
+            *common,
+            fc1_scratch,
+            workspace,
+            phase_lut_addr,
+            smem_base,
+            tid,
+            active_m,
+            *counts,
+        )
+        fc2_emit = partial(
+            self._emit_tier_tile4,
+            False,
+            activated,
+            activated,
+            t0_w2,
+            t0_w2_scales,
+            t0_w2_global,
+            t1_w2,
+            t1_w2_scales,
+            t1_w2_global,
+            t2_w2,
+            t2_w2_scales,
+            t2_w2_global,
+            t3_w2,
+            t3_w2_scales,
+            t3_w2_global,
+            fc2,
+            *common,
+            fc2_scratch,
+            workspace,
+            phase_lut_addr,
+            smem_base,
+            tid,
+            active_m * Int32(self.top_k),
+            *counts,
+        )
+        total_experts = (
+            tier0_num_experts
+            + tier1_num_experts
+            + tier2_num_experts
+            + tier3_num_experts
+        )
+        self.driver._moe_body(
+            rotation_gate,
+            rotation_up,
+            rotation_input,
+            t0_w13,
+            t0_w2,
+            fc1,
+            activated,
+            fc2,
+            t0_w13_scales,
+            t0_w2_scales,
+            t0_w13_global,
+            t0_w2_global,
+            packed_route_indices,
+            block_expert_ids,
+            packed_route_count,
+            t0_w13_global,
+            Int32(0),
+            topk_weights,
+            fc1_scratch,
+            fc2_scratch,
+            workspace,
+            intermediate_rotations,
+            gate_suh,
+            up_suh,
+            descriptor_map,
+            trellis_lut_addr,
+            trellis_lut_addr,
+            total_experts,
+            total_experts,
+            smem_base,
+            tid,
+            cta,
+            grid_x,
+            active_m,
+            fc1_emit,
+            fc2_emit,
+        )
+
+
 _CACHE: dict[tuple[object, ...], MixedTrellisCompileResult] = {}
 _CACHE3: dict[tuple[object, ...], MixedTrellis3CompileResult] = {}
+_CACHE4: dict[tuple[object, ...], MixedTrellis4CompileResult] = {}
 register_program_cache(_CACHE)
 register_program_cache(_CACHE3)
+register_program_cache(_CACHE4)
 _ROUTE_PACK_WARMED: set[tuple[object, ...]] = set()
 
 
@@ -1778,6 +2692,7 @@ def compile_mixed_trellis(
     broadcast_svh: bool = False,
     route_num_experts: int | None = None,
     reserve_sms: int = 0,
+    pipeline_stages: int | None = None,
 ) -> MixedTrellisCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -1835,6 +2750,7 @@ def compile_mixed_trellis(
             rotation_input_dtype=rotation_input_dtype,
             broadcast_suh=broadcast_suh,
             schedule_whole_tiles=True,
+            pipeline_stages=pipeline_stages,
             small_m_occupancy=1,
         )
 
@@ -1979,9 +2895,6 @@ def compile_mixed_trellis(
     result = MixedTrellisCompileResult(
         compiled=compiled,
         topk_sum=topk_sum,
-        trellis_lut=_trellis256_execution_lut(
-            torch.device("cuda", device), trellis_codebook
-        ),
         size_m=int(size_m),
         hidden_size=int(hidden_size),
         intermediate_size=int(intermediate_size),
@@ -2028,9 +2941,9 @@ def compile_mixed_trellis3(
     sms: int,
     max_shared_mem: int,
     force_tile_config: tuple[int, int, int, int],
-    tier0_bits: int = 3,
-    tier1_bits: int = 4,
-    tier2_bits: int = 5,
+    tier0_bits: int | float = 3,
+    tier1_bits: int | float = 4,
+    tier2_bits: int | float = 5,
     trellis_codebook: str = "mcg",
     moe_block_size: int = 8,
     rotation_input_dtype: str = "bf16",
@@ -2039,6 +2952,9 @@ def compile_mixed_trellis3(
     broadcast_svh: bool = False,
     route_num_experts: int | None = None,
     reserve_sms: int = 0,
+    activation: str = "silu",
+    relu2_clamp_scale: float | None = None,
+    pipeline_stages: int | None = None,
 ) -> MixedTrellis3CompileResult:
     """Compile the dedicated three-bitrate cooperative Trellis grid."""
 
@@ -2047,10 +2963,15 @@ def compile_mixed_trellis3(
         raise TypeError("mixed Trellis route IDs must be int32 or int64")
     if int(size_m) * int(top_k) > torch.iinfo(torch.int32).max:
         raise ValueError("mixed Trellis routed-row count must fit in int32")
+    activation = normalize_moe_activation(activation)
+    is_gated = validate_activation(activation)
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
+    )
     trellis_codebook = str(trellis_codebook).lower()
-    if trellis_codebook != "mcg":
+    if trellis_codebook not in ("mcg", MUL1):
         raise ValueError(
-            "three-tier mixed Trellis supports only the MCG codebook; "
+            "three-tier mixed Trellis supports only the MCG or MUL1 codebook; "
             f"got {trellis_codebook!r}"
         )
     counts = tuple(
@@ -2063,15 +2984,25 @@ def compile_mixed_trellis3(
     )
     if any(value <= 0 or value > _MAX_TIER_EXPERTS for value in counts):
         raise ValueError(
-            "three-tier mixed Trellis requires each tier to contain 1..256 slots"
+            f"three-tier mixed Trellis requires each tier to contain 1..{_MAX_TIER_EXPERTS} slots"
         )
+    allowed_bits = (
+        TRELLIS256_INTEGER_BITS if trellis_codebook == "mcg" else TRELLIS256_BITS
+    )
     bits = tuple(
-        int(normalize_trellis_bits(value, allowed=TRELLIS256_INTEGER_BITS))
+        normalize_trellis_bits(value, allowed=allowed_bits)
         for value in (tier0_bits, tier1_bits, tier2_bits)
     )
-    if set(bits) != {3, 4, 5}:
+    for b in bits:
+        validate_codebook_bits(trellis_codebook, b)
+    if trellis_codebook == "mcg":
+        if set(bits) != {3, 4, 5}:
+            raise ValueError(
+                "three-tier mixed Trellis requires one K3, one K4, and one K5 tier"
+            )
+    elif len(set(bits)) != 3:
         raise ValueError(
-            "three-tier mixed Trellis requires one K3, one K4, and one K5 tier"
+            f"three-tier mixed Trellis requires three distinct bitrates, got {bits}"
         )
     fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
         int(value) for value in force_tile_config
@@ -2089,14 +3020,15 @@ def compile_mixed_trellis3(
         raise ValueError("mixed Trellis route_num_experts must be positive")
     grouped_m8_fc2 = int(moe_block_size) in (32, 64)
 
-    def make_kernel(num_experts: int, trellis_bits: int) -> W4A16FusedMoeKernel:
+    def make_kernel(num_experts: int, trellis_bits: int | float) -> W4A16FusedMoeKernel:
         return W4A16FusedMoeKernel(
             size_m=size_m,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             num_experts=num_experts,
             top_k=top_k,
-            activation="silu",
+            activation=activation,
+            relu2_clamp_scale=relu2_clamp_scale,
             apply_router_weight_on_input=False,
             zero_fc2_output=False,
             fc1_tile_n=fc1_tile_n,
@@ -2110,7 +3042,7 @@ def compile_mixed_trellis3(
             element_dtype="fp16",
             weight_layout="trellis_t256",
             scale_format="e4m3_k32",
-            w13_layout="trellis_t256_proj",
+            w13_layout="trellis_t256_proj" if is_gated else "packed",
             trellis_bits=trellis_bits,
             trellis_codebook=trellis_codebook,
             intermediate_rotation=True,
@@ -2118,6 +3050,7 @@ def compile_mixed_trellis3(
             rotation_input_dtype=rotation_input_dtype,
             broadcast_suh=broadcast_suh,
             schedule_whole_tiles=True,
+            pipeline_stages=pipeline_stages,
             small_m_occupancy=1,
         )
 
@@ -2173,7 +3106,7 @@ def compile_mixed_trellis3(
 
     compile_m = _fake_m_for_specialization(size_m)
     compile_rows = compile_m * top_k
-    fc1_cols = 2 * intermediate_size
+    fc1_cols = (2 if is_gated else 1) * intermediate_size
     cutlass_dtype = cutlass.Float16
     rotation_dtype = _cutlass_element_dtype(rotation_input_dtype)
 
@@ -2251,9 +3184,6 @@ def compile_mixed_trellis3(
     result = MixedTrellis3CompileResult(
         compiled=compiled,
         topk_sum=topk_sum,
-        trellis_lut=_trellis256_execution_lut(
-            torch.device("cuda", device), trellis_codebook
-        ),
         size_m=int(size_m),
         hidden_size=int(hidden_size),
         intermediate_size=int(intermediate_size),
@@ -2283,9 +3213,313 @@ def compile_mixed_trellis3(
         broadcast_suh=bool(broadcast_suh),
         broadcast_svh=bool(broadcast_svh),
         reserve_sms=int(reserve_sms),
+        activation=activation,
+        relu2_clamp_scale=relu2_clamp_scale,
     )
     result = attach_programs(result, compiled, topk_sum)
     _CACHE3[cache_key] = result
+    return result
+
+
+def compile_mixed_trellis4(
+    *,
+    size_m: int,
+    hidden_size: int,
+    intermediate_size: int,
+    tier0_num_experts: int,
+    tier1_num_experts: int,
+    tier2_num_experts: int,
+    tier3_num_experts: int,
+    top_k: int,
+    max_m_blocks: int,
+    sms: int,
+    max_shared_mem: int,
+    force_tile_config: tuple[int, int, int, int],
+    tier0_bits: int | float = 2.5,
+    tier1_bits: int | float = 3,
+    tier2_bits: int | float = 3.5,
+    tier3_bits: int | float = 4,
+    trellis_codebook: str = "mul1",
+    moe_block_size: int = 8,
+    rotation_input_dtype: str = "bf16",
+    route_ids_dtype: torch.dtype = torch.int32,
+    broadcast_suh: bool = False,
+    broadcast_svh: bool = False,
+    route_num_experts: int | None = None,
+    reserve_sms: int = 0,
+    activation: str = "silu",
+    relu2_clamp_scale: float | None = None,
+    pipeline_stages: int | None = None,
+) -> MixedTrellis4CompileResult:
+    """Compile the dedicated four-bitrate cooperative Trellis grid."""
+
+    effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
+    if route_ids_dtype not in (torch.int32, torch.int64):
+        raise TypeError("mixed Trellis route IDs must be int32 or int64")
+    if int(size_m) * int(top_k) > torch.iinfo(torch.int32).max:
+        raise ValueError("mixed Trellis routed-row count must fit in int32")
+    activation = normalize_moe_activation(activation)
+    is_gated = validate_activation(activation)
+    relu2_clamp_scale = normalize_relu2_clamp_scale_for_activation(
+        activation, relu2_clamp_scale
+    )
+    trellis_codebook = str(trellis_codebook).lower()
+    if trellis_codebook not in ("mcg", MUL1):
+        raise ValueError(
+            "four-tier mixed Trellis supports only the MCG or MUL1 codebook; "
+            f"got {trellis_codebook!r}"
+        )
+    counts = tuple(
+        int(value)
+        for value in (
+            tier0_num_experts,
+            tier1_num_experts,
+            tier2_num_experts,
+            tier3_num_experts,
+        )
+    )
+    if any(value <= 0 or value > _MAX_TIER_EXPERTS for value in counts):
+        raise ValueError(
+            f"four-tier mixed Trellis requires each tier to contain 1..{_MAX_TIER_EXPERTS} slots"
+        )
+    allowed_bits = (
+        TRELLIS256_INTEGER_BITS if trellis_codebook == "mcg" else TRELLIS256_BITS
+    )
+    bits = tuple(
+        normalize_trellis_bits(value, allowed=allowed_bits)
+        for value in (tier0_bits, tier1_bits, tier2_bits, tier3_bits)
+    )
+    for b in bits:
+        validate_codebook_bits(trellis_codebook, b)
+    if trellis_codebook == "mcg" and any(b < 3 for b in bits):
+        raise ValueError("MCG mixed Trellis requires at least K3")
+    if len(set(bits)) != 4:
+        raise ValueError(
+            f"four-tier mixed Trellis requires four distinct bitrates, got {bits}"
+        )
+    fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
+        int(value) for value in force_tile_config
+    )
+    if fc1_tile_k < 128:
+        raise ValueError(
+            "mixed Trellis FC1 requires tile_k >= 128; narrower K tiles lose "
+            "large-M cross-tier partial reductions"
+        )
+    total_experts = sum(counts)
+    if route_num_experts is None:
+        route_num_experts = total_experts
+    route_num_experts = int(route_num_experts)
+    if route_num_experts <= 0:
+        raise ValueError("mixed Trellis route_num_experts must be positive")
+    grouped_m8_fc2 = int(moe_block_size) in (32, 64)
+
+    def make_kernel(num_experts: int, trellis_bits: int | float) -> W4A16FusedMoeKernel:
+        return W4A16FusedMoeKernel(
+            size_m=size_m,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            top_k=top_k,
+            activation=activation,
+            relu2_clamp_scale=relu2_clamp_scale,
+            apply_router_weight_on_input=False,
+            zero_fc2_output=False,
+            fc1_tile_n=fc1_tile_n,
+            fc1_tile_k=fc1_tile_k,
+            fc2_tile_n=fc2_tile_n,
+            fc2_tile_k=fc2_tile_k,
+            moe_block_size=moe_block_size,
+            max_m_blocks=max_m_blocks,
+            fc2_moe_block_size=(8 if grouped_m8_fc2 else moe_block_size),
+            fc2_schedule_route_block_factor=(2 if grouped_m8_fc2 else 1),
+            element_dtype="fp16",
+            weight_layout="trellis_t256",
+            scale_format="e4m3_k32",
+            w13_layout="trellis_t256_proj" if is_gated else "packed",
+            trellis_bits=trellis_bits,
+            trellis_codebook=trellis_codebook,
+            intermediate_rotation=True,
+            full_rotation=True,
+            rotation_input_dtype=rotation_input_dtype,
+            broadcast_suh=broadcast_suh,
+            schedule_whole_tiles=True,
+            pipeline_stages=pipeline_stages,
+            small_m_occupancy=1,
+        )
+
+    kernel = W4A16MixedTrellis4Kernel(
+        driver=make_kernel(total_experts, bits[0]),
+        tier0=make_kernel(counts[0], bits[0]),
+        tier1=make_kernel(counts[1], bits[1]),
+        tier2=make_kernel(counts[2], bits[2]),
+        tier3=make_kernel(counts[3], bits[3]),
+    )
+    if kernel.shared_words * 4 > int(max_shared_mem):
+        raise ValueError(
+            "mixed Trellis shared-memory requirement exceeds the device limit: "
+            f"required={kernel.shared_words * 4} limit={int(max_shared_mem)}"
+        )
+    device = int(torch.cuda.current_device())
+    compile_key = (
+        "mixed_trellis4",
+        kernel.__cache_key__,
+        str(route_ids_dtype),
+        int(size_m),
+        int(max_m_blocks),
+    )
+    cache_key = (device, compile_key)
+    topk_sum = compile_w4a16_topk_sum(
+        m=size_m,
+        topk=top_k,
+        hidden_size=hidden_size,
+        element_dtype="fp16",
+        full_rotation=True,
+        num_experts=total_experts,
+        route_num_experts=route_num_experts,
+        route_ids_dtype=route_ids_dtype,
+        use_expert_map=True,
+        broadcast_svh=broadcast_svh,
+    )
+    cached = _CACHE4.get(cache_key)
+    if cached is not None:
+        return attach_programs(
+            replace(
+                cached,
+                topk_sum=topk_sum,
+                tier0_num_experts=counts[0],
+                tier1_num_experts=counts[1],
+                tier2_num_experts=counts[2],
+                tier3_num_experts=counts[3],
+                sms=int(sms),
+                broadcast_suh=bool(broadcast_suh),
+                broadcast_svh=bool(broadcast_svh),
+                reserve_sms=int(reserve_sms),
+            ),
+            cached.compiled,
+            topk_sum,
+        )
+
+    compile_m = _fake_m_for_specialization(size_m)
+    compile_rows = compile_m * top_k
+    fc1_cols = (2 if is_gated else 1) * intermediate_size
+    cutlass_dtype = cutlass.Float16
+    rotation_dtype = _cutlass_element_dtype(rotation_input_dtype)
+
+    def tensor(dtype, elements: int, *, align: int = 16):
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (max(int(elements), 1),), assumed_align=align
+        )
+
+    def tier_args():
+        return (
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Int32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        )
+
+    scratch_elements = max(
+        fc1_cols * compile_rows,
+        hidden_size * compile_rows,
+        4 * 256 * moe_block_size * 256,
+    )
+    compile_args = (
+        make_ptr(rotation_dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
+        tensor(cutlass_dtype, compile_rows * hidden_size),
+        tensor(cutlass_dtype, compile_rows * hidden_size),
+        *tier_args(),
+        *tier_args(),
+        *tier_args(),
+        *tier_args(),
+        tensor(cutlass_dtype, compile_rows * fc1_cols),
+        tensor(cutlass_dtype, compile_rows * intermediate_size),
+        tensor(cutlass_dtype, compile_rows * hidden_size),
+        tensor(cutlass.Int32, moe_block_size),
+        tensor(cutlass.Int32, 1),
+        tensor(cutlass.Int32, 1, align=4),
+        make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4),
+        tensor(cutlass.Float32, scratch_elements),
+        tensor(cutlass.Float32, scratch_elements),
+        tensor(cutlass.Int32, 4 * 256 + 2),
+        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Float16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        Int32(counts[0]),
+        Int32(counts[1]),
+        Int32(counts[2]),
+        Int32(counts[3]),
+        Int32(counts[0]),
+        Int32(counts[1]),
+        Int32(counts[2]),
+        Int32(counts[3]),
+        1,
+        1,
+        current_cuda_stream(),
+        Int32(counts[0]),
+        Int32(counts[1]),
+        Int32(counts[2]),
+        Int32(counts[3]),
+        Int32(counts[0]),
+        Int32(counts[1]),
+        Int32(counts[2]),
+        Int32(counts[3]),
+    )
+    raise_if_kernel_resolution_frozen(
+        "cute.compile", target=kernel, cache_key=cache_key
+    )
+    compiled = b12x_compile(
+        kernel,
+        *compile_args,
+        compile_spec=KernelCompileSpec.from_key(
+            "moe.w4a16.mixed_trellis4",
+            W4A16MixedTrellis4Kernel.ABI_VERSION,
+            compile_key,
+        ),
+        dsl_compile_options=OptLevel(2),
+    )
+    result = MixedTrellis4CompileResult(
+        compiled=compiled,
+        topk_sum=topk_sum,
+        size_m=int(size_m),
+        hidden_size=int(hidden_size),
+        intermediate_size=int(intermediate_size),
+        top_k=int(top_k),
+        tier0_num_experts=counts[0],
+        tier1_num_experts=counts[1],
+        tier2_num_experts=counts[2],
+        tier3_num_experts=counts[3],
+        tier0_bits=bits[0],
+        tier1_bits=bits[1],
+        tier2_bits=bits[2],
+        tier3_bits=bits[3],
+        trellis_codebook=trellis_codebook,
+        fc1_tile_k=fc1_tile_k,
+        fc1_tile_n=fc1_tile_n,
+        fc2_tile_k=fc2_tile_k,
+        fc2_tile_n=fc2_tile_n,
+        moe_block_size=int(moe_block_size),
+        fc2_moe_block_size=int(kernel.driver.fc2.moe_block_size),
+        fc2_schedule_route_block_factor=int(
+            kernel.driver.fc2.schedule_route_block_factor
+        ),
+        max_m_blocks=int(max_m_blocks),
+        blocks_per_sm=int(kernel.blocks_per_sm),
+        sms=int(sms),
+        shared_memory_bytes=int(kernel.shared_words * 4),
+        rotation_input_dtype=str(rotation_input_dtype),
+        route_ids_dtype=route_ids_dtype,
+        broadcast_suh=bool(broadcast_suh),
+        broadcast_svh=bool(broadcast_svh),
+        reserve_sms=int(reserve_sms),
+        activation=activation,
+        relu2_clamp_scale=relu2_clamp_scale,
+    )
+    result = attach_programs(result, compiled, topk_sum)
+    _CACHE4[cache_key] = result
     return result
 
 
@@ -2307,7 +3541,8 @@ def _make_mixed_trellis_buffers(
             f"{route_blocks} blocks, but the launch was compiled for "
             f"{launch.max_m_blocks}"
         )
-    fc1_cols = 2 * launch.intermediate_size
+    is_gated = validate_activation(launch.activation)
+    fc1_cols = (2 if is_gated else 1) * launch.intermediate_size
     # FC1 consumes rotation_gate before the grid-wide activation barrier. FC2
     # starts only after that barrier, so its output can safely reuse the same
     # storage without changing either phase's tensor layout.
@@ -2316,8 +3551,12 @@ def _make_mixed_trellis_buffers(
     )
     return MixedTrellisBuffers(
         rotation_gate=rotation_gate,
-        rotation_up=torch.empty(
-            (capacity_rows, launch.hidden_size), dtype=torch.float16, device=device
+        rotation_up=(
+            torch.empty(
+                (capacity_rows, launch.hidden_size), dtype=torch.float16, device=device
+            )
+            if is_gated
+            else None
         ),
         fc1=torch.empty((capacity_rows, fc1_cols), dtype=torch.float16, device=device),
         activated=torch.empty(
@@ -2392,6 +3631,20 @@ def make_mixed_trellis3_buffers(
     )
 
 
+def make_mixed_trellis4_buffers(
+    launch: MixedTrellis4CompileResult,
+    *,
+    device: torch.device,
+    sms: int,
+) -> MixedTrellisBuffers:
+    return _make_mixed_trellis_buffers(
+        launch,
+        device=device,
+        sms=sms,
+        route_num_experts=int(launch.topk_sum.route_num_experts),
+    )
+
+
 def build_ordered_maps(
     tier0_num_experts: int,
     tier1_num_experts: int,
@@ -2407,8 +3660,10 @@ def build_ordered_maps(
     )
 
 
-# One tier-local expert index is encoded in the descriptor's low 8 bits.
-_MAX_TIER_EXPERTS = 256
+# One tier-local expert index is encoded in the descriptor's low 16 bits.
+_TIER_SHIFT = 16
+_LOCAL_EXPERT_MASK = 0xFFFF
+_MAX_TIER_EXPERTS = 1 << _TIER_SHIFT
 
 
 def build_tiered_maps(
@@ -2421,8 +3676,10 @@ def build_tiered_maps(
 
     tier0_ids = tuple(int(expert_id) for expert_id in tier0_global_ids)
     tier1_ids = tuple(int(expert_id) for expert_id in tier1_global_ids)
-    if len(tier0_ids) > 256 or len(tier1_ids) > 256:
-        raise ValueError("each mixed Trellis tier supports at most 256 experts")
+    if len(tier0_ids) > _MAX_TIER_EXPERTS or len(tier1_ids) > _MAX_TIER_EXPERTS:
+        raise ValueError(
+            f"each mixed Trellis tier supports at most {_MAX_TIER_EXPERTS} experts"
+        )
     total = len(tier0_ids) + len(tier1_ids)
     if sorted((*tier0_ids, *tier1_ids)) != list(range(total)):
         raise ValueError(
@@ -2437,7 +3694,10 @@ def build_tiered_maps(
         global_to_combined_host, dtype=torch.int32, device=device
     )
     descriptor_row = torch.tensor(
-        [*range(len(tier0_ids)), *((1 << 8) | i for i in range(len(tier1_ids)))],
+        [
+            *range(len(tier0_ids)),
+            *((1 << _TIER_SHIFT) | i for i in range(len(tier1_ids))),
+        ],
         dtype=torch.int32,
         device=device,
     )
@@ -2455,7 +3715,7 @@ def build_tiered_maps(
 
 def build_projection_tiered_maps(
     gate_tiers: Sequence[int],
-    up_tiers: Sequence[int],
+    up_tiers: Sequence[int] | None,
     down_tiers: Sequence[int],
     *,
     tier_slots: Sequence[int],
@@ -2470,26 +3730,34 @@ def build_projection_tiered_maps(
 
     Returns ``(global_to_combined, descriptor_map)``. ``descriptor_map`` is a
     contiguous ``int32[3 * sum(tier_slots)]`` tensor laid out as gate, up, and
-    down rows. A populated entry encodes ``(tier << 8) | tier_local_index``;
+    down rows. A populated entry encodes ``(tier << 16) | tier_local_index``;
     unused padded slots contain ``-1``.
     """
 
-    projections = (
-        ("gate", tuple(int(t) for t in gate_tiers)),
-        ("up", tuple(int(t) for t in up_tiers)),
-        ("down", tuple(int(t) for t in down_tiers)),
-    )
     slots = tuple(int(value) for value in tier_slots)
-    if len(slots) not in (2, 3):
+    if len(slots) not in (2, 3, 4):
         raise ValueError(
-            "mixed Trellis tier_slots must contain exactly two or three counts"
+            "mixed Trellis tier_slots must contain two, three, or four counts"
         )
-    if any(value < 0 or value > 256 for value in slots):
-        raise ValueError("mixed Trellis tier slots must be in [0, 256]")
-    num_experts = len(projections[0][1])
+    if any(value < 0 or value > _MAX_TIER_EXPERTS for value in slots):
+        raise ValueError(
+            f"mixed Trellis tier slots must be in [0, {_MAX_TIER_EXPERTS}]"
+        )
+    gate_tuple = tuple(int(t) for t in gate_tiers)
+    down_tuple = tuple(int(t) for t in down_tiers)
+    num_experts = len(gate_tuple)
+    projections: tuple[tuple[str, tuple[int, ...] | None], ...] = (
+        ("gate", gate_tuple),
+        ("up", None if up_tiers is None else tuple(int(t) for t in up_tiers)),
+        ("down", down_tuple),
+    )
     rows: list[int] = []
     projection_counts: list[tuple[int, ...]] = []
     for name, tiers in projections:
+        if tiers is None:
+            projection_counts.append((0,) * len(slots))
+            rows.extend([-1] * num_experts)
+            continue
         if len(tiers) != num_experts:
             raise ValueError(
                 "mixed Trellis projection tier lists must agree on expert count: "
@@ -2504,11 +3772,11 @@ def build_projection_tiered_maps(
         for tier in tiers:
             local = counters[tier]
             counters[tier] += 1
-            if local > 0xFF:
+            if local > _LOCAL_EXPERT_MASK:
                 raise ValueError(
-                    f"mixed Trellis {name} tier {tier} exceeds 256 experts"
+                    f"mixed Trellis {name} tier {tier} exceeds {_MAX_TIER_EXPERTS} experts"
                 )
-            row.append((tier << 8) | local)
+            row.append((tier << _TIER_SHIFT) | local)
         projection_counts.append(tuple(counters))
         rows.extend(row)
     # The launch sizes the descriptor namespace as the sum of the tier slot
@@ -2571,7 +3839,7 @@ def _check_descriptor_projection_counts(
         tier_count = len(gate_counts)
         for row in rows[:2]:
             live = row[row >= 0]
-            encoded_tiers = live >> 8
+            encoded_tiers = live >> _TIER_SHIFT
             if bool((encoded_tiers >= tier_count).any()):
                 raise ValueError(
                     "mixed Trellis descriptor contains a tier outside the "
@@ -2619,7 +3887,11 @@ def combine_trellis_rotations(
             tuple(tier.intermediate_rotations for tier in tiers), dim=0
         ).contiguous(),
         gate_suh=torch.cat(tuple(tier.gate_suh for tier in tiers), dim=0).contiguous(),
-        up_suh=torch.cat(tuple(tier.up_suh for tier in tiers), dim=0).contiguous(),
+        up_suh=(
+            None
+            if any(tier.up_suh is None for tier in tiers)
+            else torch.cat(tuple(tier.up_suh for tier in tiers), dim=0).contiguous()
+        ),
         down_svh=torch.cat(tuple(tier.down_svh for tier in tiers), dim=0).contiguous(),
     )
 
@@ -2638,7 +3910,8 @@ def _validate_mixed_trellis_tier_storage(
 ) -> None:
     """Fail closed before binding expert-sized storage as raw CuTe pointers."""
     expected_experts = int(expected_experts)
-    bits = int(normalize_trellis_bits(bits, allowed=TRELLIS256_INTEGER_BITS))
+    bits = normalize_trellis_bits(bits, allowed=TRELLIS256_BITS)
+    tile_u32 = trellis_tile_u32(bits)
     # Per-projection membership lets a tier hold a different number of FC2
     # (down) experts than FC1 (gate/up) slots, so the FC2 count cannot be
     # assumed equal to expected_experts. Derive it from the W2 payload itself,
@@ -2646,7 +3919,7 @@ def _validate_mixed_trellis_tier_storage(
     # global-scale vector to agree. Deriving it from the scale vector instead
     # would report a malformed scale as a confusing W2 extent error.
     w2_expert_stride = (
-        (int(intermediate_size) // 16) * (int(hidden_size) // 16) * (8 * bits)
+        (int(intermediate_size) // 16) * (int(hidden_size) // 16) * tile_u32
     )
     w2_elements = int(tier.w2.numel())
     # The FC2 expert count is independent of the FC1 gate/up slot counts.
@@ -2683,9 +3956,7 @@ def _validate_mixed_trellis_tier_storage(
     # slot. Projection-aware callers couple the physical payload exactly to
     # gate_experts + up_experts. One dummy plane is permitted only when both
     # projection counts are zero.
-    _proj_stride = (
-        (int(hidden_size) // 16) * (int(intermediate_size) // 16) * (8 * bits)
-    )
+    _proj_stride = (int(hidden_size) // 16) * (int(intermediate_size) // 16) * tile_u32
     _w13_planes = int(tier.w13.numel()) // _proj_stride if _proj_stride else 0
     _expected_w13_planes = max(gate_experts + up_experts, 1)
     if (
@@ -2710,7 +3981,7 @@ def _validate_mixed_trellis_tier_storage(
             fc2_experts
             * (int(intermediate_size) // 16)
             * (int(hidden_size) // 16)
-            * (8 * bits),
+            * tile_u32,
         ),
         # Native Trellis decodes its codebook tiles directly. These scale
         # pointers retain the prepared four-byte dummy ABI and are not the
@@ -3047,7 +4318,12 @@ def run_bound_mixed_trellis(
         packed_route_count=buffers.packed_route_count,
         expert_offsets=buffers.expert_offsets,
         expert_counts=buffers.expert_counts,
+        launches=launch.route_pack_launches,
     )
+    # Caller-owned scratch arenas share storage across sibling layers and poison
+    # passes between bind() and execution; reset the cooperative barrier state on
+    # the active stream before each kernel launch (matching uniform full_rotation).
+    buffers.workspace.zero_()
     stream = current_cuda_stream()
     launch.compiled(
         make_ptr(
@@ -3081,7 +4357,9 @@ def run_bound_mixed_trellis(
         binding.up_suh_ptr,
         make_ptr(
             cutlass.Uint8,
-            launch.trellis_lut.data_ptr(),
+            _trellis256_execution_lut(
+                binding.device, launch.trellis_codebook
+            ).data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
@@ -3179,7 +4457,8 @@ def bind_mixed_trellis3(
     """Validate immutable K3/K4/K5 artifacts and bind their launch pointers."""
 
     _require_capture_safe_descriptor_metadata(descriptor_map)
-    if (gate_experts is None) != (up_experts is None):
+    is_gated = validate_activation(launch.activation)
+    if is_gated and (gate_experts is None) != (up_experts is None):
         raise ValueError(
             "mixed Trellis projection-tight storage requires paired "
             "gate_experts/up_experts"
@@ -3192,7 +4471,11 @@ def bind_mixed_trellis3(
     gate_counts = _mixed_trellis3_projection_counts(
         "gate_experts", gate_experts, counts
     )
-    up_counts = _mixed_trellis3_projection_counts("up_experts", up_experts, counts)
+    up_counts = _mixed_trellis3_projection_counts(
+        "up_experts", up_experts, counts if is_gated else (0, 0, 0)
+    )
+    if not is_gated and any(c != 0 for c in up_counts):
+        raise ValueError("ungated mixed Trellis requires zero up_experts")
     tiers = (tier0, tier1, tier2)
     bits = (launch.tier0_bits, launch.tier1_bits, launch.tier2_bits)
     device = tier0.w13.device
@@ -3247,28 +4530,40 @@ def bind_mixed_trellis3(
         gate_counts=gate_counts,
         up_counts=up_counts,
     )
-    for name, table, expected_elements in (
+    if not is_gated and rotations.up_suh is not None:
+        raise ValueError("ungated mixed Trellis does not accept rotations.up_suh")
+    if is_gated and rotations.up_suh is None:
+        raise ValueError("gated mixed Trellis requires rotations.up_suh")
+    rot_specs = [
         (
             "intermediate rotations",
             rotations.intermediate,
-            total_experts * 3 * launch.intermediate_size,
+            total_experts * (3 if is_gated else 2) * launch.intermediate_size,
         ),
         (
             "gate SUH",
             rotations.gate_suh,
             (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
         ),
-        (
-            "up SUH",
-            rotations.up_suh,
-            (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
+        *(
+            [
+                (
+                    "up SUH",
+                    rotations.up_suh,
+                    (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
+                )
+            ]
+            if is_gated
+            else []
         ),
         (
             "down SVH",
             rotations.down_svh,
             (1 if launch.broadcast_svh else total_experts) * launch.hidden_size,
         ),
-    ):
+    ]
+    for name, table, expected_elements in rot_specs:
+        assert table is not None
         if (
             table.dtype != torch.float16
             or table.device != device
@@ -3314,7 +4609,9 @@ def bind_mixed_trellis3(
         ),
         up_suh_ptr=make_ptr(
             cutlass.Float16,
-            rotations.up_suh.data_ptr(),
+            (
+                rotations.up_suh if rotations.up_suh is not None else rotations.gate_suh
+            ).data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
@@ -3411,7 +4708,12 @@ def run_bound_mixed_trellis3(
         packed_route_count=buffers.packed_route_count,
         expert_offsets=buffers.expert_offsets,
         expert_counts=buffers.expert_counts,
+        launches=launch.route_pack_launches,
     )
+    # Caller-owned scratch arenas share storage across sibling layers and poison
+    # passes between bind() and execution; reset the cooperative barrier state on
+    # the active stream before each kernel launch (matching uniform full_rotation).
+    buffers.workspace.zero_()
     stream = current_cuda_stream()
 
     launch.compiled(
@@ -3422,7 +4724,11 @@ def run_bound_mixed_trellis3(
             assumed_align=16,
         ),
         buffers.rotation_gate.view(-1),
-        buffers.rotation_up.view(-1),
+        (
+            buffers.rotation_up.view(-1)
+            if buffers.rotation_up is not None
+            else buffers.rotation_gate.view(-1)
+        ),
         *binding.tier_pointers[0],
         *binding.tier_pointers[1],
         *binding.tier_pointers[2],
@@ -3447,7 +4753,9 @@ def run_bound_mixed_trellis3(
         binding.up_suh_ptr,
         make_ptr(
             cutlass.Uint8,
-            launch.trellis_lut.data_ptr(),
+            _trellis256_execution_lut(
+                binding.device, launch.trellis_codebook
+            ).data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,
         ),
@@ -3514,25 +4822,444 @@ def run_bound_mixed_trellis3(
     return buffers.output[:m]
 
 
+def _mixed_trellis4_projection_counts(
+    name: str,
+    values: tuple[int, int, int, int] | None,
+    defaults: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    if values is None:
+        return defaults
+    if (
+        not isinstance(values, tuple)
+        or len(values) != 4
+        or any(
+            not isinstance(value, int) or isinstance(value, bool) for value in values
+        )
+    ):
+        raise TypeError(
+            f"four-tier mixed Trellis {name} must contain four integer counts"
+        )
+    return tuple(int(value) for value in values)
+
+
+def bind_mixed_trellis4(
+    tier0: MixedTrellisTier,
+    tier1: MixedTrellisTier,
+    tier2: MixedTrellisTier,
+    tier3: MixedTrellisTier,
+    global_to_combined: torch.Tensor,
+    descriptor_map: torch.Tensor,
+    rotations: MixedTrellisRotations,
+    launch: MixedTrellis4CompileResult,
+    *,
+    gate_experts: tuple[int, int, int, int] | None = None,
+    up_experts: tuple[int, int, int, int] | None = None,
+) -> MixedTrellis4Binding:
+    """Validate immutable four-tier Trellis artifacts and bind launch pointers."""
+
+    _require_capture_safe_descriptor_metadata(descriptor_map)
+    is_gated = validate_activation(launch.activation)
+    if is_gated and (gate_experts is None) != (up_experts is None):
+        raise ValueError(
+            "mixed Trellis projection-tight storage requires paired "
+            "gate_experts/up_experts"
+        )
+    counts = (
+        int(launch.tier0_num_experts),
+        int(launch.tier1_num_experts),
+        int(launch.tier2_num_experts),
+        int(launch.tier3_num_experts),
+    )
+    gate_counts = _mixed_trellis4_projection_counts(
+        "gate_experts", gate_experts, counts
+    )
+    up_counts = _mixed_trellis4_projection_counts(
+        "up_experts", up_experts, counts if is_gated else (0, 0, 0, 0)
+    )
+    if not is_gated and any(c != 0 for c in up_counts):
+        raise ValueError("ungated mixed Trellis requires zero up_experts")
+    tiers = (tier0, tier1, tier2, tier3)
+    bits = (
+        launch.tier0_bits,
+        launch.tier1_bits,
+        launch.tier2_bits,
+        launch.tier3_bits,
+    )
+    device = tier0.w13.device
+    for tier_id, (tier, expected_experts, tier_bits) in enumerate(
+        zip(tiers, counts, bits, strict=True)
+    ):
+        actual_experts = int(tier.num_experts)
+        if actual_experts != expected_experts:
+            raise ValueError(
+                f"mixed Trellis tier{tier_id} has {actual_experts} experts, "
+                f"expected the launch-plan count {expected_experts}"
+            )
+        tier_codebook = str(tier.trellis_codebook).lower()
+        if tier_codebook != launch.trellis_codebook:
+            raise ValueError(
+                f"mixed Trellis tier{tier_id} uses codebook {tier_codebook!r}, "
+                f"expected the launch-plan codebook {launch.trellis_codebook!r}"
+            )
+        _validate_mixed_trellis_tier_storage(
+            name=f"tier{tier_id}",
+            tier=tier,
+            expected_experts=expected_experts,
+            bits=tier_bits,
+            hidden_size=launch.hidden_size,
+            intermediate_size=launch.intermediate_size,
+            device=device,
+            gate_experts=gate_counts[tier_id],
+            up_experts=up_counts[tier_id],
+        )
+
+    total_experts = sum(counts)
+    route_num_experts = _mixed_route_num_experts(
+        global_to_combined, int(launch.topk_sum.route_num_experts)
+    )
+    for name, mapping, expected_entries in (
+        ("global_to_combined", global_to_combined, route_num_experts),
+        ("descriptor_map", descriptor_map, 3 * total_experts),
+    ):
+        if (
+            mapping.dtype != torch.int32
+            or mapping.device != device
+            or not mapping.is_contiguous()
+            or int(mapping.numel()) != expected_entries
+        ):
+            raise ValueError(
+                f"mixed Trellis {name} must be contiguous int32 on {device} "
+                f"with {expected_entries} elements"
+            )
+    _check_descriptor_projection_counts(
+        descriptor_map,
+        total_experts,
+        gate_counts=gate_counts,
+        up_counts=up_counts,
+    )
+    if not is_gated and rotations.up_suh is not None:
+        raise ValueError("ungated mixed Trellis does not accept rotations.up_suh")
+    if is_gated and rotations.up_suh is None:
+        raise ValueError("gated mixed Trellis requires rotations.up_suh")
+    rot_specs = [
+        (
+            "intermediate rotations",
+            rotations.intermediate,
+            total_experts * (3 if is_gated else 2) * launch.intermediate_size,
+        ),
+        (
+            "gate SUH",
+            rotations.gate_suh,
+            (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
+        ),
+        *(
+            [
+                (
+                    "up SUH",
+                    rotations.up_suh,
+                    (1 if launch.broadcast_suh else total_experts) * launch.hidden_size,
+                )
+            ]
+            if is_gated
+            else []
+        ),
+        (
+            "down SVH",
+            rotations.down_svh,
+            (1 if launch.broadcast_svh else total_experts) * launch.hidden_size,
+        ),
+    ]
+    for name, table, expected_elements in rot_specs:
+        assert table is not None
+        if (
+            table.dtype != torch.float16
+            or table.device != device
+            or not table.is_contiguous()
+            or int(table.numel()) != expected_elements
+            or int(table.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                f"mixed Trellis {name} must be contiguous fp16 on {device} "
+                f"with {expected_elements} elements and at least 16-byte alignment"
+            )
+
+    return MixedTrellis4Binding(
+        launch=launch,
+        tiers=tiers,
+        global_to_combined=global_to_combined,
+        descriptor_map=descriptor_map,
+        rotations=rotations,
+        gate_counts=gate_counts,
+        up_counts=up_counts,
+        fc2_counts=tuple(int(tier.w2_global_scale.numel()) for tier in tiers),  # type: ignore[arg-type]
+        total_experts=total_experts,
+        route_num_experts=route_num_experts,
+        device=device,
+        tier_pointers=tuple(_mixed_trellis_tier_pointers(tier) for tier in tiers),
+        descriptor_map_ptr=make_ptr(
+            cutlass.Int32,
+            descriptor_map.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        intermediate_rotations_ptr=make_ptr(
+            cutlass.Float16,
+            rotations.intermediate.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        gate_suh_ptr=make_ptr(
+            cutlass.Float16,
+            rotations.gate_suh.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        up_suh_ptr=make_ptr(
+            cutlass.Float16,
+            (
+                rotations.up_suh if rotations.up_suh is not None else rotations.gate_suh
+            ).data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        global_to_combined_ptr=make_ptr(
+            cutlass.Int32,
+            global_to_combined.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        down_svh_ptr=make_ptr(
+            cutlass.Float16,
+            rotations.down_svh.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+    )
+
+
+def run_bound_mixed_trellis4(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    binding: MixedTrellis4Binding,
+    buffers: MixedTrellisBuffers,
+) -> torch.Tensor:
+    """Run a graph-safe four-tier mixed Trellis launch from a validated binding."""
+
+    launch = binding.launch
+    if x.ndim != 2 or int(x.shape[1]) != int(launch.hidden_size):
+        raise ValueError(
+            "mixed Trellis input must have shape "
+            f"[M, {int(launch.hidden_size)}], got {tuple(x.shape)}"
+        )
+    m = int(x.shape[0])
+    if m <= 0:
+        raise ValueError(f"mixed Trellis requires at least one active row, got {m}")
+    if m > launch.size_m:
+        raise ValueError(f"active rows {m} exceed launch capacity {launch.size_m}")
+    expected_route_shape = (m, int(launch.top_k))
+    for name, tensor in (("topk_ids", topk_ids), ("topk_weights", topk_weights)):
+        if tuple(tensor.shape) != expected_route_shape:
+            raise ValueError(
+                f"mixed Trellis {name} must have shape {expected_route_shape}, "
+                f"got {tuple(tensor.shape)}"
+            )
+    expected_input_dtype = (
+        torch.bfloat16 if launch.rotation_input_dtype == "bf16" else torch.float16
+    )
+    for name, tensor, expected_dtype in (
+        ("input", x, expected_input_dtype),
+        ("topk_ids", topk_ids, launch.route_ids_dtype),
+        ("topk_weights", topk_weights, torch.float32),
+    ):
+        if tensor.dtype != expected_dtype:
+            raise TypeError(
+                f"mixed Trellis {name} must be {expected_dtype}, got {tensor.dtype}"
+            )
+        if tensor.device != binding.device:
+            raise ValueError(
+                f"mixed Trellis {name} must be on {binding.device}, got {tensor.device}"
+            )
+        if not tensor.is_contiguous():
+            raise ValueError(f"mixed Trellis {name} must be contiguous")
+    if int(x.data_ptr()) % 16 != 0:
+        raise ValueError("mixed Trellis input must have at least 16-byte alignment")
+
+    required_route_slots = max_packed_route_slots(
+        m * launch.top_k, launch.moe_block_size, binding.route_num_experts
+    )
+    required_route_blocks = (
+        required_route_slots + launch.moe_block_size - 1
+    ) // launch.moe_block_size
+    if required_route_blocks > launch.max_m_blocks:
+        raise RuntimeError(
+            "mixed Trellis request requires "
+            f"{required_route_blocks} route blocks, but the launch supports "
+            f"{launch.max_m_blocks}"
+        )
+    if buffers.packed_route_indices.numel() < required_route_slots:
+        raise RuntimeError(
+            "mixed Trellis packed-route buffer is below request capacity"
+        )
+    if buffers.block_expert_ids.numel() < required_route_blocks:
+        raise RuntimeError(
+            "mixed Trellis block-expert buffer is below request capacity"
+        )
+    packed, block_experts, packed_count = pack_topk_routes_by_expert(
+        topk_ids,
+        launch.moe_block_size,
+        binding.route_num_experts,
+        expert_map=binding.global_to_combined,
+        packed_route_indices=buffers.packed_route_indices,
+        block_expert_ids=buffers.block_expert_ids,
+        packed_route_count=buffers.packed_route_count,
+        expert_offsets=buffers.expert_offsets,
+        expert_counts=buffers.expert_counts,
+        launches=launch.route_pack_launches,
+    )
+    # Caller-owned scratch arenas share storage across sibling layers and poison
+    # passes between bind() and execution; reset the cooperative barrier state on
+    # the active stream before each kernel launch (matching uniform full_rotation).
+    buffers.workspace.zero_()
+    stream = current_cuda_stream()
+
+    launch.compiled(
+        make_ptr(
+            _cutlass_element_dtype(launch.rotation_input_dtype),
+            x.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        buffers.rotation_gate.view(-1),
+        (
+            buffers.rotation_up.view(-1)
+            if buffers.rotation_up is not None
+            else buffers.rotation_gate.view(-1)
+        ),
+        *binding.tier_pointers[0],
+        *binding.tier_pointers[1],
+        *binding.tier_pointers[2],
+        *binding.tier_pointers[3],
+        buffers.fc1.view(-1),
+        buffers.activated.view(-1),
+        buffers.fc2.view(-1),
+        packed,
+        block_experts,
+        packed_count,
+        binding.descriptor_map_ptr,
+        make_ptr(
+            cutlass.Float32,
+            topk_weights.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        buffers.fc1_scratch,
+        buffers.fc2_scratch,
+        buffers.workspace,
+        binding.intermediate_rotations_ptr,
+        binding.gate_suh_ptr,
+        binding.up_suh_ptr,
+        make_ptr(
+            cutlass.Uint8,
+            _trellis256_execution_lut(
+                binding.device, launch.trellis_codebook
+            ).data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        Int32(int(launch.tier0_num_experts)),
+        Int32(int(launch.tier1_num_experts)),
+        Int32(int(launch.tier2_num_experts)),
+        Int32(int(launch.tier3_num_experts)),
+        Int32(binding.fc2_counts[0]),
+        Int32(binding.fc2_counts[1]),
+        Int32(binding.fc2_counts[2]),
+        Int32(binding.fc2_counts[3]),
+        m,
+        max(
+            int(launch.blocks_per_sm)
+            * effective_cooperative_sms(
+                binding.device,
+                int(launch.reserve_sms),
+                stream=stream,
+                available_sms=min(
+                    int(launch.sms),
+                    get_active_sm_count(binding.device, stream=stream),
+                ),
+            ),
+            1,
+        ),
+        stream,
+        tier0_gate_experts=Int32(binding.gate_counts[0]),
+        tier1_gate_experts=Int32(binding.gate_counts[1]),
+        tier2_gate_experts=Int32(binding.gate_counts[2]),
+        tier3_gate_experts=Int32(binding.gate_counts[3]),
+        tier0_up_experts=Int32(binding.up_counts[0]),
+        tier1_up_experts=Int32(binding.up_counts[1]),
+        tier2_up_experts=Int32(binding.up_counts[2]),
+        tier3_up_experts=Int32(binding.up_counts[3]),
+    )
+    launch.topk_sum.compiled(
+        make_ptr(
+            cutlass.Float16,
+            buffers.fc2.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Float32,
+            buffers.output.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        ),
+        make_ptr(
+            cutlass.Float32,
+            topk_weights.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4,
+        ),
+        make_ptr(
+            cutlass.Int32 if topk_ids.dtype == torch.int32 else cutlass.Int64,
+            topk_ids.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=4 if topk_ids.dtype == torch.int32 else 8,
+        ),
+        binding.global_to_combined_ptr,
+        binding.down_svh_ptr,
+        Int32(launch.topk_sum.num_experts),
+        Int32(launch.topk_sum.route_num_experts),
+        m,
+        stream,
+    )
+    return buffers.output[:m]
+
+
 __all__ = [
     "MixedTrellisBuffers",
     "MixedTrellisBinding",
     "MixedTrellisCompileResult",
     "MixedTrellis3CompileResult",
     "MixedTrellis3Binding",
+    "MixedTrellis4CompileResult",
+    "MixedTrellis4Binding",
     "MixedTrellisRotations",
     "W4A16MixedTrellis3Kernel",
+    "W4A16MixedTrellis4Kernel",
     "bind_mixed_trellis",
     "bind_mixed_trellis3",
+    "bind_mixed_trellis4",
     "build_ordered_maps",
     "build_projection_tiered_maps",
     "build_tiered_maps",
     "combine_trellis_rotations",
     "compile_mixed_trellis",
     "compile_mixed_trellis3",
+    "compile_mixed_trellis4",
     "make_mixed_trellis_buffers",
     "make_mixed_trellis3_buffers",
+    "make_mixed_trellis4_buffers",
     "run_bound_mixed_trellis",
     "run_bound_mixed_trellis3",
+    "run_bound_mixed_trellis4",
     "warmup_mixed_trellis_route_pack",
 ]
