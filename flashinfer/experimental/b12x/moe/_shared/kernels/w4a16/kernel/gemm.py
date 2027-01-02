@@ -686,6 +686,12 @@ class W4A16GemmKernel:
                     "small_m_occupancy=2 is not supported for paired trellis_t256"
                 )
             effective_small_m_occupancy = 1
+        import os as _os_tl
+        self._ip652_trellis_l2 = (
+            _os_tl.environ.get("IP652_TRELLIS_L2", "").strip().lower()
+            if self.weight_layout == "trellis_t256"
+            else ""
+        )
         self.stages = _w4a16_pipeline_stages(
             weight_layout=weight_layout,
             tile_n=self.tile_n,
@@ -940,7 +946,7 @@ class W4A16GemmKernel:
             ),
             self.small_m_splitk,
             self.skip_empty_m_blocks,
-        ) + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ())
+        ) + (("prefill_whole_tiles",) if self.prefill_whole_tiles else ()) + ((("trellis_l2", self._ip652_trellis_l2),) if self._ip652_trellis_l2 else ())
 
     @cute.jit
     def _activation_smem_permuted_offset(self, i: Int32) -> Int32:
@@ -6499,11 +6505,18 @@ class W4A16GemmKernel:
                             * Int64(self.cta_n_blocks * t256_tile_u32)
                             + Int64(t256_in_kt) * Int64(4)
                         )
-                    cp_async4_shared_global_pred(
-                        b_dst,
-                        get_ptr_as_int64(b_i32_flat, b_src_i64),
-                        (t256_chunk < Int32(t256_total_chunks)).to(Int32),
-                    )
+                    if cutlass.const_expr(self._ip652_trellis_l2 == "256b"):
+                        cp_async4_shared_global_pred_l2_256b(
+                            b_dst,
+                            get_ptr_as_int64(b_i32_flat, b_src_i64),
+                            (t256_chunk < Int32(t256_total_chunks)).to(Int32),
+                        )
+                    else:
+                        cp_async4_shared_global_pred(
+                            b_dst,
+                            get_ptr_as_int64(b_i32_flat, b_src_i64),
+                            (t256_chunk < Int32(t256_total_chunks)).to(Int32),
+                        )
 
         for i in cutlass.range_constexpr(
             0 if self.b_region_variable else self.b_sh_wr_iters

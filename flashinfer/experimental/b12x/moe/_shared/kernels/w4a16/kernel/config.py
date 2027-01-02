@@ -821,7 +821,15 @@ def _determine_blocks_per_sm(
         _DEVICE_MAX_REG_BYTES // register_bytes,
         int(max_shared_mem) // (smem_bytes + 1536),
     )
-    if uses_m_block_8 and weight_layout == "modelopt" and scale_format == "e8m0_k32":
+    if (
+        os.environ.get("IP652_TRELLIS_BPS3", "0").strip() == "1"
+        and weight_layout == "trellis_t256"
+        and pipeline_stages == 2
+        and (int(max_shared_mem) // (smem_bytes + 1536)) >= 3
+        and uses_m_block_8
+    ):
+        blocks_per_sm_limit = 3
+    elif uses_m_block_8 and weight_layout == "modelopt" and scale_format == "e8m0_k32":
         blocks_per_sm_limit = max(min(blocks_per_sm_limit, 2), 1)
     elif uses_m_block_8 and weight_layout not in _COMPACT_BLOCK_LAYOUTS:
         # Small-M (moe_block_size==8) TC-decode is weight-bandwidth/overhead

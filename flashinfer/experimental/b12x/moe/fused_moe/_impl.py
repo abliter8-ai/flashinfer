@@ -12600,7 +12600,15 @@ def _plan_projection_mixed_trellis_launches(
                 reserve_sms=caps.reserve_sms,
                 activation=core_plan.activation,
                 relu2_clamp_scale=core_plan.relu2_clamp_scale,
-                pipeline_stages=caps.decode_config.w4a16_pipeline_stages,
+                pipeline_stages=(
+                    2
+                    if (
+                        caps.decode_config.w4a16_pipeline_stages is None
+                        and int(block_size_m) == 8
+                        and os.environ.get("IP652_TRELLIS_BPS3", "0").strip() == "1"
+                    )
+                    else caps.decode_config.w4a16_pipeline_stages
+                ),
             )
             if len(tiers) == 4:
                 return compile_mixed_trellis4(
