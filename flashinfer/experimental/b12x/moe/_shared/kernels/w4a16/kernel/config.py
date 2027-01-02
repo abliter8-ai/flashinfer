@@ -824,9 +824,11 @@ def _determine_blocks_per_sm(
     if (
         os.environ.get("IP652_TRELLIS_BPS3", "0").strip() == "1"
         and weight_layout == "trellis_t256"
-        and pipeline_stages == 2
         and (int(max_shared_mem) // (smem_bytes + 1536)) >= 3
-        and uses_m_block_8
+        and (
+            (pipeline_stages == 2 and uses_m_block_8)
+            or (pipeline_stages == 3 and tile_n == 64 and uses_m_block_8)
+        )
     ):
         blocks_per_sm_limit = 3
     elif uses_m_block_8 and weight_layout == "modelopt" and scale_format == "e8m0_k32":

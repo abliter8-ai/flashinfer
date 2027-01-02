@@ -1292,7 +1292,7 @@ class _Prefill128x256SwiGLUQuantLaunch:
 def _prefill_128x256_swiglu_pdl_context_key(*args, **kwargs):
     del args
     device_ordinal = kwargs.get("device_ordinal")
-    return (prefill_128x256_pdl_enabled(device_ordinal),)
+    return (prefill_128x256_pdl_enabled(device_ordinal), __import__("os").environ.get("IP652_FUSED_DB_1P") == "1")
 
 
 @program_cache(context_key=_prefill_128x256_swiglu_pdl_context_key)
@@ -2720,7 +2720,10 @@ def _dense_gemm_pdl_context_key(*args, **kwargs):
     device_ordinal = kwargs.get("device_ordinal")
     if device_ordinal is None and len(args) > _DEVICE_ORDINAL_INDEX:
         device_ordinal = args[_DEVICE_ORDINAL_INDEX]
-    return (prefill_128x256_pdl_enabled(device_ordinal),)
+    return (
+        prefill_128x256_pdl_enabled(device_ordinal),
+        __import__("os").environ.get("IP652_FUSED_DB_1P") == "1",
+    )
 
 
 @program_cache(context_key=_dense_gemm_pdl_context_key)

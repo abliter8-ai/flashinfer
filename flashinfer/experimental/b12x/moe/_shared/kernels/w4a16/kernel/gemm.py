@@ -30,6 +30,7 @@ from b12x._lib.intrinsics.memory import cp_async4_shared_global_l2hint
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_pred,
     cp_async4_shared_global_pred_l2_256b,
+    cp_async4_shared_global_pred_l2_evict_first,
     create_l2_evict_first_policy,
     ld_global_nc_noalloc_evict_first_v4_u32,
     ld_global_nc_noalloc_evict_first_v8_b32,
@@ -6507,6 +6508,12 @@ class W4A16GemmKernel:
                         )
                     if cutlass.const_expr(self._ip652_trellis_l2 == "256b"):
                         cp_async4_shared_global_pred_l2_256b(
+                            b_dst,
+                            get_ptr_as_int64(b_i32_flat, b_src_i64),
+                            (t256_chunk < Int32(t256_total_chunks)).to(Int32),
+                        )
+                    elif cutlass.const_expr(self._ip652_trellis_l2 == "evict"):
+                        cp_async4_shared_global_pred_l2_evict_first(
                             b_dst,
                             get_ptr_as_int64(b_i32_flat, b_src_i64),
                             (t256_chunk < Int32(t256_total_chunks)).to(Int32),

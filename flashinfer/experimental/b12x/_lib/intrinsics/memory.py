@@ -2072,3 +2072,27 @@ def cp_async4_shared_global_pred_l2_256b(
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def cp_async4_shared_global_pred_l2_evict_first(
+    smem_addr: Int32, gmem_addr: Int64, pred: Int32, *, loc=None, ip=None
+):
+    """Predicated 16-byte cp.async with L2::evict_first fractional cache hint."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(pred).ir_value(loc=loc, ip=ip),
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int64(gmem_addr).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; .reg .b64 pol; setp.ne.b32 p, $0, 0; "
+        "createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+        "@p cp.async.cg.shared.global.L2::cache_hint [$1], [$2], 16, pol; }",
+        "r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )

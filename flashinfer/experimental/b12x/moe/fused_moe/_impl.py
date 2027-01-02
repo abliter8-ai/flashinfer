@@ -12590,7 +12590,17 @@ def _plan_projection_mixed_trellis_launches(
                 max_m_blocks=route_blocks,
                 sms=sms,
                 max_shared_mem=max_shared_mem,
-                force_tile_config=tile_cfg,
+                force_tile_config=(
+                    (128, 64, 128, 64)
+                    if (
+                        os.environ.get("IP652_TRELLIS_TC64", "0").strip() == "1"
+                        and codebook == "mul1"
+                        and int(block_size_m) == 8
+                        and int(capacity_tokens) <= 4
+                        and tuple(tile_cfg) == (128, 128, 128, 128)
+                    )
+                    else tile_cfg
+                ),
                 trellis_codebook=codebook,
                 moe_block_size=block_size_m,
                 rotation_input_dtype=rotation_input_dtype,
@@ -12601,13 +12611,24 @@ def _plan_projection_mixed_trellis_launches(
                 activation=core_plan.activation,
                 relu2_clamp_scale=core_plan.relu2_clamp_scale,
                 pipeline_stages=(
-                    2
+                    3
                     if (
                         caps.decode_config.w4a16_pipeline_stages is None
+                        and os.environ.get("IP652_TRELLIS_TC64", "0").strip() == "1"
+                        and codebook == "mul1"
                         and int(block_size_m) == 8
-                        and os.environ.get("IP652_TRELLIS_BPS3", "0").strip() == "1"
+                        and int(capacity_tokens) <= 4
+                        and tuple(tile_cfg) == (128, 128, 128, 128)
                     )
-                    else caps.decode_config.w4a16_pipeline_stages
+                    else (
+                        2
+                        if (
+                            caps.decode_config.w4a16_pipeline_stages is None
+                            and int(block_size_m) == 8
+                            and os.environ.get("IP652_TRELLIS_BPS3", "0").strip() == "1"
+                        )
+                        else caps.decode_config.w4a16_pipeline_stages
+                    )
                 ),
             )
             if len(tiers) == 4:
